@@ -1,0 +1,135 @@
+---
+
+## 4. `config/config.example.toml`
+
+```toml
+schema_version = 1
+
+[server]
+# Web UI (rust-embed) and /api/v1/* mobile API listener
+http_bind = "0.0.0.0:8443"
+# External URL used for QR code mobile pairing and webhook links
+public_url = "https://guard.example.lan:8443"
+# Trust X-Forwarded-For / X-Forwarded-Proto from a reverse proxy or Cloudflare Tunnel
+trust_proxy_headers = false
+# Enable embedded web dashboard served at /
+serve_embedded_ui = true
+
+[tunnel]
+# Tether-core reverse-tunnel listener for guard-agent connections
+bind_addr = "0.0.0.0:9443"
+# mTLS certificates (preserved from tether-core)
+ca_cert_path = "./certs/ca.crt"
+server_cert_path = "./certs/server.crt"
+server_key_path = "./certs/server.key"
+# Ed25519 private key used to sign AllowInstalls tokens and agent binary updates
+signing_key_path = "./certs/ed25519_signing.key"
+
+[storage]
+sqlite_path = "./data/tetherguard.db"
+snapshots_dir = "./data/snapshots"
+# Environment variable holding the 32-byte hex/base64 master key for encrypting
+# sensitive tables and triggered snapshot files at rest
+encryption_key_env = "TETHERGUARD_MASTER_KEY"
+
+[storage.retention]
+prune_interval_hours = 6
+routine_telemetry_days = 30
+unpinned_snapshots_days = 7
+audit_log_days = 365
+
+[policy]
+policy_file = "./config/policy.json"
+rules_file = "./config/rules.toml"
+hot_reload_rules = true
+
+[auth]
+require_mfa = true
+pairing_token_ttl_secs = 300
+session_ttl_hours = 168
+
+# Parent identities recorded in the multi-parent action audit log
+[[auth.parents]]
+id = "parent_primary"
+display_name = "Dad"
+role = "admin"
+
+[[auth.parents]]
+id = "parent_secondary"
+display_name = "Mom"
+role = "admin"
+
+[auth.offline_totp]
+# RFC 6238 shared secret used by guard-helper for offline parent unlocks
+secret_env = "TETHERGUARD_OFFLINE_TOTP_SECRET"
+digits = 6
+step_secs = 30
+allowed_skew_steps = 1
+
+[agent_defaults]
+heartbeat_interval_secs = 15
+# Missing heartbeats during active hours triggers a ClientOffline / tamper alert
+offline_alert_grace_secs = 90
+# Dead-man's switch rollback timer after pushing policy/DNS/firewall updates
+dead_mans_switch_ack_secs = 60
+# Flag clock tampering if agent wall-clock drifts from server UTC beyond this threshold
+max_clock_drift_secs = 120
+
+[agent_defaults.dns_proxy]
+# Embedded hickory-server settings pushed to guard-agent
+enabled = true
+listen_addr = "127.0.0.1:53"
+# Encrypted upstream protocol: "doh" | "dot"
+upstream_protocol = "doh"
+upstream_url = "https://family.adguard-dns.com/dns-query"
+upstream_bootstrap_ips = ["94.140.14.15", "94.140.15.16"]
+# Fallback IPv4 resolver applied if guard-agent stops cleanly or fails unrecoverably
+failsafe_fallback_dns = ["1.1.1.3", "1.0.0.3"]
+# Always exempt the TetherGuard server and upstream resolver from sinkholing
+always_exempt_domains = [
+  "family.adguard-dns.com",
+  "guard.example.lan",
+]
+
+[updates]
+artifacts_dir = "./data/updates"
+require_ed25519_signature = true
+
+# ---------------------------------------------------------------------------
+# Optional External Adapters (all disabled by default; server runs standalone)
+# ---------------------------------------------------------------------------
+
+[adapters.discord]
+enabled = false
+webhook_url_env = "TETHERGUARD_DISCORD_WEBHOOK"
+# Minimum alert severity pushed to Discord: "Low" | "Medium" | "High" | "Critical"
+min_severity = "Medium"
+send_approval_requests = true
+interactive_bot_token_env = "TETHERGUARD_DISCORD_BOT_TOKEN"
+
+[adapters.home_assistant]
+enabled = false
+mqtt_host = "127.0.0.1"
+mqtt_port = 1883
+mqtt_tls = false
+mqtt_username_env = "TETHERGUARD_MQTT_USER"
+mqtt_password_env = "TETHERGUARD_MQTT_PASS"
+discovery_prefix = "homeassistant"
+base_topic = "tetherguard"
+publish_interval_secs = 30
+
+[adapters.adguard_home]
+# Optional LAN sync for non-Windows devices (consoles, TVs, tablets)
+enabled = false
+base_url = "http://192.168.1.2:3000"
+username_env = "TETHERGUARD_AGH_USER"
+password_env = "TETHERGUARD_AGH_PASS"
+sync_interval_secs = 120
+
+[adapters.push]
+# Future Android companion app push sink: "ntfy" | "unifiedpush" | "fcm"
+enabled = false
+provider = "ntfy"
+endpoint = "https://ntfy.example.lan/tetherguard-alerts"
+auth_token_env = "TETHERGUARD_PUSH_TOKEN"
+min_severity = "Medium"

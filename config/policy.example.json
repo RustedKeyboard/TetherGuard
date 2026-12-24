@@ -1,0 +1,400 @@
+{
+  "schema_version": 1,
+  "policy_id": "home-default-v1",
+  "updated_at": "2026-12-24T12:00:00Z",
+  "updated_by": "parent_primary",
+  "defaults": {
+    "exempt_admin_accounts": true,
+    "unassigned_standard_account_mode": "notify_only",
+    "idle_threshold_secs": 180,
+    "count_audio_playback_as_active": true,
+    "warning_thresholds_mins": [15, 5, 1],
+    "first_login_transparency_banner": true,
+    "dead_mans_switch_ack_secs": 60,
+    "uia_probe": {
+      "enabled": true,
+      "timeout_ms": 250,
+      "poll_interval_secs": 10,
+      "skip_password_fields": true,
+      "allowlisted_processes": [
+        "msedge.exe",
+        "chrome.exe",
+        "Discord.exe"
+      ]
+    },
+    "unapproved_browsers_blocked": [
+      "opera.exe",
+      "opera_gx.exe",
+      "brave.exe",
+      "tor.exe",
+      "firefox.exe",
+      "vivaldi.exe"
+    ],
+    "install_blocker": {
+      "enabled": true,
+      "deny_path_globs": [
+        "C:\\Users\\*\\Downloads\\*.exe",
+        "C:\\Users\\*\\Downloads\\*.msi",
+        "C:\\Users\\*\\Downloads\\*.bat",
+        "C:\\Users\\*\\Downloads\\*.ps1",
+        "C:\\Users\\*\\AppData\\*\\*.exe",
+        "C:\\Windows\\Temp\\*.exe"
+      ],
+      "deny_removable_drive_execution": true,
+      "global_whitelist": {
+        "path_globs": [
+          "C:\\Program Files\\*",
+          "C:\\Program Files (x86)\\*",
+          "C:\\Windows\\System32\\*",
+          "C:\\Users\\*\\AppData\\Local\\Roblox\\Versions\\*\\RobloxPlayerBeta.exe",
+          "C:\\Users\\*\\AppData\\Local\\Discord\\app-*\\Discord.exe",
+          "C:\\Users\\*\\AppData\\Roaming\\.minecraft\\*"
+        ],
+        "sha256_hashes": [],
+        "authenticode_publishers": [
+          "Microsoft Corporation",
+          "Microsoft Windows",
+          "Roblox Corporation",
+          "Discord Inc.",
+          "Mojang AB"
+        ]
+      }
+    }
+  },
+  "service_bundles": {
+    "youtube": [
+      "youtube.com",
+      "youtu.be",
+      "googlevideo.com",
+      "ytimg.com"
+    ],
+    "roblox": [
+      "roblox.com",
+      "rbxcdn.com",
+      "robloxlabs.com"
+    ],
+    "discord": [
+      "discord.com",
+      "discord.gg",
+      "discordapp.com",
+      "discordapp.net"
+    ],
+    "minecraft": [
+      "minecraft.net",
+      "mojang.com",
+      "xboxlive.com"
+    ],
+    "wikipedia": [
+      "wikipedia.org",
+      "wikimedia.org"
+    ],
+    "microsoft_365": [
+      "office.com",
+      "office365.com",
+      "microsoftonline.com",
+      "sharepoint.com"
+    ],
+    "school_portals": [
+      "classroom.google.com",
+      "ixl.com",
+      "khanacademy.org",
+      "clever.com"
+    ]
+  },
+  "profiles": [
+    {
+      "profile_id": "kid_younger",
+      "display_name": "Younger Kid",
+      "auto_match_usernames": [
+        "kid1",
+        "kid1_local"
+      ],
+      "bound_accounts": [],
+      "trust_mode": false,
+      "holiday_override_active": false,
+      "holiday_date_ranges": [
+        {
+          "label": "Winter Break",
+          "start_date": "2026-12-21",
+          "end_date": "2027-01-04"
+        }
+      ],
+      "budgets": {
+        "weekday_minutes": 60,
+        "weekend_minutes": 150,
+        "time_bank": {
+          "enabled": true,
+          "rollover_percent": 50,
+          "max_bank_minutes": 60
+        }
+      },
+      "curfews": {
+        "weekday": {
+          "allow_start": "07:00",
+          "allow_end": "20:00"
+        },
+        "weekend": {
+          "allow_start": "07:30",
+          "allow_end": "21:30"
+        },
+        "recurrence_overrides": [
+          {
+            "label": "First Friday Movie Night",
+            "rule": "first_friday",
+            "allow_start": "07:00",
+            "allow_end": "22:00",
+            "bonus_minutes": 30
+          }
+        ]
+      },
+      "homework_mode": {
+        "enabled_manual": false,
+        "schedules": [
+          {
+            "days": ["Mon", "Tue", "Wed", "Thu"],
+            "start": "15:30",
+            "end": "17:00"
+          }
+        ],
+        "allowed_apps": [
+          "msedge.exe",
+          "WINWORD.EXE"
+        ],
+        "allowed_service_bundles": [
+          "wikipedia",
+          "microsoft_365",
+          "school_portals"
+        ],
+        "allowed_domains": [
+          "docs.google.com",
+          "drive.google.com"
+        ]
+      },
+      "app_rules": {
+        "always_allowed": [
+          {
+            "name": "Microsoft Edge",
+            "path_glob": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
+          }
+        ],
+        "budgeted": [
+          {
+            "name": "Minecraft",
+            "path_glob": "*\\Minecraft*.exe",
+            "count_in_background": false,
+            "daily_cap_minutes": 60,
+            "allowed_window": null
+          },
+          {
+            "name": "Roblox",
+            "path_glob": "*\\RobloxPlayerBeta.exe",
+            "count_in_background": false,
+            "daily_cap_minutes": 45,
+            "allowed_window": {
+              "start": "16:00",
+              "end": "19:30"
+            }
+          }
+        ],
+        "blocked": [
+          {
+            "name": "Discord",
+            "path_glob": "*\\Discord.exe"
+          },
+          {
+            "name": "PowerShell",
+            "path_glob": "*\\powershell.exe"
+          },
+          {
+            "name": "Command Prompt",
+            "path_glob": "*\\cmd.exe"
+          }
+        ]
+      },
+      "install_whitelist": {
+        "path_globs": [],
+        "sha256_hashes": [],
+        "authenticode_publishers": []
+      },
+      "usb_whitelist": [
+        {
+          "label": "Family School Drive",
+          "hardware_id": "USBSTOR\\DISK&VEN_SANDISK&PROD_ULTRA",
+          "serial_number": "EXAMPLE_SERIAL_0001"
+        }
+      ],
+      "dns": {
+        "safe_search_enforced": true,
+        "enabled_services": {
+          "youtube": true,
+          "roblox": true,
+          "discord": false,
+          "minecraft": true,
+          "wikipedia": true,
+          "microsoft_365": true,
+          "school_portals": true
+        },
+        "custom_allow": [],
+        "custom_block": [
+          "tiktok.com",
+          "twitch.tv"
+        ]
+      },
+      "hardware_controls": {
+        "mic_curfew_disable": true,
+        "webcam_curfew_disable": true,
+        "mic_alert_after_curfew": true,
+        "night_audio_mute": true
+      },
+      "chores": [
+        {
+          "id": "clean_room",
+          "label": "Clean bedroom",
+          "reward_minutes": 20,
+          "max_per_day": 1
+        },
+        {
+          "id": "reading_20m",
+          "label": "Read for 20 minutes",
+          "reward_minutes": 30,
+          "max_per_day": 1
+        }
+      ]
+    },
+    {
+      "profile_id": "kid_older",
+      "display_name": "Older Kid",
+      "auto_match_usernames": [
+        "kid2",
+        "kid2_local"
+      ],
+      "bound_accounts": [],
+      "trust_mode": true,
+      "holiday_override_active": false,
+      "holiday_date_ranges": [
+        {
+          "label": "Winter Break",
+          "start_date": "2026-12-21",
+          "end_date": "2027-01-04"
+        }
+      ],
+      "budgets": {
+        "weekday_minutes": 120,
+        "weekend_minutes": 240,
+        "time_bank": {
+          "enabled": true,
+          "rollover_percent": 50,
+          "max_bank_minutes": 90
+        }
+      },
+      "curfews": {
+        "weekday": {
+          "allow_start": "06:30",
+          "allow_end": "21:30"
+        },
+        "weekend": {
+          "allow_start": "07:30",
+          "allow_end": "23:00"
+        },
+        "recurrence_overrides": []
+      },
+      "homework_mode": {
+        "enabled_manual": false,
+        "schedules": [
+          {
+            "days": ["Mon", "Tue", "Wed", "Thu"],
+            "start": "16:00",
+            "end": "17:30"
+          }
+        ],
+        "allowed_apps": [
+          "msedge.exe",
+          "chrome.exe",
+          "WINWORD.EXE"
+        ],
+        "allowed_service_bundles": [
+          "wikipedia",
+          "microsoft_365",
+          "school_portals"
+        ],
+        "allowed_domains": [
+          "docs.google.com",
+          "drive.google.com"
+        ]
+      },
+      "app_rules": {
+        "always_allowed": [
+          {
+            "name": "Microsoft Edge",
+            "path_glob": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
+          },
+          {
+            "name": "Google Chrome",
+            "path_glob": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+          }
+        ],
+        "budgeted": [
+          {
+            "name": "Steam Games",
+            "path_glob": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\*\\*.exe",
+            "count_in_background": false,
+            "daily_cap_minutes": null,
+            "allowed_window": null
+          },
+          {
+            "name": "Discord",
+            "path_glob": "*\\Discord.exe",
+            "count_in_background": false,
+            "daily_cap_minutes": 90,
+            "allowed_window": {
+              "start": "16:00",
+              "end": "21:00"
+            }
+          }
+        ],
+        "blocked": [
+          {
+            "name": "PowerShell",
+            "path_glob": "*\\powershell.exe"
+          }
+        ]
+      },
+      "install_whitelist": {
+        "path_globs": [],
+        "sha256_hashes": [],
+        "authenticode_publishers": [
+          "Valve Corp."
+        ]
+      },
+      "usb_whitelist": [],
+      "dns": {
+        "safe_search_enforced": true,
+        "enabled_services": {
+          "youtube": true,
+          "roblox": true,
+          "discord": true,
+          "minecraft": true,
+          "wikipedia": true,
+          "microsoft_365": true,
+          "school_portals": true
+        },
+        "custom_allow": [],
+        "custom_block": []
+      },
+      "hardware_controls": {
+        "mic_curfew_disable": true,
+        "webcam_curfew_disable": true,
+        "mic_alert_after_curfew": true,
+        "night_audio_mute": false
+      },
+      "chores": [
+        {
+          "id": "dishes",
+          "label": "Unload dishwasher",
+          "reward_minutes": 30,
+          "max_per_day": 1
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+# Rust build outputs
+target/
+**/*.rs.bk
+*.pdb
+*.exe
+*.dll
+*.msi
+
+# Runtime data, snapshots, and secrets
+data/
+certs/
+*.db
+*.db-wal
+*.db-shm
+*.log
+.env
+
+# Frontend / tooling caches if added in Phase 8
+node_modules/
+dist/
+.cache/

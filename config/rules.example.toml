@@ -1,0 +1,273 @@
+schema_version = 1
+
+[normalization]
+lowercase = true
+strip_zero_width = true
+collapse_obfuscated_punctuation = true
+leetspeak_fold = true
+
+[escalation]
+window_minutes = 15
+escalate_to_high_threshold = 50
+default_cooldown_secs = 900
+late_night_mic_bonus_score = 35
+
+[escalation.severity_scores]
+Low = 10
+Medium = 25
+High = 60
+Critical = 100
+
+[global_allowlist]
+stopwords = [
+  "wikipedia",
+  "khan academy",
+  "ixl",
+  "google classroom",
+  "minecraft wiki",
+]
+
+# ---------------------------------------------------------------------------
+# Bypass & Evasion
+# ---------------------------------------------------------------------------
+
+[[rules]]
+id = "evasion_vpn_proxy"
+category = "bypass_evasion"
+severity = "High"
+sources = ["window_title", "dns", "process", "uia"]
+keywords = [
+  "free vpn",
+  "web proxy",
+  "proxy server",
+  "unblock website",
+  "unblock games",
+  "tor browser",
+  "dns changer",
+  "private dns",
+  "hide my ip",
+  "croxyproxy",
+  "ultrasurf",
+  "psiphon",
+]
+regexes = ['\b(vpn|proxy)\s*(unblock|bypass|free)\b']
+whole_word = true
+cooldown_secs = 900
+trigger_snapshot = true
+gloss = "Attempting to use a VPN, proxy, or alternate DNS to bypass web filtering."
+
+[[rules]]
+id = "evasion_tamper_controls"
+category = "bypass_evasion"
+severity = "High"
+sources = ["window_title", "dns", "uia"]
+keywords = [
+  "disable parental controls",
+  "bypass screen time",
+  "how to stop windows service",
+  "bypass uac",
+  "remove admin password",
+  "boot safe mode bypass",
+  "reset bios password",
+]
+whole_word = false
+cooldown_secs = 900
+trigger_snapshot = true
+gloss = "Searching for methods to disable or work around parental controls."
+
+# ---------------------------------------------------------------------------
+# Piracy, Malware & Game Cheats
+# ---------------------------------------------------------------------------
+
+[[rules]]
+id = "malware_game_scams"
+category = "malware_cheats"
+severity = "Medium"
+sources = ["window_title", "dns", "process", "uia"]
+keywords = [
+  "free robux",
+  "robux generator",
+  "free v-bucks",
+  "vbucks generator",
+  "minecraft crack",
+  "tlauncher",
+  "keygen",
+  "cracked games",
+]
+whole_word = false
+cooldown_secs = 1200
+trigger_snapshot = false
+gloss = "Common scam or cracked-game search often bundled with info-stealer malware."
+
+[[rules]]
+id = "malware_executors_cheats"
+category = "malware_cheats"
+severity = "High"
+sources = ["window_title", "dns", "process"]
+keywords = [
+  "cheat engine",
+  "dll injector",
+  "roblox executor",
+  "synapse x",
+  "krnl",
+  "mod menu download",
+  "aimbot download",
+]
+whole_word = false
+cooldown_secs = 900
+trigger_snapshot = true
+gloss = "Game cheat injector or script executor—high risk of trojans or account bans."
+
+# ---------------------------------------------------------------------------
+# Self-Harm & Dangerous Trends (Always Critical)
+# ---------------------------------------------------------------------------
+
+[[rules]]
+id = "safety_self_harm"
+category = "self_harm"
+severity = "Critical"
+sources = ["window_title", "dns", "uia"]
+keywords = [
+  "self harm",
+  "hurt myself",
+  "want to die",
+  "suicide",
+  "unalive myself",
+  "sewer slide",
+  "blackout challenge",
+  "choking game",
+  "benadryl challenge",
+]
+whole_word = false
+cooldown_secs = 300
+trigger_snapshot = true
+gloss = "Potential self-harm language, coded slang ('unalive'/'sewer slide'), or dangerous viral challenge."
+
+# ---------------------------------------------------------------------------
+# Predatory / Grooming Signals (Always Critical)
+# ---------------------------------------------------------------------------
+
+[[rules]]
+id = "safety_grooming_secrecy"
+category = "predatory_grooming"
+severity = "Critical"
+sources = ["uia", "window_title"]
+keywords = [
+  "are you alone",
+  "are your parents home",
+  "don't tell your parents",
+  "keep this our secret",
+  "send me a pic",
+  "send a photo of yourself",
+  "turn on your cam",
+  "move to snap",
+  "move to telegram",
+  "gnoc",
+]
+whole_word = false
+cooldown_secs = 300
+trigger_snapshot = true
+gloss = "Grooming indicator: secrecy request, checking supervision, moving to private chat, or 'gnoc' (get naked on cam)."
+
+[[rules]]
+id = "safety_stranger_chat"
+category = "predatory_grooming"
+severity = "High"
+sources = ["window_title", "dns", "uia"]
+keywords = [
+  "chat with strangers",
+  "random video chat",
+  "omegle",
+  "ometv",
+  "monkey app",
+  "chatroulette",
+  "kik messenger",
+]
+whole_word = false
+cooldown_secs = 600
+trigger_snapshot = true
+gloss = "Unmoderated anonymous stranger text or video chat platform."
+
+# ---------------------------------------------------------------------------
+# Coded Slang & Emoji Signals (Feed Sliding-Window Escalation)
+# ---------------------------------------------------------------------------
+
+[[rules]]
+id = "slang_parent_alert_codes"
+category = "slang_context"
+severity = "Low"
+sources = ["uia"]
+keywords = [
+  "cd9",
+  "p999",
+  "pir",
+  "pos",
+  "finsta",
+]
+whole_word = true
+cooldown_secs = 900
+trigger_snapshot = false
+stopwords = ["point of sale", "cash register", "math"]
+gloss = "Youth chat codes for hiding activity from parents: CD9/P999/PIR/POS (parent nearby/watching), finsta (hidden secondary account)."
+
+[[rules]]
+id = "slang_bullying_harassment"
+category = "cyberbullying"
+severity = "High"
+sources = ["uia", "window_title"]
+keywords = [
+  "kys",
+  "kill yourself",
+  "nobody likes you",
+  "go die",
+  "doxx",
+  "swatting",
+]
+whole_word = true
+cooldown_secs = 600
+trigger_snapshot = true
+gloss = "Severe harassment, 'kys' (kill yourself), or doxxing/swatting threat."
+
+[[rules]]
+id = "slang_substances_emojis"
+category = "substances"
+severity = "Medium"
+sources = ["uia", "window_title", "dns"]
+keywords = [
+  "buy vape",
+  "elfbar",
+  "geek bar",
+  "buy weed",
+  "xanax",
+  "plug 🔌",
+  "🔌🍁",
+  "❄️💊",
+]
+whole_word = false
+cooldown_secs = 1200
+trigger_snapshot = false
+gloss = "Substance reference or common dealer emoji shorthand (plug/leaf/snow/pill)."
+
+# ---------------------------------------------------------------------------
+# Adult / Explicit & Gambling
+# ---------------------------------------------------------------------------
+
+[[rules]]
+id = "adult_explicit_gambling"
+category = "adult_gambling"
+severity = "High"
+sources = ["window_title", "dns", "uia"]
+keywords = [
+  "onlyfans",
+  "chaturbate",
+  "live cam",
+  "online casino",
+  "sportsbet",
+  "stake.com",
+  "csgo gambling",
+  "case battle",
+]
+whole_word = false
+cooldown_secs = 900
+trigger_snapshot = true
+gloss = "Adult content platform or real-money / skin-gambling site."
