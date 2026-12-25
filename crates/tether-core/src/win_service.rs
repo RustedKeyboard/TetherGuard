@@ -39,6 +39,8 @@ pub struct ServiceSpec {
     pub install_rel_path: PathBuf,
     pub migrate_key_id: Option<String>,
     pub strip_stamped_trailer: bool,
+    pub extra_args: Vec<String>,
+    pub start_on_install: bool,
 }
 
 impl ServiceSpec {
@@ -58,6 +60,8 @@ impl ServiceSpec {
             install_rel_path: install_rel_path.into(),
             migrate_key_id: None,
             strip_stamped_trailer: false,
+            extra_args: Vec::new(),
+            start_on_install: true,
         }
     }
 
@@ -65,6 +69,37 @@ impl ServiceSpec {
     pub fn with_strip_stamped_trailer(mut self, strip: bool) -> Self {
         self.strip_stamped_trailer = strip;
         self
+    }
+
+    /// Append extra CLI arguments to the Windows SCM `binPath=` command line after `--service <name>`.
+    pub fn with_extra_args(mut self, args: Vec<String>) -> Self {
+        self.extra_args = args;
+        self
+    }
+
+    /// Control whether `install_windows_service_spec` immediately runs `sc.exe start`.
+    /// Set to `false` when installing from an already-running process holding the same ports.
+    pub fn with_start_on_install(mut self, start: bool) -> Self {
+        self.start_on_install = start;
+        self
+    }
+
+    /// Format the full Windows SCM `binPath=` string (`"<exe>" --service <name> [extra_args...]`).
+    pub fn build_bin_path(&self) -> String {
+        let target = self.install_target_path();
+        let mut parts = vec![
+            format!("\"{}\"", target.display()),
+            "--service".to_string(),
+            self.service_name.clone(),
+        ];
+        for arg in &self.extra_args {
+            if arg.contains(' ') || arg.contains('\t') {
+                parts.push(format!("\"{}\"", arg.replace('"', "\\\"")));
+            } else {
+                parts.push(arg.clone());
+            }
+        }
+        parts.join(" ")
     }
 
     /// Canonical `ServiceSpec` for a Tether desktop/server agent key ID.
@@ -93,6 +128,8 @@ impl ServiceSpec {
             install_rel_path: PathBuf::from("agents").join(&short).join("tether-agent.exe"),
             migrate_key_id: Some(client_key_id.to_string()),
             strip_stamped_trailer: false,
+            extra_args: Vec::new(),
+            start_on_install: true,
         }
     }
 
@@ -107,6 +144,28 @@ impl ServiceSpec {
     /// Resolve the full installed binary path for this service.
     pub fn install_target_path(&self) -> PathBuf {
         self.system_data_base_dir().join(&self.install_rel_path)
+    }
+}
+
+/// Returns true if `std::env::current_exe()` matches `target` (after canonicalization when possible).
+pub fn is_running_from_path(target: &std::path::Path) -> bool {
+    let Ok(current) = std::env::current_exe() else {
+        return false;
+    };
+    match (std::fs::canonicalize(&current), std::fs::canonicalize(target)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => {
+            #[cfg(windows)]
+            {
+                current
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&target.to_string_lossy())
+            }
+            #[cfg(not(windows))]
+            {
+                current == target
+            }
+        }
     }
 }
 
@@ -525,7 +584,7 @@ pub mod windows_impl {
 
         copy_self_to_system_path(&target, spec.strip_stamped_trailer)?;
 
-        let bin_path = format!("\"{}\" --service {}", target.display(), svc_name);
+        let bin_path = spec.build_bin_path();
         let sc_out = if exists {
             Command::new("sc.exe")
                 .args([
@@ -594,30 +653,38 @@ pub mod windows_impl {
             .creation_flags(CREATE_NO_WINDOW)
             .output();
 
-        let start_out = Command::new("sc.exe")
-            .args(["start", svc_name])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("Failed to execute sc.exe start: {}", e))?;
+        if spec.start_on_install {
+            let start_out = Command::new("sc.exe")
+                .args(["start", svc_name])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("Failed to execute sc.exe start: {}", e))?;
 
-        if !start_out.status.success() {
-            let stdout = String::from_utf8_lossy(&start_out.stdout);
-            let stderr = String::from_utf8_lossy(&start_out.stderr);
-            if !stdout.contains("1056") && !stderr.contains("1056") {
-                return Err(format!(
-                    "Service '{}' was created but failed to start: {} {}",
-                    svc_name,
-                    stderr.trim(),
-                    stdout.trim()
-                ));
+            if !start_out.status.success() {
+                let stdout = String::from_utf8_lossy(&start_out.stdout);
+                let stderr = String::from_utf8_lossy(&start_out.stderr);
+                if !stdout.contains("1056") && !stderr.contains("1056") {
+                    return Err(format!(
+                        "Service '{}' was created but failed to start: {} {}",
+                        svc_name,
+                        stderr.trim(),
+                        stdout.trim()
+                    ));
+                }
             }
-        }
 
-        Ok(format!(
-            "Installed and started Windows Service '{}' ({})",
-            svc_name,
-            target.display()
-        ))
+            Ok(format!(
+                "Installed and started Windows Service '{}' ({})",
+                svc_name,
+                target.display()
+            ))
+        } else {
+            Ok(format!(
+                "Installed Windows Service '{}' ({}) with automatic startup at boot",
+                svc_name,
+                target.display()
+            ))
+        }
     }
 
     /// Install (or update) and start the standard Tether Agent Windows Service.

@@ -7,7 +7,7 @@ use crate::auth::{
     authenticate_headers, authenticate_parent, build_clear_cookie_header,
     build_session_cookie_header, hash_password, mint_session_for_parent, now_unix_epoch,
     redeem_mobile_pairing, render_qr_svg, setup_initial_parent, start_mobile_pairing,
-    AuthenticatedParent,
+    AuthenticatedParent, ParentRole,
 };
 use crate::error::ServerError;
 use crate::event_bus::ServerEvent;
@@ -21,7 +21,7 @@ use crate::tunnel_server::{
 };
 use axum::body::Bytes;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, SET_COOKIE,
     X_CONTENT_TYPE_OPTIONS,
@@ -30,7 +30,8 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
+use std::net::{IpAddr, SocketAddr};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use futures_util::stream::{Stream, StreamExt};
@@ -124,6 +125,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/audit", get(get_audit))
         .route("/api/v1/offline-totp", get(get_offline_totp))
         .route("/api/v1/offline-totp/rotate", post(post_rotate_offline_totp))
+        .route(
+            "/api/v1/server/persistence",
+            get(get_server_persistence).post(post_server_persistence),
+        )
         .route("/api/v1/events/stream", get(events_sse))
         .route("/api/v1/ws", get(events_ws));
 
@@ -148,6 +153,7 @@ fn require_auth(
     state: &AppState,
     headers: &HeaderMap,
     is_mutation: bool,
+    required_role: ParentRole,
 ) -> Result<AuthenticatedParent, ServerError> {
     let parent = authenticate_headers(&state.store, headers)?;
     if is_mutation && parent.via_cookie {
@@ -163,7 +169,75 @@ fn require_auth(
             ));
         }
     }
+    if !parent.has_role(required_role) {
+        return Err(ServerError::Forbidden(format!(
+            "Role '{}' does not have '{}' permission for this operation",
+            parent.role,
+            required_role.as_str()
+        )));
+    }
     Ok(parent)
+}
+
+fn extract_client_ip(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    trust_proxy_headers: bool,
+) -> String {
+    if trust_proxy_headers {
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            if let Some(first) = xff.split(',').next().map(str::trim) {
+                if let Ok(ip) = first.parse::<IpAddr>() {
+                    return ip.to_string();
+                }
+            }
+        }
+        if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+            if let Ok(ip) = xri.trim().parse::<IpAddr>() {
+                return ip.to_string();
+            }
+        }
+    }
+    peer.map(|a| a.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn check_rate_limit(state: &AppState, keys: &[String], message: &str) -> Result<(), ServerError> {
+    let retry_after = state
+        .login_limiter
+        .lock()
+        .map_err(|_| ServerError::Internal("Login rate limiter mutex poisoned".to_string()))?
+        .check_retry_after(keys);
+    if let Some(retry_after_secs) = retry_after {
+        return Err(ServerError::TooManyRequests {
+            message: message.to_string(),
+            retry_after_secs,
+        });
+    }
+    Ok(())
+}
+
+fn record_rate_limit_failure(
+    state: &AppState,
+    keys: &[String],
+    audit_action: &str,
+    client_ip: &str,
+    detail: serde_json::Value,
+) {
+    let outcome = state
+        .login_limiter
+        .lock()
+        .ok()
+        .map(|mut lim| lim.record_failure(keys));
+    if let Some((true, true)) = outcome {
+        let _ = state.record_audit("system", "System", audit_action, client_ip, detail);
+    }
+}
+
+fn clear_rate_limit(state: &AppState, keys: &[String]) {
+    if let Ok(mut lim) = state.login_limiter.lock() {
+        lim.clear(keys);
+    }
 }
 
 fn cookie_is_secure(state: &AppState) -> bool {
@@ -318,9 +392,28 @@ fn default_device_label() -> String {
 
 async fn auth_login(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<LoginRequest>,
 ) -> Result<Response, ServerError> {
-    let (parent, raw_token, expires_at) = authenticate_parent(
+    let client_ip = extract_client_ip(
+        &headers,
+        peer.map(|p| p.0 .0),
+        state.config.server.trust_proxy_headers,
+    );
+    let mut keys = vec![format!("ip:{}", client_ip)];
+    let norm_id = req.id.trim().to_ascii_lowercase();
+    if !norm_id.is_empty() {
+        keys.push(format!("acct:{}", norm_id));
+    }
+
+    check_rate_limit(
+        &state,
+        &keys,
+        "Too many failed login attempts; please try again later",
+    )?;
+
+    let (parent, raw_token, expires_at) = match authenticate_parent(
         &state.store,
         &req.id,
         &req.password,
@@ -328,14 +421,29 @@ async fn auth_login(
         &req.device_label,
         state.config.auth.session_ttl_hours,
         state.config.auth.require_mfa,
-    )?;
+    ) {
+        Ok(ok) => ok,
+        Err(ServerError::Unauthorized(msg)) => {
+            record_rate_limit_failure(
+                &state,
+                &keys,
+                "login_rate_limited",
+                &client_ip,
+                json!({ "account_id": norm_id }),
+            );
+            return Err(ServerError::Unauthorized(msg));
+        }
+        Err(e) => return Err(e),
+    };
+
+    clear_rate_limit(&state, &keys);
 
     let _ = state.record_audit(
         &parent.id,
         &parent.display_name,
         "parent_login",
         &parent.id,
-        json!({ "device_label": req.device_label }),
+        json!({ "device_label": req.device_label, "client_ip": client_ip }),
     );
 
     let cookie = build_session_cookie_header(
@@ -384,7 +492,7 @@ async fn auth_me(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let parent = require_auth(&state, &headers, false)?;
+    let parent = require_auth(&state, &headers, false, ParentRole::Viewer)?;
     let parents: Vec<_> = state
         .store
         .list_parents_public()?
@@ -419,7 +527,8 @@ async fn auth_create_parent(
     headers: HeaderMap,
     Json(req): Json<CreateParentRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
+    let parsed_role = ParentRole::parse_strict(&req.role)?;
     let clean_id = req.id.trim().to_string();
     if clean_id.is_empty() || clean_id.len() > 64 {
         return Err(ServerError::BadRequest("Invalid parent id".to_string()));
@@ -444,7 +553,7 @@ async fn auth_create_parent(
     let rec = ParentRecord {
         id: clean_id.clone(),
         display_name: req.display_name.trim().to_string(),
-        role: req.role.trim().to_string(),
+        role: parsed_role.as_str().to_string(),
         password_hash,
         totp_secret_base32: totp_secret.clone(),
         totp_last_step: None,
@@ -473,7 +582,7 @@ async fn auth_pairing_start(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Viewer)?;
     let (token, pairing_uri, qr_svg, expires_at) = start_mobile_pairing(
         &state.store,
         &actor.id,
@@ -508,14 +617,41 @@ fn default_mobile_label() -> String {
 
 async fn auth_pairing_redeem(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<RedeemPairingRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let (parent, session_token, expires_at) = redeem_mobile_pairing(
+    let client_ip = extract_client_ip(
+        &headers,
+        peer.map(|p| p.0 .0),
+        state.config.server.trust_proxy_headers,
+    );
+    let keys = vec![format!("pair_ip:{}", client_ip)];
+    check_rate_limit(
+        &state,
+        &keys,
+        "Too many invalid pairing attempts; please try again later",
+    )?;
+    let (parent, session_token, expires_at) = match redeem_mobile_pairing(
         &state.store,
         &req.token,
         &req.device_label,
         state.config.auth.session_ttl_hours,
-    )?;
+    ) {
+        Ok(ok) => ok,
+        Err(ServerError::Unauthorized(msg)) => {
+            record_rate_limit_failure(
+                &state,
+                &keys,
+                "pairing_rate_limited",
+                &client_ip,
+                json!({}),
+            );
+            return Err(ServerError::Unauthorized(msg));
+        }
+        Err(e) => return Err(e),
+    };
+    clear_rate_limit(&state, &keys);
     let _ = state.record_audit(
         &parent.id,
         &parent.display_name,
@@ -550,16 +686,42 @@ struct PairRequest {
 async fn auth_pair(
     State(state): State<AppState>,
     headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     payload: Option<Json<PairRequest>>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
     let req = payload.map(|j| j.0).unwrap_or_default();
     if let Some(raw_token) = req.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let (parent, session_token, expires_at) = redeem_mobile_pairing(
+        let client_ip = extract_client_ip(
+            &headers,
+            peer.map(|p| p.0 .0),
+            state.config.server.trust_proxy_headers,
+        );
+        let keys = vec![format!("pair_ip:{}", client_ip)];
+        check_rate_limit(
+            &state,
+            &keys,
+            "Too many invalid pairing attempts; please try again later",
+        )?;
+        let (parent, session_token, expires_at) = match redeem_mobile_pairing(
             &state.store,
             raw_token,
             &req.device_label,
             state.config.auth.session_ttl_hours,
-        )?;
+        ) {
+            Ok(ok) => ok,
+            Err(ServerError::Unauthorized(msg)) => {
+                record_rate_limit_failure(
+                    &state,
+                    &keys,
+                    "pairing_rate_limited",
+                    &client_ip,
+                    json!({}),
+                );
+                return Err(ServerError::Unauthorized(msg));
+            }
+            Err(e) => return Err(e),
+        };
+        clear_rate_limit(&state, &keys);
         let token_sha256 = sha256_hex(session_token.as_bytes());
         let _ = state.record_audit(
             &parent.id,
@@ -581,7 +743,7 @@ async fn auth_pair(
         })));
     }
 
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Viewer)?;
     let (token, pairing_uri, qr_svg, expires_at) = start_mobile_pairing(
         &state.store,
         &actor.id,
@@ -608,8 +770,13 @@ async fn auth_list_sessions(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let _actor = require_auth(&state, &headers, false)?;
-    let sessions = state.store.list_sessions(None)?;
+    let actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
+    let filter = if actor.has_role(ParentRole::Admin) {
+        None
+    } else {
+        Some(actor.id.as_str())
+    };
+    let sessions = state.store.list_sessions(filter)?;
     Ok(Json(json!({ "sessions": sessions })))
 }
 
@@ -618,7 +785,18 @@ async fn auth_revoke_session(
     headers: HeaderMap,
     AxumPath(token_sha256): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Viewer)?;
+    let Some(sess) = state.store.get_session(&token_sha256)? else {
+        return Err(ServerError::NotFound(format!(
+            "Active session '{}' not found",
+            token_sha256
+        )));
+    };
+    if !actor.has_role(ParentRole::Admin) && sess.parent_id != actor.id {
+        return Err(ServerError::Forbidden(
+            "Cannot revoke another parent's session".to_string(),
+        ));
+    }
     let changed = state.store.revoke_session_returning_changed(&token_sha256)?;
     if !changed {
         return Err(ServerError::NotFound(format!(
@@ -656,7 +834,7 @@ async fn auth_register_push_token(
     headers: HeaderMap,
     Json(req): Json<RegisterPushTokenRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Viewer)?;
     let clean_provider = req.provider.trim().to_ascii_lowercase();
     let clean_provider = if clean_provider.is_empty() {
         "unifiedpush".to_string()
@@ -712,7 +890,7 @@ async fn auth_unregister_push_token(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Viewer)?;
     let _ = state.store.delete_push_token(&actor.session_token_sha256)?;
     state.record_audit(
         &actor.id,
@@ -734,7 +912,7 @@ async fn get_overview(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let _actor = require_auth(&state, &headers, false)?;
+    let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
     let (policy, rev) = state.current_policy()?;
     let machines = state.store.list_machines()?;
     let alerts = state.store.list_alert_events(200)?;
@@ -849,7 +1027,7 @@ async fn get_kids(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let _actor = require_auth(&state, &headers, false)?;
+    let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
     let (policy, rev) = state.current_policy()?;
     Ok(Json(json!({
         "revision_id": rev,
@@ -870,7 +1048,7 @@ async fn post_kid_bonus(
     AxumPath(profile_id): AxumPath<String>,
     Json(req): Json<BonusRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Operator)?;
     if req.minutes == 0 || req.minutes > 480 {
         return Err(ServerError::BadRequest(
             "minutes must be between 1 and 480".to_string(),
@@ -912,7 +1090,7 @@ async fn post_kid_homework(
     AxumPath(profile_id): AxumPath<String>,
     Json(req): Json<HomeworkRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Operator)?;
     let (mut policy, _) = state.current_policy()?;
     let Some(profile) = policy.profile_mut(&profile_id) else {
         return Err(ServerError::NotFound(format!(
@@ -965,7 +1143,7 @@ async fn post_kid_allow_installs(
     AxumPath(profile_id): AxumPath<String>,
     Json(req): Json<AllowInstallsRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
     let (policy, _) = state.current_policy()?;
     if policy.profile(&profile_id).is_none() {
         return Err(ServerError::NotFound(format!(
@@ -1013,7 +1191,7 @@ async fn get_policy(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let _actor = require_auth(&state, &headers, false)?;
+    let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
     let (policy, rev) = state.current_policy()?;
     let dns_config = state.current_dns_config()?;
     Ok(Json(json!({
@@ -1035,7 +1213,7 @@ async fn put_policy(
     headers: HeaderMap,
     Json(req): Json<PutPolicyRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
     req.policy.validate()?;
 
     let now = now_unix_epoch();
@@ -1072,7 +1250,7 @@ async fn get_rules(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let _actor = require_auth(&state, &headers, false)?;
+    let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
     let rules_toml = state.current_rules_toml()?;
     let parsed = RulesDocument::from_toml_str(&rules_toml)?;
     Ok(Json(json!({
@@ -1091,7 +1269,7 @@ async fn put_rules(
     headers: HeaderMap,
     Json(req): Json<PutRulesRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
     let parsed = RulesDocument::from_toml_str(&req.rules_toml)?;
     state
         .store
@@ -1124,7 +1302,7 @@ async fn get_machines(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let _actor = require_auth(&state, &headers, false)?;
+    let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
     let machines = state.store.list_machines()?;
     let online_ids = state.agents.online_machine_ids().await;
     let (keys, groups) = {
@@ -1150,7 +1328,7 @@ async fn get_machine_targets(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let _actor = require_auth(&state, &headers, false)?;
+    let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
     Ok(Json(json!({
         "targets": available_targets(),
     })))
@@ -1200,7 +1378,7 @@ async fn post_generate_client(
     headers: HeaderMap,
     Json(req): Json<GenerateClientRequest>,
 ) -> Result<Response, ServerError> {
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
     let device_name = req.device_name.trim().to_string();
     if device_name.is_empty() {
         return Err(ServerError::BadRequest(
@@ -1308,7 +1486,7 @@ async fn post_enroll_machine(
     headers: HeaderMap,
     Json(req): Json<EnrollMachineRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
     let group_id = match req.group_id {
         Some(g) if !g.trim().is_empty() => g.trim().to_string(),
         _ => state.default_group_id()?,
@@ -1363,7 +1541,7 @@ async fn post_revoke_machine(
     headers: HeaderMap,
     AxumPath(key_id): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
     let revoked_rec = {
         let mut pki = state
             .pki
@@ -1410,7 +1588,7 @@ async fn get_alerts(
     headers: HeaderMap,
     Query(q): Query<LimitQuery>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let _actor = require_auth(&state, &headers, false)?;
+    let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
     let alerts = state.store.list_alert_events(q.limit)?;
     Ok(Json(json!({ "alerts": alerts })))
 }
@@ -1420,7 +1598,7 @@ async fn post_ack_alert(
     headers: HeaderMap,
     AxumPath(id): AxumPath<i64>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Operator)?;
     let updated = state.store.acknowledge_alert(id, &actor.display_name)?;
     if !updated {
         return Err(ServerError::NotFound(format!("Alert #{} not found", id)));
@@ -1439,7 +1617,7 @@ async fn get_snapshots(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let _actor = require_auth(&state, &headers, false)?;
+    let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
     let snapshots = state.store.list_snapshots(100)?;
     Ok(Json(json!({ "snapshots": snapshots })))
 }
@@ -1449,7 +1627,7 @@ async fn get_snapshot_image(
     headers: HeaderMap,
     AxumPath(alert_id): AxumPath<String>,
 ) -> Result<Response, ServerError> {
-    let _actor = require_auth(&state, &headers, false)?;
+    let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
     let jpeg = state
         .store
         .load_snapshot_jpeg(&alert_id)?
@@ -1475,7 +1653,7 @@ async fn post_pin_snapshot(
     AxumPath(alert_id): AxumPath<String>,
     Json(req): Json<PinRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Operator)?;
     let updated = state.store.set_snapshot_pinned(&alert_id, req.pinned)?;
     if !updated {
         return Err(ServerError::NotFound(format!(
@@ -1498,7 +1676,7 @@ async fn delete_snapshot(
     headers: HeaderMap,
     AxumPath(alert_id): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
     let deleted = state.store.delete_unpinned_snapshot(&alert_id)?;
     if !deleted {
         return Err(ServerError::NotFound(format!(
@@ -1525,7 +1703,7 @@ async fn get_approvals(
     headers: HeaderMap,
     Query(q): Query<LimitQuery>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let _actor = require_auth(&state, &headers, false)?;
+    let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
     let (policy, _) = state.current_policy()?;
     let pending = state.store.list_pending_approvals(q.limit)?;
     let items: Vec<serde_json::Value> = pending
@@ -1586,7 +1764,22 @@ async fn post_resolve_approval(
     AxumPath(id): AxumPath<i64>,
     Json(req): Json<ResolveApprovalRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = ActionActor::from(&require_auth(&state, &headers, true)?);
+    let parent = require_auth(&state, &headers, true, ParentRole::Operator)?;
+    if req.decision.trim().eq_ignore_ascii_case("approve") {
+        if let Some(ev) = state.store.get_alert_event(id)? {
+            if matches!(
+                ev.event_kind.as_str(),
+                "InstallBlocked" | "UsbBlocked" | "DnsBlocked"
+            ) && !parent.has_role(ParentRole::Admin)
+            {
+                return Err(ServerError::Forbidden(format!(
+                    "Role '{}' cannot approve '{}' security exceptions (requires 'admin')",
+                    parent.role, ev.event_kind
+                )));
+            }
+        }
+    }
+    let actor = ActionActor::from(&parent);
     let result = resolve_approval_item(&state, &actor, id, req).await?;
     Ok(Json(result))
 }
@@ -1605,7 +1798,7 @@ async fn get_audit(
     headers: HeaderMap,
     Query(q): Query<LimitQuery>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let _actor = require_auth(&state, &headers, false)?;
+    let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
     let entries = state.store.list_audit(q.limit)?;
     let chain_valid = state.store.verify_audit_chain()?;
     Ok(Json(json!({
@@ -1618,7 +1811,7 @@ async fn get_offline_totp(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let _actor = require_auth(&state, &headers, false)?;
+    let _actor = require_auth(&state, &headers, false, ParentRole::Admin)?;
     let secret = state.current_offline_totp_secret()?;
     let verifier =
         OfflineTotpVerifier::from_base32_secret(&secret, state.offline_totp_config.clone())?;
@@ -1637,7 +1830,7 @@ async fn post_rotate_offline_totp(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
     let secret = OfflineTotpVerifier::generate_secret_base32()?;
     state
         .store
@@ -1673,7 +1866,7 @@ async fn events_sse(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ServerError> {
-    let _actor = require_auth(&state, &headers, false)?;
+    let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
     let rx = state.event_bus.subscribe();
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         loop {
@@ -1696,7 +1889,7 @@ async fn events_ws(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ServerError> {
-    let _actor = require_auth(&state, &headers, false)?;
+    let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
     let bus = state.event_bus.clone();
     Ok(ws.on_upgrade(move |socket| drive_ws(socket, bus)))
 }
@@ -1749,7 +1942,17 @@ async fn post_kid_action(
     AxumPath(profile_id): AxumPath<String>,
     Json(req): Json<KidActionRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = ActionActor::from(&require_auth(&state, &headers, true)?);
+    let required_role = match &req {
+        KidActionRequest::AllowInstalls { .. }
+        | KidActionRequest::ToggleTrustMode { .. }
+        | KidActionRequest::UpdateHardwareControls { .. } => ParentRole::Admin,
+        KidActionRequest::Lock { .. }
+        | KidActionRequest::GrantBonus { .. }
+        | KidActionRequest::ToggleHomework { .. }
+        | KidActionRequest::ToggleHoliday { .. }
+        | KidActionRequest::RequestSnapshot { .. } => ParentRole::Operator,
+    };
+    let actor = ActionActor::from(&require_auth(&state, &headers, true, required_role)?);
     let result = execute_kid_action(&state, &actor, &profile_id, req).await?;
     Ok(Json(result))
 }
@@ -1771,7 +1974,7 @@ async fn get_accounts(
     headers: HeaderMap,
     Query(q): Query<AccountsQuery>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let _actor = require_auth(&state, &headers, false)?;
+    let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
     let accounts = state
         .store
         .list_discovered_accounts(q.machine_id.as_deref(), q.unassigned)?;
@@ -1822,7 +2025,7 @@ async fn post_bind_account(
     headers: HeaderMap,
     Json(req): Json<BindAccountRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
     let machine_id = req.machine_id.trim();
     let norm_sid = normalize_sid(&req.os_user_id);
     let profile_id = req.profile_id.trim();
@@ -1937,7 +2140,7 @@ async fn post_unbind_account(
     headers: HeaderMap,
     Json(req): Json<UnbindAccountRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
     let machine_id = req.machine_id.trim();
     let norm_sid = normalize_sid(&req.os_user_id);
     if machine_id.is_empty() || norm_sid.is_empty() {
@@ -2004,7 +2207,7 @@ async fn post_backup_export(
     headers: HeaderMap,
     payload: Option<Json<BackupExportRequest>>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
     let req = payload.map(|j| j.0).unwrap_or_default();
     let now = now_unix_epoch();
     let bundle = state
@@ -2032,7 +2235,7 @@ async fn post_backup_import(
     headers: HeaderMap,
     Json(req): Json<BackupImportRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
     let now = now_unix_epoch();
     let restored =
         state
@@ -2080,7 +2283,7 @@ async fn get_updates(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let _actor = require_auth(&state, &headers, false)?;
+    let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
     let updates = state.store.list_agent_updates()?;
     Ok(Json(json!({
         "signing_pubkey_hex": state.signing_key.public_key_hex(),
@@ -2107,7 +2310,7 @@ async fn post_publish_update(
     headers: HeaderMap,
     Json(req): Json<PublishUpdateRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
     let version = req.version.trim();
     if version.is_empty() || version.len() > 64 {
         return Err(ServerError::BadRequest(
@@ -2183,7 +2386,7 @@ async fn post_push_update(
     AxumPath(version): AxumPath<String>,
     payload: Option<Json<PushUpdateRequest>>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let actor = require_auth(&state, &headers, true)?;
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
     let req = payload.map(|j| j.0).unwrap_or_default();
     let canonical_target = match req.target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(t) => Some(
@@ -2222,7 +2425,7 @@ async fn post_push_update(
     }
 
     let inline = if req.inline_payload {
-        Some(BASE64.encode(&bytes))
+        Some(bytes)
     } else {
         None
     };
@@ -2272,7 +2475,7 @@ async fn get_update_binary(
     AxumPath(version): AxumPath<String>,
     Query(q): Query<UpdateTargetQuery>,
 ) -> Result<Response, ServerError> {
-    let _actor = require_auth(&state, &headers, false)?;
+    let _actor = require_auth(&state, &headers, false, ParentRole::Admin)?;
     let canonical_target = match q.target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(t) => Some(
             parse_update_target(t)
@@ -2309,4 +2512,79 @@ async fn get_update_binary(
         hdrs.insert(HeaderName::from_static("x-tetherguard-target"), v);
     }
     Ok(resp)
+}
+
+#[derive(Deserialize)]
+struct ToggleServerPersistenceRequest {
+    enabled: bool,
+}
+
+async fn get_server_persistence(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let _actor = require_auth(&state, &headers, false, ParentRole::Admin)?;
+    let backend = state.persistence.clone();
+    let spec = state.runtime_spec.clone();
+    let status = tokio::task::spawn_blocking(move || backend.status(&spec))
+        .await
+        .map_err(|e| ServerError::Internal(format!("Persistence status task failed: {}", e)))?;
+    Ok(Json(json!({
+        "status": status,
+        "runtime": {
+            "http_bind": state.config.server.http_bind,
+            "tunnel_bind": state.config.tunnel.bind_addr,
+            "data_dir": state.data_dir.to_string_lossy(),
+            "signing_pubkey_hex": state.signing_key.public_key_hex(),
+        }
+    })))
+}
+
+async fn post_server_persistence(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ToggleServerPersistenceRequest>,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
+    let backend = state.persistence.clone();
+    let spec = state.runtime_spec.clone();
+    let enabled = req.enabled;
+    let result = tokio::task::spawn_blocking(move || {
+        let msg = if enabled {
+            // Do not start a second server process over the currently running sockets;
+            // register boot/logon auto-start persistence cleanly.
+            backend.install(&spec, false)?
+        } else {
+            backend.uninstall(&spec)?
+        };
+        let status = backend.status(&spec);
+        Ok::<_, String>((msg, status))
+    })
+    .await
+    .map_err(|e| ServerError::Internal(format!("Persistence toggle task failed: {}", e)))?;
+
+    let (message, status) = result.map_err(ServerError::BadRequest)?;
+    let action_name = if enabled {
+        "server_persistence_enabled"
+    } else {
+        "server_persistence_disabled"
+    };
+    state.record_audit(
+        &actor.id,
+        &actor.display_name,
+        action_name,
+        &status.service_or_task_name,
+        json!({
+            "enabled": enabled,
+            "installed": status.installed,
+            "mechanism": status.mechanism,
+            "message": message,
+        }),
+    )?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "message": message,
+        "status": status,
+    })))
 }

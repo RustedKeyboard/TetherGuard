@@ -8,7 +8,9 @@ use tether_core::signing::{verify_ed25519_signature_hex, Ed25519SigningKey};
 /// or control-plane / upstream DNS endpoints (Windows Safety Invariant #1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelfProtectionScope {
-    pub protected_exe_names: Vec<String>,
+    /// Exact absolute paths to trusted TetherGuard binaries (never matched by bare filename).
+    pub protected_exe_paths: Vec<String>,
+    /// Rooted directory globs for privileged TetherGuard install/data directories.
     pub protected_path_globs: Vec<String>,
     pub always_exempt_domains: Vec<String>,
 }
@@ -16,11 +18,7 @@ pub struct SelfProtectionScope {
 impl Default for SelfProtectionScope {
     fn default() -> Self {
         Self {
-            protected_exe_names: vec![
-                "guard-agent.exe".to_string(),
-                "guard-helper.exe".to_string(),
-                "tether-agent.exe".to_string(),
-            ],
+            protected_exe_paths: Vec::new(),
             protected_path_globs: vec![
                 "C:\\ProgramData\\TetherGuard\\*".to_string(),
                 "C:\\Program Files\\TetherGuard\\*".to_string(),
@@ -31,6 +29,54 @@ impl Default for SelfProtectionScope {
 }
 
 impl SelfProtectionScope {
+    pub fn with_protected_exe_path(mut self, path: impl Into<String>) -> Self {
+        self.add_protected_exe_path(path);
+        self
+    }
+
+    pub fn add_protected_exe_path(&mut self, path: impl Into<String>) {
+        let candidate = path.into();
+        let Some((norm_cand, cand_ci)) = normalize_absolute_path(&candidate) else {
+            return;
+        };
+        let exists = self.protected_exe_paths.iter().any(|existing| {
+            normalize_absolute_path(existing).is_some_and(|(norm_ex, ex_ci)| {
+                if cand_ci || ex_ci {
+                    norm_ex.eq_ignore_ascii_case(&norm_cand)
+                } else {
+                    norm_ex == norm_cand
+                }
+            })
+        });
+        if !exists {
+            self.protected_exe_paths.push(candidate);
+        }
+    }
+
+    pub fn with_protected_path_glob(mut self, glob: impl Into<String>) -> Self {
+        self.add_protected_path_glob(glob);
+        self
+    }
+
+    pub fn add_protected_path_glob(&mut self, glob: impl Into<String>) {
+        let candidate = glob.into();
+        let Some((norm_cand, cand_ci)) = normalize_protected_glob(&candidate) else {
+            return;
+        };
+        let exists = self.protected_path_globs.iter().any(|existing| {
+            normalize_protected_glob(existing).is_some_and(|(norm_ex, ex_ci)| {
+                if cand_ci || ex_ci {
+                    norm_ex.eq_ignore_ascii_case(&norm_cand)
+                } else {
+                    norm_ex == norm_cand
+                }
+            })
+        });
+        if !exists {
+            self.protected_path_globs.push(candidate);
+        }
+    }
+
     pub fn with_exempt_domains<I, S>(mut self, domains: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -42,17 +88,33 @@ impl SelfProtectionScope {
     }
 
     pub fn is_protected_process(&self, exe_path: &str) -> bool {
-        let base = extract_basename(exe_path).to_ascii_lowercase();
-        if self
-            .protected_exe_names
-            .iter()
-            .any(|p| p.trim().eq_ignore_ascii_case(&base))
-        {
+        let Some((norm_exe, exe_ci)) = normalize_absolute_path(exe_path) else {
+            return false;
+        };
+
+        if self.protected_exe_paths.iter().any(|p| {
+            let Some((norm_p, p_ci)) = normalize_absolute_path(p) else {
+                return false;
+            };
+            if exe_ci || p_ci {
+                norm_p.eq_ignore_ascii_case(&norm_exe)
+            } else {
+                norm_p == norm_exe
+            }
+        }) {
             return true;
         }
-        self.protected_path_globs
-            .iter()
-            .any(|glob| path_glob_matches(glob, exe_path))
+
+        self.protected_path_globs.iter().any(|glob| {
+            let Some((norm_glob, glob_ci)) = normalize_protected_glob(glob) else {
+                return false;
+            };
+            if exe_ci || glob_ci {
+                wildcard_match(&norm_glob.to_lowercase(), &norm_exe.to_lowercase())
+            } else {
+                wildcard_match(&norm_glob, &norm_exe)
+            }
+        })
     }
 
     pub fn is_exempt_domain(&self, query_domain: &str) -> bool {
@@ -60,6 +122,138 @@ impl SelfProtectionScope {
             .iter()
             .any(|d| domain_matches(d, query_domain))
     }
+}
+
+/// Strip Win32 extended-length path prefixes (`\\?\`, `\\?\UNC\`) after converting `\` to `/`.
+fn strip_win_extended_prefix(slashed: &str) -> String {
+    if slashed.len() >= 8 && slashed[..8].eq_ignore_ascii_case("//?/unc/") {
+        format!("//{}", &slashed[8..])
+    } else if let Some(rest) = slashed.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        slashed.to_string()
+    }
+}
+
+/// Split a slash-normalized path into `(root_prefix, rest)` when it has a local absolute root
+/// (Windows drive root `X:/` or single-slash POSIX root `/`).
+/// Rejects bare filenames, relative paths, drive-relative paths (`C:foo.exe`), and UNC paths (`//...`).
+fn split_local_absolute_root(slashed: &str) -> Option<(String, &str)> {
+    let bytes = slashed.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        return Some((slashed[..3].to_string(), &slashed[3..]));
+    }
+    if bytes.starts_with(b"/") && !bytes.starts_with(b"//") {
+        return Some(("/".to_string(), &slashed[1..]));
+    }
+    None
+}
+
+/// Strictly normalize an absolute local path for self-protection comparisons.
+/// Rejects bare filenames, relative paths, UNC paths, root-only paths, and any `..` segment.
+/// Returns `(normalized_path, case_insensitive)`.
+fn normalize_absolute_path(raw: &str) -> Option<(String, bool)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let slashed = strip_win_extended_prefix(&trimmed.replace('\\', "/"));
+    let (root, rest) = split_local_absolute_root(&slashed)?;
+    let mut segments = Vec::new();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        segments.push(seg);
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    let mut normalized = format!("{}{}", root, segments.join("/"));
+    let case_insensitive = cfg!(any(target_os = "windows", target_os = "macos"))
+        || is_windows_style_path(trimmed)
+        || is_windows_style_path(&normalized);
+    if case_insensitive {
+        normalized = normalized.to_lowercase();
+    }
+    Some((normalized, case_insensitive))
+}
+
+/// Strictly normalize a directory glob for `SelfProtectionScope::protected_path_globs`.
+/// Requires a local absolute root, no `..` segments, at least 2 segments after root, and a
+/// literal (wildcard-free) first directory segment so bare names (`guard-helper.exe`) and
+/// overly broad root globs (`*`, `C:\*`, `/*`, `C:\*\*`) are always rejected.
+fn normalize_protected_glob(raw: &str) -> Option<(String, bool)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let slashed = strip_win_extended_prefix(&trimmed.replace('\\', "/"));
+    let (root, rest) = split_local_absolute_root(&slashed)?;
+    let mut segments = Vec::new();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        segments.push(seg);
+    }
+    if segments.len() < 2 || segments[0].contains(['*', '?']) {
+        return None;
+    }
+    let mut normalized = format!("{}{}", root, segments.join("/"));
+    let case_insensitive = cfg!(any(target_os = "windows", target_os = "macos"))
+        || is_windows_style_path(trimmed)
+        || is_windows_style_path(&normalized);
+    if case_insensitive {
+        normalized = normalized.to_lowercase();
+    }
+    Some((normalized, case_insensitive))
+}
+
+/// Convert `\` to `/`, strip Win32 `\\?\` prefixes, and lexically resolve `.` and `..` segments
+/// without popping past the filesystem root.
+fn lexically_normalize_slashes(raw: &str) -> String {
+    let slashed = strip_win_extended_prefix(&raw.trim().replace('\\', "/"));
+    if slashed.is_empty() {
+        return String::new();
+    }
+    let bytes = slashed.as_bytes();
+    let (root, rest) = if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'/'
+    {
+        (&slashed[..3], &slashed[3..])
+    } else if bytes.starts_with(b"//") {
+        ("//", &slashed[2..])
+    } else if bytes.starts_with(b"/") {
+        ("/", &slashed[1..])
+    } else {
+        ("", slashed.as_str())
+    };
+
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if !stack.is_empty() && *stack.last().unwrap() != ".." {
+                stack.pop();
+            } else if root.is_empty() {
+                stack.push("..");
+            }
+        } else {
+            stack.push(seg);
+        }
+    }
+    format!("{}{}", root, stack.join("/"))
 }
 
 /// Extract the trailing filename from either a Windows (`\`) or POSIX (`/`) path.
@@ -95,8 +289,8 @@ fn is_windows_style_path(raw: &str) -> bool {
 /// matches macOS `.app` bundles cleanly, and matches `*` across separators.
 /// If `pattern` contains no path separator (e.g. `"msedge.exe"`), it also matches the candidate's basename.
 pub fn path_glob_matches(pattern: &str, candidate: &str) -> bool {
-    let mut norm_pat = pattern.trim().replace('\\', "/");
-    let mut norm_path = candidate.trim().replace('\\', "/");
+    let mut norm_pat = strip_win_extended_prefix(&pattern.trim().replace('\\', "/"));
+    let mut norm_path = lexically_normalize_slashes(candidate);
 
     let case_insensitive = cfg!(any(target_os = "windows", target_os = "macos"))
         || is_windows_style_path(pattern)
@@ -905,5 +1099,68 @@ mod tests {
                 Some(&"a".repeat(64)),
             )
             .is_err());
+    }
+
+    #[test]
+    fn self_protection_rejects_renamed_user_binaries_traversal_and_broad_globs() {
+        let scope = SelfProtectionScope::default()
+            .with_protected_exe_path(r"D:\Installed\TetherGuard\custom-agent.exe")
+            .with_protected_path_glob("guard-helper.exe")
+            .with_protected_path_glob("*")
+            .with_protected_path_glob(r"C:\*")
+            .with_protected_path_glob("/*")
+            .with_protected_path_glob(r"C:\*\*");
+
+        // Renamed binaries in user-writable or removable folders MUST NOT be protected.
+        for evil in [
+            r"C:\Users\kid1\Downloads\guard-helper.exe",
+            r"C:\Users\kid1\Desktop\guard-agent.exe",
+            r"E:\tether-agent.exe",
+            "/home/kid1/Downloads/guard-helper",
+            "guard-helper.exe",
+            "guard-agent.exe",
+            r".\guard-helper.exe",
+            r"C:guard-helper.exe",
+            r"\\server\share\guard-agent.exe",
+            r"C:\Program Files\TetherGuard\..\..\Users\kid1\Downloads\guard-helper.exe",
+            r"C:\ProgramData\TetherGuard\..\Evil\game.exe",
+            r"C:\Program Files\TetherGuardEvil\guard-agent.exe",
+            r"C:\ProgramData\TetherGuardEvil\guard-helper.exe",
+            r"D:\Installed\TetherGuard\other.exe",
+        ] {
+            assert!(
+                !scope.is_protected_process(evil),
+                "Path MUST NOT be protected: {}",
+                evil
+            );
+        }
+
+        // Legitimate installed/data paths and exact protected_exe_paths MUST be protected.
+        for legit in [
+            r"C:\Program Files\TetherGuard\guard-agent.exe",
+            r"\\?\C:\Program Files\TetherGuard\guard-agent.exe",
+            r"c:/program files/tetherguard/guard-agent.exe",
+            r"C:\ProgramData\TetherGuard\guard-agent.exe",
+            r"D:\Installed\TetherGuard\custom-agent.exe",
+            r"\\?\d:\installed\tetherguard\custom-agent.exe",
+        ] {
+            assert!(
+                scope.is_protected_process(legit),
+                "Path SHOULD be protected: {}",
+                legit
+            );
+        }
+    }
+
+    #[test]
+    fn path_glob_matches_resolves_parent_traversal_segments() {
+        assert!(!path_glob_matches(
+            r"C:\Program Files\*",
+            r"C:\Program Files\..\Users\kid1\Downloads\evil.exe"
+        ));
+        assert!(path_glob_matches(
+            r"C:\Users\*\Downloads\*.exe",
+            r"C:\Program Files\..\Users\kid1\Downloads\evil.exe"
+        ));
     }
 }

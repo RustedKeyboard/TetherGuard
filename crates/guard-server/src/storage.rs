@@ -677,6 +677,30 @@ impl ServerStore {
         Ok(())
     }
 
+    pub fn get_session(&self, token_sha256: &str) -> Result<Option<SessionRecord>, ServerError> {
+        let conn = self.lock()?;
+        let row: Option<(String, String, String, i64, i64, i64)> = conn
+            .query_row(
+                "SELECT token_sha256, parent_id, device_label, created_at, expires_at, revoked
+                 FROM sessions WHERE token_sha256 = ?1",
+                params![token_sha256],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        Ok(row.map(
+            |(token_sha256, parent_id, device_label, created_at, expires_at, revoked)| {
+                SessionRecord {
+                    token_sha256,
+                    parent_id,
+                    device_label,
+                    created_at: created_at.max(0) as u64,
+                    expires_at: expires_at.max(0) as u64,
+                    revoked: revoked != 0,
+                }
+            },
+        ))
+    }
+
     pub fn lookup_active_session(
         &self,
         token_sha256: &str,

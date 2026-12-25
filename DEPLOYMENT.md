@@ -71,10 +71,11 @@ To embed cross-compiled `guard-agent` templates for additional OS/arch targets i
      - **mTLS 1.3 PKI** (`pki.json` with an Ed25519 Root CA and server TLS certificate).
      - **Parent Ed25519 Signing Key** (`parent-signing.key`, PKCS#8 DER) used to sign `AllowInstalls` tokens and OTA agent updates.
      - **Offline Emergency Override TOTP Secret** (stored encrypted inside SQLite).
-3. **Create Primary Parent Account & Scan Offline TOTP**
+3. **Create Primary Parent Account, Scan Offline TOTP & Enable Optional Persistence**
    - Open `http://<server-host>:8443/` in a browser and complete first-run parent setup (Argon2id password + optional MFA + optional second parent account).
    - Open **Policies & Rules → Offline Emergency Override TOTP**, scan the QR code into your authenticator app (Aegis / 1Password / Google Authenticator), and verify 6-digit code generation.
    - Export an encrypted backup bundle (**Policies & Rules → Export Encrypted Backup**) and store it offline.
+   - *(Optional)* To make `guard-server` start automatically on reboot or login, open **Settings → Server Persistence (Auto-Start)** in the Web UI and click **Enable Server Persistence**, or run `./guard-server service install` (run as Administrator / `sudo` for a boot-time system service).
 
 ---
 
@@ -84,11 +85,12 @@ To embed cross-compiled `guard-agent` templates for additional OS/arch targets i
    - In the Parent Web UI, go to **Agents → Build Server-Signed Client (Single Executable)**.
    - Enter **Device Name** (e.g., `KIDS-WIN-01`), **Tunnel Address** (e.g., `192.168.1.10:9443`), and select **Windows x64** or **Windows ARM64**.
    - Click **Build & Download Signed Client Binary** to download `guard-agent-<device>-windows-x64.exe`.
-2. **Install Service & Helper (Elevated Administrator PowerShell)**
+2. **Zero-Setup Service Install (Elevated Administrator PowerShell)**
    ```powershell
-   .\guard-agent-KIDS-WIN-01-windows-x64.exe --install
+   .\guard-agent-KIDS-WIN-01-windows-x64.exe
+   # (or explicitly: .\guard-agent-KIDS-WIN-01-windows-x64.exe --install)
    ```
-   `--install` verifies the Ed25519-signed `TTHCFG01` trailer, seals credentials into `C:\ProgramData\TetherGuard\enrolled.tethercfg` (`SYSTEM` + `Administrators` ACL), installs a trailer-stripped copy to `C:\Program Files\TetherGuard\guard-agent.exe`, registers and starts the `TetherGuardAgent` `LocalSystem` service, and registers the per-user logon Scheduled Task `\TetherGuard\TetherGuardHelper`. Delete the downloaded installer once `--install` finishes.
+   On first launch (without `--run-foreground` or `--no-auto-persist`), `guard-agent` verifies the Ed25519-signed `TTHCFG01` trailer, seals credentials into `C:\ProgramData\TetherGuard\enrolled.tethercfg` (`SYSTEM` + `Administrators` ACL), installs a trailer-stripped copy to `C:\Program Files\TetherGuard\guard-agent.exe`, registers and starts the `TetherGuardAgent` `LocalSystem` service (falling back to a hidden user logon Scheduled Task if run non-elevated), and cleans up any legacy `\TetherGuard\TetherGuardHelper` task. Once running, `guard-agent` automatically spawns and supervises `guard-agent --helper` inside every active interactive desktop session. Delete the downloaded installer once launch finishes.
 3. **Run One-Shot Windows Lockdown Script**
    ```powershell
    # Preview changes with -WhatIf:
@@ -116,12 +118,12 @@ Supported distributions: Ubuntu 22.04+/24.04+, Debian 12+, Fedora 40+, Arch Linu
 
 1. **Generate & Install Signed Linux Agent**
    - In the Parent Web UI (**Agents → Build Server-Signed Client**), choose **Linux x64** (`linux-x64`) or **Linux ARM64** (`linux-arm64`) and download `guard-agent-<device>-linux-x64`.
-   - On the Linux PC, mark executable and install as `root`:
+   - On the Linux PC, mark executable and launch as `root` (auto-installs persistence on first run; `--install` is also supported):
      ```bash
      chmod +x ./guard-agent-KIDS-LINUX-01-linux-x64
-     sudo ./guard-agent-KIDS-LINUX-01-linux-x64 --install
+     sudo ./guard-agent-KIDS-LINUX-01-linux-x64
      ```
-   - Alternatively, install the binary to `/usr/local/bin/guard-agent` with an enrolled `.tethercfg` at `/etc/tetherguard/enrolled.tethercfg` (`chmod 600`, owned by `root:root`).
+     This installs `/usr/local/bin/guard-agent`, seals credentials into `/etc/tetherguard/enrolled.tethercfg` (`chmod 600`), and enables + starts `/etc/systemd/system/tetherguard-agent.service` (non-root launches fall back to `~/.config/systemd/user/tetherguard-agent.service` or `@reboot` cron).
    - Delete the temporary downloaded binary once installed.
 2. **Apply Linux Lockdown (`nftables`, Browser DoH Disable & `systemd`)**
    - Preview all changes first using `--dry-run`:
@@ -135,7 +137,7 @@ Supported distributions: Ubuntu 22.04+/24.04+, Debian 12+, Fedora 40+, Arch Linu
      This script:
      - Writes `/etc/nftables.conf.tetherguard` (`table inet tetherguard`) allowing loopback DNS (`127.0.0.1:53`) while dropping direct outbound UDP/TCP port `53` and TCP port `853` (DoT) bypass traffic.
      - Disables browser DNS-over-HTTPS via managed enterprise policies for Google Chrome (`/etc/opt/chrome/policies/managed/tetherguard.json`), Chromium (`/etc/chromium/policies/managed/tetherguard.json`), and Firefox (`/etc/firefox/policies/policies.json`).
-     - Registers and enables `/etc/systemd/system/tetherguard-agent.service` running `/usr/local/bin/guard-agent --service` with automatic restart on failure.
+     - Ensures `/etc/systemd/system/tetherguard-agent.service` is registered and enabled running `/usr/local/bin/guard-agent --service-daemon` with automatic restart on failure.
    - **DNS Stub Listener Note (`systemd-resolved`):** If `systemd-resolved` is already bound to `127.0.0.53:53` or `127.0.0.1:53`, point `/etc/resolv.conf` at `127.0.0.1` (or set `DNSStubListener=no` in `/etc/systemd/resolved.conf.d/tetherguard.conf` and restart `systemd-resolved`) so `guard-agent`'s embedded `hickory-server` proxy owns `127.0.0.1:53`.
    - **Verify `systemd` & `nftables`:**
      ```bash
@@ -147,8 +149,8 @@ Supported distributions: Ubuntu 22.04+/24.04+, Debian 12+, Fedora 40+, Arch Linu
      ```bash
      sudo ./scripts/linux-lockdown.sh --revert
      ```
-3. **Desktop Helper (`--helper`), XDG Autostart & AT-SPI2 / Wayland Notes**
-   - Register a system-wide XDG autostart desktop entry (`/etc/xdg/autostart/tetherguard-helper.desktop`, root-owned `0644`) executing `/usr/local/bin/guard-agent --helper` so every kid login launches the tray/overlay/accessibility companion over the Unix domain socket (`/run/tetherguard/helper.sock`).
+3. **Desktop Helper (`--helper`), Automatic Supervision & AT-SPI2 / Wayland Notes**
+   - `guard-agent` automatically spawns and supervises `guard-agent --helper` as a session-scoped child subprocess for each active interactive desktop user (dropping to the user's UID/GID with their desktop environment), communicating over `/run/tetherguard/helper.sock` — no separate `/etc/xdg/autostart` desktop entry is required. Pass `--no-helper` only if you want to disable automatic helper supervision.
    - **Accessibility (AT-SPI2):** Ensure `at-spi2-core` is installed and toolkit accessibility is enabled (`org.gnome.desktop.interface toolkit-accessibility true` on GNOME) for local UI text inspection.
    - **Wayland vs X11 Snapshots:** On X11, `guard-agent --helper` captures triggered snapshots via `xcap`. On Wayland compositors (GNOME Mutter, KDE KWin), screen capture uses `xdg-desktop-portal` / PipeWire; grant the one-time portal permission in the kid session or run an X11 session if silent triggered snapshots are required.
    - **Per-User Audio/Hardware Controls:** PipeWire/PulseAudio (`wpctl` / `pactl`) and `v4l2` / `rfkill` rules apply per active `logind` session without restricting `root` (`UID 0`) or `sudo`/`wheel` admin accounts.
@@ -161,10 +163,10 @@ Supported macOS versions: macOS 13 Ventura, macOS 14 Sonoma, macOS 15 Sequoia (`
 
 1. **Generate & Install Signed macOS Agent**
    - In the Parent Web UI (**Agents → Build Server-Signed Client**), choose **macOS Apple Silicon** (`macos-arm64`) or **macOS Intel x64** (`macos-x64`) and download `guard-agent-<device>-macos-arm64`.
-   - Copy to `/Library/Application Support/TetherGuard/guard-agent` (owned by `root:wheel`, `chmod 755`), or run `--install` as root:
+   - Launch the downloaded binary as root (auto-installs to `/Library/Application Support/TetherGuard/guard-agent` and registers `/Library/LaunchDaemons/com.tetherguard.agent.plist`; `--install` is also supported):
      ```bash
      chmod +x ./guard-agent-KIDS-MACBOOK-macos-arm64
-     sudo ./guard-agent-KIDS-MACBOOK-macos-arm64 --install
+     sudo ./guard-agent-KIDS-MACBOOK-macos-arm64
      ```
    - Remove the downloaded copy from `~/Downloads` once installed.
 2. **Apply macOS Lockdown (`pf` Anchor, `launchd` Daemon & DoH Profile)**
@@ -181,7 +183,7 @@ Supported macOS versions: macOS 13 Ventura, macOS 14 Sonoma, macOS 15 Sequoia (`
      - Installs the PF firewall anchor `/etc/pf.anchors/com.tetherguard` blocking direct outbound UDP/TCP port `53` and `853` for all users **except** `_tetherguard`, loads it from `/etc/pf.conf`, and enables `pfctl`.
      - Installs and loads `/Library/LaunchDaemons/com.tetherguard.agent.plist` (`KeepAlive = true`, `RunAtLoad = true`) for the system daemon.
      - Generates a `.mobileconfig` profile disabling browser DNS-over-HTTPS (install via **System Settings → Privacy & Security → Profiles** or push via MDM).
-   - **Per-User Desktop Helper (`LaunchAgent`):** Place a root-owned plist at `/Library/LaunchAgents/com.tetherguard.helper.plist` (`chmod 644`, `chown root:wheel`) running `/Library/Application Support/TetherGuard/guard-agent --helper` so the kid session tray/overlay starts automatically on Aqua login.
+   - **Per-User Desktop Helper (`--helper`):** `guard-agent` automatically spawns and supervises `guard-agent --helper` inside active Aqua GUI sessions via `launchctl asuser <uid>` — no separate `/Library/LaunchAgents/com.tetherguard.helper.plist` is required.
    - **Clean Rollback (if ever needed):**
      ```bash
      sudo ./scripts/macos-lockdown.sh --revert

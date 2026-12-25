@@ -1,6 +1,7 @@
 pub mod config;
 pub mod error;
 pub mod ipc_client;
+pub mod linux_observer;
 pub mod observer;
 pub mod runtime;
 pub mod snapshot;

@@ -1,7 +1,8 @@
-use crate::auth::now_unix_epoch;
+use crate::auth::{now_unix_epoch, LoginRateLimiter};
 use crate::config::ServerConfig;
 use crate::error::ServerError;
 use crate::event_bus::{DomainEventKind, EventBus, ServerEvent};
+use crate::persistence::{NativeServerPersistence, ServerPersistenceBackend, ServerRuntimeSpec};
 use crate::storage::{AuditEntry, ServerStore};
 use crate::tunnel_server::AgentRegistry;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -13,6 +14,7 @@ use guard_policy::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tether_core::{Ed25519SigningKey, MasterKey, PkiStore};
 
 pub use crate::bundled_assets::{DEFAULT_POLICY_JSON, DEFAULT_RULES_TOML};
@@ -32,7 +34,10 @@ pub struct AppState {
     pub install_mode_until: Arc<Mutex<HashMap<String, u64>>>,
     pub remote_lock_active: Arc<Mutex<HashMap<String, bool>>>,
     pub data_dir: PathBuf,
+    pub runtime_spec: ServerRuntimeSpec,
+    pub persistence: Arc<dyn ServerPersistenceBackend>,
     pub offline_totp_config: OfflineTotpConfig,
+    pub login_limiter: Arc<Mutex<LoginRateLimiter>>,
 }
 
 impl AppState {
@@ -40,6 +45,25 @@ impl AppState {
     /// MasterKey -> encrypted SQLite + snapshots -> `tether-core` PKI store -> Ed25519 signing key ->
     /// starter `PolicyDocument`, `rules.toml`, `DnsProxyConfig`, and offline TOTP secret.
     pub fn bootstrap(config: ServerConfig, data_dir: PathBuf) -> Result<Self, ServerError> {
+        let runtime_spec = ServerRuntimeSpec::from_defaults(
+            data_dir.clone(),
+            config.server.http_bind.clone(),
+            config.tunnel.bind_addr.clone(),
+        );
+        Self::bootstrap_with_options(
+            config,
+            data_dir,
+            runtime_spec,
+            Arc::new(NativeServerPersistence),
+        )
+    }
+
+    pub fn bootstrap_with_options(
+        config: ServerConfig,
+        data_dir: PathBuf,
+        runtime_spec: ServerRuntimeSpec,
+        persistence: Arc<dyn ServerPersistenceBackend>,
+    ) -> Result<Self, ServerError> {
         config.validate()?;
         std::fs::create_dir_all(&data_dir)?;
         crate::bundled_assets::materialize_bundled_files(&data_dir)?;
@@ -135,6 +159,12 @@ impl AppState {
             allowed_skew_steps: config.auth.offline_totp.allowed_skew_steps,
         };
 
+        let login_limiter = Arc::new(Mutex::new(LoginRateLimiter::new(
+            config.auth.login_max_failures,
+            Duration::from_secs(config.auth.login_window_secs),
+            Duration::from_secs(30),
+        )));
+
         Ok(Self {
             config: Arc::new(config),
             store,
@@ -147,7 +177,10 @@ impl AppState {
             install_mode_until: Arc::new(Mutex::new(HashMap::new())),
             remote_lock_active: Arc::new(Mutex::new(HashMap::new())),
             data_dir,
+            runtime_spec,
+            persistence,
             offline_totp_config,
+            login_limiter,
         })
     }
 

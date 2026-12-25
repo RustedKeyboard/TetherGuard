@@ -1,8 +1,11 @@
 use clap::Parser;
 use guard_agent::{
-    current_local_datetime, load_tunnel_client_config, persist_stamped_trailer_to_data_dir,
-    run_tunnel_loop, AgentConfig, AgentError, AgentStore, DnsRuntimeState, EnforcementEngine,
-    HickoryUpstreamResolver, HostPlatform, NativeHostPlatform, RunningDnsProxy, UpstreamResolver,
+    agent_persistence_status, current_local_datetime, detach_console_if_windows,
+    ensure_auto_persistence_on_launch, install_agent_persistence, load_tunnel_client_config,
+    run_tunnel_loop, uninstall_agent_persistence, AgentConfig, AgentError, AgentStore,
+    AutoPersistAction, DnsRuntimeState, EnforcementEngine, HelperSupervisor,
+    HickoryUpstreamResolver, HostPlatform, NativeHelperSpawner, NativeHostPlatform,
+    RunningDnsProxy, SupervisorEvent, UpstreamResolver,
 };
 use guard_helper::{
     format_tray_tooltip, send_oneshot_request, HeadlessHelperUi, HelperConfig, HelperRuntime,
@@ -27,21 +30,40 @@ use tokio_util::sync::CancellationToken;
 #[command(
     name = "guard-agent",
     version,
-    about = "TetherGuard Unified Windows Agent (LocalSystem service + user-session --helper)"
+    about = "TetherGuard Unified Agent (auto-persistent OS service + supervised user-session --helper)"
 )]
 struct Cli {
-    /// Install and start guard-agent as a native Windows LocalSystem service
-    /// (also registers the per-user logon Scheduled Task for `guard-agent.exe --helper`).
+    /// Install and start guard-agent as a persistent OS service (Windows Service, Linux systemd, macOS launchd).
     #[arg(long)]
     install: bool,
 
-    /// Stop and uninstall the guard-agent Windows service and helper logon task.
+    /// Stop and uninstall the guard-agent persistent OS service and fallback tasks.
     #[arg(long)]
     uninstall: bool,
+
+    /// Print JSON persistence status for guard-agent and exit.
+    #[arg(long)]
+    persistence_status: bool,
 
     /// Internal flag passed by Windows Service Control Manager when starting the service.
     #[arg(long)]
     service: Option<String>,
+
+    /// Internal flag passed by systemd, launchd, or user logon tasks to run directly as a managed daemon.
+    #[arg(long)]
+    service_daemon: bool,
+
+    /// Detach the Windows console window (used automatically by user-level logon tasks).
+    #[arg(long)]
+    background: bool,
+
+    /// Skip automatic OS service installation on launch and stay in-process.
+    #[arg(long)]
+    no_auto_persist: bool,
+
+    /// Disable automatic spawning and supervision of the child `guard-agent --helper` subprocess.
+    #[arg(long)]
+    no_helper: bool,
 
     /// Run as the interactive user-session desktop tray, UIA probe, and snapshot helper.
     #[arg(long)]
@@ -118,7 +140,7 @@ fn main() {
         return;
     }
 
-    let cfg = match load_config(&cli) {
+    let mut cfg = match load_config(&cli) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("guard-agent config error: {}", e);
@@ -126,74 +148,42 @@ fn main() {
         }
     };
 
+    if cli.background {
+        detach_console_if_windows();
+    }
+
+    if cli.persistence_status {
+        let status = agent_persistence_status(&cfg);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&status).unwrap_or_else(|_| format!("{:?}", status))
+        );
+        std::process::exit(0);
+    }
+
     if cli.install {
-        #[cfg(windows)]
-        {
-            if let Ok(exe) = std::env::current_exe() {
-                match persist_stamped_trailer_to_data_dir(&exe, &cfg) {
-                    Ok(Some(stamped)) => {
-                        println!(
-                            "Verified server-signed mTLS identity for '{}' (server '{}') and sealed into '{}'.",
-                            stamped.device_name,
-                            stamped.server_addr,
-                            cfg.enrolled_profile_path().display()
-                        );
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        eprintln!("Failed to seal stamped mTLS profile: {}", e);
-                        std::process::exit(1);
-                    }
-                }
+        match install_agent_persistence(&cfg) {
+            Ok(outcome) => {
+                println!("{}", outcome.message);
+                std::process::exit(0);
             }
-            let spec = cfg.service_spec();
-            match tether_core::win_service::install_windows_service_spec(&spec) {
-                Ok(msg) => {
-                    println!("{}", msg);
-                    let target_exe = spec.install_target_path();
-                    if let Err(e) = register_helper_logon_task(&target_exe) {
-                        eprintln!(
-                            "Warning: failed to register helper logon Scheduled Task: {}",
-                            e
-                        );
-                    } else {
-                        println!(
-                            "Registered logon Scheduled Task '\\TetherGuard\\TetherGuardHelper' -> \"{}\" --helper",
-                            target_exe.display()
-                        );
-                    }
-                    std::process::exit(0);
-                }
-                Err(e) => {
-                    eprintln!("Failed to install guard-agent service: {}", e);
-                    std::process::exit(1);
-                }
+            Err(e) => {
+                eprintln!("Failed to install guard-agent persistence: {}", e);
+                std::process::exit(1);
             }
-        }
-        #[cfg(not(windows))]
-        {
-            eprintln!("--install is only supported on Windows.");
-            std::process::exit(1);
         }
     }
 
     if cli.uninstall {
-        #[cfg(windows)]
-        {
-            let spec = cfg.service_spec();
-            unregister_helper_logon_task();
-            tether_core::win_service::uninstall_windows_service_at(
-                &spec.service_name,
-                &spec.install_target_path(),
-                true,
-            );
-            println!("Uninstalled service '{}' and helper logon task.", spec.service_name);
-            std::process::exit(0);
-        }
-        #[cfg(not(windows))]
-        {
-            eprintln!("--uninstall is only supported on Windows.");
-            std::process::exit(1);
+        match uninstall_agent_persistence(&cfg) {
+            Ok(msg) => {
+                println!("{}", msg);
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("Failed to uninstall guard-agent persistence: {}", e);
+                std::process::exit(1);
+            }
         }
     }
 
@@ -205,7 +195,10 @@ fn main() {
             let res = tether_core::win_service::run_in_process_windows_service(
                 &svc_name,
                 move |stop_flag| match run_runtime(cfg, policy_path, rules_path, Some(stop_flag)) {
-                    Ok(()) => 0,
+                    Ok(RuntimeExit::Shutdown) => 0,
+                    Ok(RuntimeExit::UpdateRestart(_)) => {
+                        tether_core::win_service::SERVICE_WORKER_UPDATED_EXIT_CODE
+                    }
                     Err(e) => {
                         eprintln!("guard-agent service exited with error: {}", e);
                         1
@@ -221,15 +214,82 @@ fn main() {
         #[cfg(not(windows))]
         {
             let _ = svc_name;
-            eprintln!("--service is only supported on Windows.");
+            eprintln!("--service is only supported on Windows (use --service-daemon on Unix).");
             std::process::exit(1);
         }
     }
 
-    // Default or `--run-foreground`: run in foreground until Ctrl+C.
-    if let Err(e) = run_runtime(cfg, cli.policy, cli.rules, None) {
-        eprintln!("guard-agent error: {}", e);
+    // Automatic zero-setup persistence on default launch (skipped for --run-foreground,
+    // --no-auto-persist, and managed --service-daemon launches).
+    if !cli.run_foreground && !cli.no_auto_persist && !cli.service_daemon {
+        match ensure_auto_persistence_on_launch(&cfg) {
+            Ok(AutoPersistAction::HandedOffToService(msg)) => {
+                println!("{}", msg);
+                std::process::exit(0);
+            }
+            Ok(AutoPersistAction::ContinueInProcess {
+                effective_data_dir,
+                detach_console,
+                note,
+            }) => {
+                cfg.data_dir = effective_data_dir;
+                if let Some(n) = note {
+                    eprintln!("{}", n);
+                }
+                if detach_console {
+                    detach_console_if_windows();
+                }
+            }
+            Err(e) => {
+                eprintln!("guard-agent auto-persistence error: {}", e);
+            }
+        }
+    }
+
+    // Managed service-daemon, foreground, or user-fallback runtime loop.
+    match run_runtime(cfg, cli.policy, cli.rules, None) {
+        Ok(RuntimeExit::Shutdown) => {}
+        Ok(RuntimeExit::UpdateRestart(target_exe)) => {
+            restart_into_updated_binary(&target_exe);
+        }
+        Err(e) => {
+            eprintln!("guard-agent error: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+enum RuntimeExit {
+    Shutdown,
+    UpdateRestart(PathBuf),
+}
+
+fn restart_into_updated_binary(target_exe: &std::path::Path) {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(target_exe).args(&args).exec();
+        eprintln!(
+            "Failed to exec updated binary '{}': {}",
+            target_exe.display(),
+            err
+        );
         std::process::exit(1);
+    }
+    #[cfg(windows)]
+    {
+        match std::process::Command::new(target_exe).args(&args).spawn() {
+            Ok(_) => std::process::exit(0),
+            Err(err) => {
+                eprintln!(
+                    "Failed to spawn updated binary '{}': {}",
+                    target_exe.display(),
+                    err
+                );
+                std::process::exit(1);
+            }
+        }
     }
 }
 
@@ -255,6 +315,9 @@ fn load_config(cli: &Cli) -> Result<AgentConfig, AgentError> {
     if cli.no_dns {
         cfg.dns_proxy.enabled = false;
     }
+    if cli.no_helper {
+        cfg.supervise_helper = false;
+    }
     cfg.validate()?;
     Ok(cfg)
 }
@@ -264,7 +327,7 @@ fn run_runtime(
     seed_policy_path: Option<PathBuf>,
     seed_rules_path: Option<PathBuf>,
     scm_stop_flag: Option<Arc<AtomicBool>>,
-) -> Result<(), AgentError> {
+) -> Result<RuntimeExit, AgentError> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -281,7 +344,10 @@ async fn run_agent_async(
     seed_policy_path: Option<PathBuf>,
     seed_rules_path: Option<PathBuf>,
     scm_stop_flag: Option<Arc<AtomicBool>>,
-) -> Result<(), AgentError> {
+) -> Result<RuntimeExit, AgentError> {
+    if let Ok(exe) = std::env::current_exe() {
+        guard_agent::cleanup_stale_update_backups(&exe);
+    }
     std::fs::create_dir_all(&cfg.data_dir)?;
     set_private_dir_permissions(&cfg.data_dir);
 
@@ -383,8 +449,7 @@ async fn run_agent_async(
         }
     });
 
-    // Start Windows Named Pipe IPC server for user-session `guard-helper` processes.
-    #[cfg(windows)]
+    // Start platform local IPC server for user-session `guard-helper` processes.
     let ipc_task = {
         let pipe_name = cfg.helper_pipe_name.clone();
         let ipc_engine = Arc::clone(&engine);
@@ -406,17 +471,39 @@ async fn run_agent_async(
                 }
             }
         });
-        Some(tokio::spawn(async move {
-            if let Err(e) = guard_agent::helper_ipc::windows_pipe::run_named_pipe_server(
-                pipe_name,
-                handler,
-                ipc_shutdown,
-            )
-            .await
-            {
-                tracing::error!(error = %e, "Helper Named Pipe server stopped with error");
-            }
-        }))
+        #[cfg(windows)]
+        {
+            Some(tokio::spawn(async move {
+                if let Err(e) = guard_agent::helper_ipc::windows_pipe::run_named_pipe_server(
+                    pipe_name,
+                    handler,
+                    ipc_shutdown,
+                )
+                .await
+                {
+                    tracing::error!(error = %e, "Helper Named Pipe server stopped with error");
+                }
+            }))
+        }
+        #[cfg(unix)]
+        {
+            Some(tokio::spawn(async move {
+                if let Err(e) = guard_agent::helper_ipc::unix_socket::run_unix_socket_server(
+                    pipe_name,
+                    handler,
+                    ipc_shutdown,
+                )
+                .await
+                {
+                    tracing::error!(error = %e, "Helper Unix socket IPC server stopped with error");
+                }
+            }))
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (pipe_name, handler, ipc_shutdown);
+            Option::<tokio::task::JoinHandle<()>>::None
+        }
     };
 
     // Start mTLS reverse tunnel if a signed server profile or stamped trailer is present.
@@ -432,7 +519,72 @@ async fn run_agent_async(
         None => None,
     };
 
-    // Monitor shutdown triggers (Windows SCM stop flag or Ctrl+C in foreground mode).
+    // Start agent-owned HelperSupervisor so `guard-agent --helper` runs as a supervised
+    // child subprocess inside each active interactive desktop user session.
+    let helper_supervisor_task = if cfg.supervise_helper {
+        let exe_path = std::env::current_exe().unwrap_or_else(|_| cfg.installed_binary_path());
+        let pipe_name = cfg.helper_pipe_name.clone();
+        let sup_platform = Arc::clone(&platform);
+        let sup_shutdown = shutdown.clone();
+        Some(tokio::spawn(async move {
+            let mut supervisor =
+                HelperSupervisor::new(exe_path, pipe_name, Box::new(NativeHelperSpawner));
+            let mut ticker = tokio::time::interval(Duration::from_secs(5));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = sup_shutdown.cancelled() => {
+                        supervisor.shutdown_all();
+                        break;
+                    }
+                    _ = ticker.tick() => {
+                        if let Ok(sessions) = sup_platform.list_active_sessions() {
+                            for ev in supervisor.reconcile(&sessions, std::time::Instant::now()) {
+                                match ev {
+                                    SupervisorEvent::Spawned { session_id, user_sid, pid } => {
+                                        tracing::info!(
+                                            session_id,
+                                            user_sid = %user_sid,
+                                            pid,
+                                            "Spawned supervised guard-agent --helper subprocess"
+                                        );
+                                    }
+                                    SupervisorEvent::Exited { session_id, user_sid, exit_code, restart_count } => {
+                                        tracing::warn!(
+                                            session_id,
+                                            user_sid = %user_sid,
+                                            exit_code,
+                                            restart_count,
+                                            "Supervised guard-helper exited; scheduled restart"
+                                        );
+                                    }
+                                    SupervisorEvent::SessionEnded { session_id, user_sid } => {
+                                        tracing::info!(
+                                            session_id,
+                                            user_sid = %user_sid,
+                                            "Cleaned up guard-helper for ended session"
+                                        );
+                                    }
+                                    SupervisorEvent::SpawnFailed { session_id, user_sid, error } => {
+                                        tracing::warn!(
+                                            session_id,
+                                            user_sid = %user_sid,
+                                            error = %error,
+                                            "Failed to spawn supervised guard-helper"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    // Monitor shutdown triggers (Windows SCM stop flag, Ctrl+C, or Unix SIGTERM).
     let sig_shutdown = shutdown.clone();
     tokio::spawn(async move {
         if let Some(flag) = scm_stop_flag {
@@ -444,8 +596,29 @@ async fn run_agent_async(
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         } else {
-            let _ = tokio::signal::ctrl_c().await;
-            sig_shutdown.cancel();
+            #[cfg(unix)]
+            {
+                let mut term = tokio::signal::unix::signal(
+                    tokio::signal::unix::SignalKind::terminate(),
+                )
+                .ok();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = async {
+                        if let Some(ref mut s) = term {
+                            let _ = s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
+                }
+                sig_shutdown.cancel();
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
+                sig_shutdown.cancel();
+            }
         }
     });
 
@@ -470,8 +643,11 @@ async fn run_agent_async(
         }
     }
 
-    // Graceful teardown: restore failsafe DNS immediately on shutdown.
+    // Graceful teardown: restore failsafe DNS and stop supervised helper children immediately.
     shutdown.cancel();
+    if let Some(task) = helper_supervisor_task {
+        let _ = task.await;
+    }
     if let Some(proxy) = dns_proxy {
         proxy.shutdown().await;
     }
@@ -479,12 +655,14 @@ async fn run_agent_async(
     if let Some(task) = tunnel_task {
         let _ = task.await;
     }
-    #[cfg(windows)]
     if let Some(task) = ipc_task {
         let _ = task.await;
     }
 
-    Ok(())
+    if let Some(update_res) = engine.lock().await.take_pending_update_restart() {
+        return Ok(RuntimeExit::UpdateRestart(update_res.target_path));
+    }
+    Ok(RuntimeExit::Shutdown)
 }
 
 fn default_empty_policy() -> PolicyDocument {
@@ -693,45 +871,4 @@ fn build_helper_ui(
         let _ = (config, action_tx);
         Arc::new(HeadlessHelperUi::new())
     }
-}
-
-#[cfg(windows)]
-fn register_helper_logon_task(exe_path: &std::path::Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let tr = format!("\"{}\" --helper", exe_path.display());
-    let out = std::process::Command::new("schtasks.exe")
-        .args([
-            "/Create",
-            "/F",
-            "/TN",
-            r"\TetherGuard\TetherGuardHelper",
-            "/SC",
-            "ONLOGON",
-            "/RL",
-            "LIMITED",
-            "/TR",
-            &tr,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("Failed to launch schtasks.exe: {}", e))?;
-    if !out.status.success() {
-        return Err(format!(
-            "schtasks /Create failed (exit {:?}): {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn unregister_helper_logon_task() {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = std::process::Command::new("schtasks.exe")
-        .args(["/Delete", "/F", "/TN", r"\TetherGuard\TetherGuardHelper"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
 }

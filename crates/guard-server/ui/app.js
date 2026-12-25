@@ -22,6 +22,10 @@
       title: "Agents",
       subtitle: "Online agent fleet, discovered accounts per PC, tamper/offline history, and signed updates",
     },
+    settings: {
+      title: "Settings",
+      subtitle: "Opt-in server auto-start persistence, service status, and runtime configuration",
+    },
   };
 
   const state = {
@@ -41,6 +45,8 @@
     accounts: [],
     machinesData: null,
     updatesData: null,
+    serverPersistence: null,
+    serverRuntime: null,
     sessions: [],
     ws: null,
     wsRetryTimer: null,
@@ -198,6 +204,7 @@
     if (tabName === "alerts") loadAlertsAndSnapshots().catch(reportErr);
     if (tabName === "policy") loadPolicyTab().catch(reportErr);
     if (tabName === "agents") loadAgentsTab().catch(reportErr);
+    if (tabName === "settings") loadSettingsTab().catch(reportErr);
   }
 
   function reportErr(err) {
@@ -334,6 +341,7 @@
       loadAlertsAndSnapshots(),
       loadPolicyTab(),
       loadAgentsTab(),
+      loadSettingsTab().catch(() => {}),
     ]);
   }
 
@@ -1549,6 +1557,52 @@
   }
 
   // -------------------------------------------------------------------------
+  // VIEW 6: SETTINGS (SERVER PERSISTENCE & RUNTIME)
+  // -------------------------------------------------------------------------
+
+  async function loadSettingsTab() {
+    const data = await apiFetch("/api/v1/server/persistence");
+    state.serverPersistence = data.status || null;
+    state.serverRuntime = data.runtime || null;
+    renderSettingsTab();
+  }
+
+  function renderSettingsTab() {
+    const st = state.serverPersistence;
+    const rt = state.serverRuntime;
+    const pill = $("srv-persist-pill");
+    const btn = $("btn-toggle-server-persistence");
+    if (!pill || !btn) return;
+
+    if (st) {
+      const installed = Boolean(st.installed);
+      pill.textContent = installed ? "Auto-Start Enabled" : "Not Persistent";
+      pill.classList.toggle("online", installed);
+      pill.classList.toggle("offline", !installed);
+
+      $("srv-persist-mechanism").textContent = st.mechanism || "—";
+      $("srv-persist-name").textContent = st.service_or_task_name || "—";
+      $("srv-persist-running").textContent = st.running_as_service ? "Yes (Service)" : "No (Interactive / Foreground)";
+      $("srv-persist-priv").textContent = st.can_install_system_service
+        ? "Elevated (Boot-Time Service Available)"
+        : "Standard User (Logon / User Service)";
+      $("srv-persist-exe").textContent = st.executable_path || "—";
+      $("srv-persist-data-dir").textContent = st.data_dir || "—";
+      $("srv-persist-note").textContent = st.note || "";
+
+      btn.textContent = installed ? "Disable Server Persistence" : "Enable Server Persistence";
+      btn.className = "btn " + (installed ? "btn-danger" : "btn-primary");
+      btn.disabled = false;
+    }
+
+    if (rt) {
+      $("srv-runtime-http").textContent = rt.http_bind || "—";
+      $("srv-runtime-tunnel").textContent = rt.tunnel_bind || "—";
+      $("srv-runtime-pubkey").textContent = rt.signing_pubkey_hex || "—";
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // Event Wiring
   // -------------------------------------------------------------------------
 
@@ -1984,6 +2038,45 @@
         reportErr(err);
       }
     });
+
+    // Settings: Server Persistence toggle & refresh
+    const btnTogglePersist = $("btn-toggle-server-persistence");
+    if (btnTogglePersist) {
+      btnTogglePersist.addEventListener("click", async () => {
+        const currentlyInstalled = Boolean(state.serverPersistence && state.serverPersistence.installed);
+        const nextEnabled = !currentlyInstalled;
+        btnTogglePersist.disabled = true;
+        try {
+          const res = await apiFetch("/api/v1/server/persistence", {
+            method: "POST",
+            body: JSON.stringify({ enabled: nextEnabled }),
+          });
+          if (res && res.status) {
+            state.serverPersistence = res.status;
+            renderSettingsTab();
+          } else {
+            await loadSettingsTab();
+          }
+          showToast(
+            (res && res.message) ||
+              (nextEnabled ? "Server persistence enabled" : "Server persistence disabled")
+          );
+          await loadAudit();
+        } catch (err) {
+          btnTogglePersist.disabled = false;
+          reportErr(err);
+        }
+      });
+    }
+
+    const btnRefreshPersist = $("btn-refresh-server-persistence");
+    if (btnRefreshPersist) {
+      btnRefreshPersist.addEventListener("click", () => {
+        loadSettingsTab()
+          .then(() => showToast("Server persistence status refreshed"))
+          .catch(reportErr);
+      });
+    }
 
     // Snapshot lightbox
     $("btn-close-lightbox").addEventListener("click", () => {

@@ -41,30 +41,7 @@ impl DesktopObserver for NativeDesktopObserver {
         }
         #[cfg(target_os = "linux")]
         {
-            let mut sample = ActivitySample::default();
-            
-            // Try to get active window via xprop (X11)
-            if let Ok(out) = std::process::Command::new("xprop").args(["-root", "_NET_ACTIVE_WINDOW"]).output() {
-                let s = String::from_utf8_lossy(&out.stdout);
-                if let Some(id_str) = s.split("window id # ").nth(1) {
-                    let id = id_str.trim();
-                    if let Ok(name_out) = std::process::Command::new("xprop").args(["-id", id, "_NET_WM_NAME"]).output() {
-                        let name_str = String::from_utf8_lossy(&name_out.stdout);
-                        if let Some(name) = name_str.split('"').nth(1) {
-                            sample.active_window_title = name.to_string();
-                        }
-                    }
-                }
-            }
-            
-            // Check audio playback via grep on pactl or wpctl (simplified for now)
-            if let Ok(out) = std::process::Command::new("wpctl").arg("status").output() {
-                let s = String::from_utf8_lossy(&out.stdout);
-                if s.contains("RUNNING") {
-                    sample.audio_playing = true;
-                }
-            }
-            Ok(sample)
+            crate::linux_observer::sample_linux_activity()
         }
         #[cfg(target_os = "macos")]
         {

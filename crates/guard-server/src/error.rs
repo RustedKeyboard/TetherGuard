@@ -42,6 +42,12 @@ pub enum ServerError {
     #[error("Conflict: {0}")]
     Conflict(String),
 
+    #[error("Too many requests: {message}")]
+    TooManyRequests {
+        message: String,
+        retry_after_secs: u64,
+    },
+
     #[error("Tunnel error: {0}")]
     Tunnel(String),
 
@@ -54,6 +60,25 @@ pub enum ServerError {
 
 impl IntoResponse for ServerError {
     fn into_response(self) -> Response {
+        if let ServerError::TooManyRequests {
+            message,
+            retry_after_secs,
+        } = &self
+        {
+            let retry = (*retry_after_secs).max(1);
+            let body = Json(json!({
+                "error": format!("Too many requests: {}", message),
+                "code": "too_many_requests",
+                "retry_after_secs": retry,
+            }));
+            let mut resp = (StatusCode::TOO_MANY_REQUESTS, body).into_response();
+            if let Ok(hv) = axum::http::HeaderValue::from_str(&retry.to_string()) {
+                resp.headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, hv);
+            }
+            return resp;
+        }
+
         let (status, code) = match &self {
             ServerError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "unauthorized"),
             ServerError::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
@@ -63,6 +88,9 @@ impl IntoResponse for ServerError {
             | ServerError::Json(_)
             | ServerError::Toml(_) => (StatusCode::BAD_REQUEST, "bad_request"),
             ServerError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
+            ServerError::TooManyRequests { .. } => {
+                (StatusCode::TOO_MANY_REQUESTS, "too_many_requests")
+            }
             ServerError::Io(_)
             | ServerError::Sql(_)
             | ServerError::Crypto(_)

@@ -93,7 +93,8 @@ EOF
     <string>com.tetherguard.agent</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/local/bin/guard-agent</string>
+        <string>/Library/Application Support/TetherGuard/guard-agent</string>
+        <string>--service-daemon</string>
     </array>
     <key>RunAtLoad</key>
     <true/>

@@ -843,3 +843,164 @@ async fn helper_ipc_duplex_uia_alerts_offline_totp_antireplay_and_chores() {
     assert!(outbox.iter().any(|e| e.event_kind == "OfflineTotpFailed"));
     assert!(outbox.iter().any(|e| e.event_kind == "ChoreCompleted"));
 }
+
+#[test]
+fn renamed_binaries_cannot_bypass_install_blocker_app_rules_or_keyword_scan() {
+    let policy = load_example_policy();
+    let rules = load_example_rules();
+
+    let mut cfg = AgentConfig::default();
+    cfg.machine_id = "KIDS-PC-01".to_string();
+
+    let store = AgentStore::open_in_memory(test_master_key()).expect("in-memory sqlite");
+    let mock_platform = Arc::new(MockHostPlatform::new());
+    let dns_state = Arc::new(RwLock::new(
+        DnsRuntimeState::new(
+            policy.clone(),
+            Some(&rules),
+            cfg.self_protection_scope(),
+            DnsSinkholeMode::ZeroIp,
+        )
+        .unwrap(),
+    ));
+
+    let mut engine = EnforcementEngine::new(
+        cfg,
+        store,
+        Arc::clone(&mock_platform) as Arc<dyn HostPlatform>,
+        policy,
+        Some(rules),
+        dns_state,
+    )
+    .expect("build enforcement engine");
+
+    let kid1_acct = make_account("S-1-5-21-100-200-300-1005", "kid1", false);
+    {
+        let mut st = mock_platform.state.lock().unwrap();
+        st.local_accounts = vec![kid1_acct.clone()];
+        st.active_sessions = vec![ActiveSession {
+            session_id: 2,
+            account: kid1_acct.clone(),
+            is_console_active: true,
+            is_locked: false,
+        }];
+        st.processes = vec![
+            // Renamed executables in Downloads and removable drive -> MUST be blocked by install blocker.
+            RunningProcess {
+                pid: 4001,
+                session_id: 2,
+                owner_sid: Some(kid1_acct.sid.clone()),
+                exe_path: r"C:\Users\kid1\Downloads\guard-helper.exe".to_string(),
+                is_removable_drive: false,
+            },
+            RunningProcess {
+                pid: 4002,
+                session_id: 2,
+                owner_sid: Some(kid1_acct.sid.clone()),
+                exe_path: r"C:\Users\kid1\Downloads\guard-agent.exe".to_string(),
+                is_removable_drive: false,
+            },
+            RunningProcess {
+                pid: 4003,
+                session_id: 2,
+                owner_sid: Some(kid1_acct.sid.clone()),
+                exe_path: r"C:\Users\kid1\Downloads\tether-agent.exe".to_string(),
+                is_removable_drive: false,
+            },
+            RunningProcess {
+                pid: 4004,
+                session_id: 2,
+                owner_sid: Some(kid1_acct.sid.clone()),
+                exe_path: r"E:\guard-helper.exe".to_string(),
+                is_removable_drive: true,
+            },
+            // Renamed executable on Desktop during Homework Mode -> MUST be blocked by app rules.
+            RunningProcess {
+                pid: 4005,
+                session_id: 2,
+                owner_sid: Some(kid1_acct.sid.clone()),
+                exe_path: r"C:\Users\kid1\Desktop\guard-helper.exe".to_string(),
+                is_removable_drive: false,
+            },
+            // Renamed executable with VPN keyword in path -> MUST be scanned by RuleSource::Process.
+            RunningProcess {
+                pid: 4006,
+                session_id: 2,
+                owner_sid: Some(kid1_acct.sid.clone()),
+                exe_path: r"C:\Users\kid1\Desktop\psiphon\guard-helper.exe".to_string(),
+                is_removable_drive: false,
+            },
+            // Legitimate self-protection binaries in Program Files / ProgramData -> MUST remain untouched.
+            RunningProcess {
+                pid: 5001,
+                session_id: 2,
+                owner_sid: Some(kid1_acct.sid.clone()),
+                exe_path: r"C:\Program Files\TetherGuard\guard-agent.exe".to_string(),
+                is_removable_drive: false,
+            },
+            RunningProcess {
+                pid: 5002,
+                session_id: 2,
+                owner_sid: Some(kid1_acct.sid.clone()),
+                exe_path: r"C:\ProgramData\TetherGuard\guard-agent.exe".to_string(),
+                is_removable_drive: false,
+            },
+            // SYSTEM-owned tether-agent process inside kid's session_id -> MUST remain untouched.
+            RunningProcess {
+                pid: 5003,
+                session_id: 2,
+                owner_sid: Some("S-1-5-18".to_string()),
+                exe_path: r"C:\ProgramData\Tether\agents\abc123\tether-agent.exe".to_string(),
+                is_removable_drive: false,
+            },
+        ];
+    }
+
+    // Monday 16:00 is inside kid_younger's Homework Mode (15:30..17:00).
+    let hw_dt = LocalDateTime::new(
+        LocalDate::new(2026, 12, 7).unwrap(),
+        LocalTime::new(16, 0).unwrap(),
+    );
+    let now_epoch = 1_765_123_200u64;
+    let report = engine
+        .run_enforcement_tick(hw_dt, now_epoch, 5)
+        .expect("run enforcement tick during homework mode");
+
+    for pid in [4001, 4002, 4003, 4004, 4005, 4006] {
+        assert!(
+            report.terminated_pids.contains(&pid),
+            "Renamed binary PID {} MUST be terminated",
+            pid
+        );
+    }
+    for pid in [5001, 5002, 5003] {
+        assert!(
+            !report.terminated_pids.contains(&pid),
+            "Legitimate/SYSTEM PID {} MUST NOT be terminated",
+            pid
+        );
+    }
+
+    let outbox = engine.store().peek_outbox(100).unwrap();
+    for pid in [4001, 4002, 4003, 4004] {
+        assert!(
+            outbox
+                .iter()
+                .any(|e| e.event_kind == "InstallBlocked" && e.payload_json["pid"] == pid),
+            "Expected InstallBlocked event for PID {}",
+            pid
+        );
+    }
+    assert!(
+        outbox
+            .iter()
+            .any(|e| e.event_kind == "AppBlocked" && e.payload_json["pid"] == 4005),
+        "Expected AppBlocked event for PID 4005"
+    );
+    assert!(
+        outbox.iter().any(|e| e.event_kind == "Alert"
+            && e.payload_json["context"]["pid"] == 4006
+            && e.payload_json["rule_id"] == "evasion_vpn_proxy"),
+        "Expected Process keyword Alert event for PID 4006"
+    );
+}

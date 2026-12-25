@@ -1,4 +1,4 @@
-﻿use axum::extract::State as AxumState;
+use axum::extract::State as AxumState;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::Router;
@@ -23,7 +23,10 @@ use guard_server::config::{
 };
 use guard_server::error::ServerError;
 use guard_server::event_bus::{DomainEventKind, ServerEvent};
-use guard_server::start_server;
+use guard_server::persistence::{
+    ServerPersistenceBackend, ServerPersistenceStatus, ServerRuntimeSpec,
+};
+use guard_server::{start_server, start_server_with_options};
 use guard_server::storage::{MachineRecord, ServerStore};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -1342,10 +1345,13 @@ async fn phase7_persisted_event_bus_notification_sink_and_ed25519_updates_e2e() 
     let profile_path = agt_dir.join("agent.tethercfg");
     std::fs::write(&profile_path, enroll["profile_json"].as_str().unwrap()).unwrap();
 
+    let target_exe_path = agt_dir.join("guard-agent.exe");
+    std::fs::write(&target_exe_path, b"OLD-GUARD-AGENT-v0.1.0").unwrap();
     let mut agt_cfg = AgentConfig::default();
     agt_cfg.machine_id = "UPD-PC".to_string();
     agt_cfg.data_dir = agt_dir.clone();
     agt_cfg.tunnel.profile_path = Some(profile_path);
+    agt_cfg.update_target_exe = Some(target_exe_path.clone());
     let agt_master = MasterKey::load_or_create_with_env(&agt_dir, "TG_P7_UPD_KEY").unwrap();
     let agt_store = AgentStore::open(&agt_dir.join("guard-agent.db"), agt_master).unwrap();
     let init_policy =
@@ -1444,7 +1450,8 @@ async fn phase7_persisted_event_bus_notification_sink_and_ed25519_updates_e2e() 
     );
     assert_eq!(dl.bytes().await.unwrap().as_ref(), update_payload.as_slice());
 
-    // Push signed update inline over mTLS -> agent verifies Ed25519 + SHA-256 and stages binary!
+    // Push signed update inline over mTLS -> agent verifies Ed25519 + SHA-256, swaps target binary,
+    // writes .bak, and arms clean restart!
     let push_resp: Value = client
         .post(format!("{}/api/v1/updates/0.2.0/push", base))
         .bearer_auth(&bearer)
@@ -1460,18 +1467,31 @@ async fn phase7_persisted_event_bus_notification_sink_and_ed25519_updates_e2e() 
         .expect("push json");
     assert_eq!(push_resp["delivered_machines"], json!(["UPD-PC"]));
 
-    let staged_path = agt_dir.join("staged-guard-agent.bin");
-    let mut staged_ok = false;
+    let bak_path = agt_dir.join("guard-agent.exe.bak");
+    let mut swapped_ok = false;
     for _ in 0..40 {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        if staged_path.exists()
-            && std::fs::read(&staged_path).unwrap_or_default() == update_payload
+        if target_exe_path.exists()
+            && std::fs::read(&target_exe_path).unwrap_or_default() == update_payload
+            && bak_path.exists()
+            && std::fs::read(&bak_path).unwrap_or_default() == b"OLD-GUARD-AGENT-v0.1.0"
         {
-            staged_ok = true;
+            swapped_ok = true;
             break;
         }
     }
-    assert!(staged_ok, "Connected agent failed to verify and stage signed update");
+    assert!(
+        swapped_ok,
+        "Connected agent failed to verify, atomically swap binary, and create .bak"
+    );
+    assert!(
+        engine_arc.lock().await.pending_update_restart().is_some(),
+        "Agent must arm restart after verified binary swap"
+    );
+    assert!(
+        agt_shutdown.is_cancelled(),
+        "Agent tunnel loop must trigger shutdown to restart into updated binary"
+    );
 
     // Verify direct tamper rejection against server's Ed25519 pubkey.
     let pk_arr: [u8; 32] = hex::decode(&pubkey_hex).unwrap().try_into().unwrap();
@@ -1480,10 +1500,10 @@ async fn phase7_persisted_event_bus_notification_sink_and_ed25519_updates_e2e() 
         &signed_update,
         tampered_bytes,
         &pk_arr,
-        &staged_path,
+        &target_exe_path,
     )
     .is_err());
-    assert_eq!(std::fs::read(&staged_path).unwrap(), update_payload);
+    assert_eq!(std::fs::read(&target_exe_path).unwrap(), update_payload);
 
     agt_shutdown.cancel();
     let _ = agt_task.await;
@@ -3313,6 +3333,778 @@ async fn phase_11d_multi_os_badges_same_uid_binding_and_os_arch_updates_e2e() {
     let _ = lin1_handle.await;
     let _ = lin2_handle.await;
     let _ = mac_handle.await;
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&srv_dir);
+}
+
+#[tokio::test]
+async fn rbac_roles_are_strictly_enforced_across_endpoints() {
+    let dir = temp_test_dir("rbac-roles");
+    let server = start_server(test_server_config(&dir), dir.clone())
+        .await
+        .expect("start server");
+    let base = format!("http://{}", server.http_addr);
+    let client = reqwest::Client::builder().no_proxy().build().expect("http client");
+
+    // 1. Setup admin account.
+    let setup: Value = client
+        .post(format!("{}/api/v1/auth/setup", base))
+        .json(&json!({
+            "id": "admin_mom",
+            "display_name": "Mom Admin",
+            "password": "AdminPassword123!",
+            "enable_mfa": false
+        }))
+        .send()
+        .await
+        .expect("setup")
+        .json()
+        .await
+        .expect("setup json");
+    let admin_tok = setup["token"].as_str().unwrap().to_string();
+    let admin_tok_sha = tether_core::sha256_hex(admin_tok.as_bytes());
+
+    // 2. Reject invalid role strings on creation.
+    let bad_role = client
+        .post(format!("{}/api/v1/auth/parents", base))
+        .bearer_auth(&admin_tok)
+        .json(&json!({
+            "id": "bad_user",
+            "display_name": "Bad Role",
+            "password": "ValidPassword123!",
+            "role": "superadmin"
+        }))
+        .send()
+        .await
+        .expect("bad role");
+    assert_eq!(bad_role.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Create viewer and operator accounts.
+    let mk_viewer = client
+        .post(format!("{}/api/v1/auth/parents", base))
+        .bearer_auth(&admin_tok)
+        .json(&json!({
+            "id": "viewer_gp",
+            "display_name": "Grandparent",
+            "password": "ViewerPassword123!",
+            "role": "viewer"
+        }))
+        .send()
+        .await
+        .expect("create viewer");
+    assert_eq!(mk_viewer.status(), StatusCode::OK);
+
+    let mk_op = client
+        .post(format!("{}/api/v1/auth/parents", base))
+        .bearer_auth(&admin_tok)
+        .json(&json!({
+            "id": "operator_dad",
+            "display_name": "Dad Operator",
+            "password": "OperatorPassword123!",
+            "role": "operator"
+        }))
+        .send()
+        .await
+        .expect("create operator");
+    assert_eq!(mk_op.status(), StatusCode::OK);
+
+    let viewer_tok: String = client
+        .post(format!("{}/api/v1/auth/login", base))
+        .json(&json!({ "id": "viewer_gp", "password": "ViewerPassword123!" }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let op_tok: String = client
+        .post(format!("{}/api/v1/auth/login", base))
+        .json(&json!({ "id": "operator_dad", "password": "OperatorPassword123!" }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Seed an alert and approval items for RBAC checks.
+    let now = now_unix_epoch();
+    let alert_id = server
+        .state
+        .store
+        .insert_alert_event(
+            "PC-RBAC",
+            Some("kid_younger"),
+            "Alert",
+            Severity::Medium,
+            Some("test_rule"),
+            None,
+            now,
+            &json!({ "summary": "RBAC test alert" }),
+        )
+        .unwrap();
+    let bonus_approval_id = server
+        .state
+        .store
+        .insert_alert_event(
+            "PC-RBAC",
+            Some("kid_younger"),
+            "BonusRequested",
+            Severity::Low,
+            None,
+            None,
+            now,
+            &json!({ "requested_minutes": 15 }),
+        )
+        .unwrap();
+    let install_approval_id = server
+        .state
+        .store
+        .insert_alert_event(
+            "PC-RBAC",
+            Some("kid_younger"),
+            "InstallBlocked",
+            Severity::High,
+            None,
+            None,
+            now,
+            &json!({ "exe_path": "C:\\Temp\\setup.exe", "sha256": "a".repeat(64) }),
+        )
+        .unwrap();
+
+    // 4. Viewer permissions: can read overview/policy/alerts, sees ONLY own sessions, denied all mutations & secrets.
+    assert_eq!(
+        client.get(format!("{}/api/v1/overview", base)).bearer_auth(&viewer_tok).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client.get(format!("{}/api/v1/policy", base)).bearer_auth(&viewer_tok).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client.get(format!("{}/api/v1/offline-totp", base)).bearer_auth(&viewer_tok).send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let viewer_sessions: Value = client
+        .get(format!("{}/api/v1/auth/sessions", base))
+        .bearer_auth(&viewer_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let vs = viewer_sessions["sessions"].as_array().unwrap();
+    assert!(!vs.is_empty());
+    assert!(vs.iter().all(|s| s["parent_id"].as_str() == Some("viewer_gp")));
+
+    // Viewer cannot revoke admin's session.
+    assert_eq!(
+        client
+            .post(format!("{}/api/v1/auth/sessions/{}/revoke", base, admin_tok_sha))
+            .bearer_auth(&viewer_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    // Viewer denied admin and operator endpoints.
+    for (method, path, body) in [
+        ("POST", "/api/v1/auth/parents".to_string(), json!({"id": "x", "display_name": "X", "password": "Password123!", "role": "admin"})),
+        ("POST", "/api/v1/backup/export".to_string(), json!({})),
+        ("POST", "/api/v1/updates/publish".to_string(), json!({"version": "1.0.0", "target": "windows-x64", "binary_base64": BASE64.encode(b"x")})),
+        ("POST", "/api/v1/machines/enroll".to_string(), json!({"device_name": "NEW"})),
+        ("POST", "/api/v1/kids/kid_younger/bonus".to_string(), json!({"minutes": 10})),
+        ("POST", format!("/api/v1/alerts/{}/ack", alert_id), json!({})),
+    ] {
+        let req = if method == "POST" {
+            client.post(format!("{}{}", base, path))
+        } else {
+            client.put(format!("{}{}", base, path))
+        };
+        assert_eq!(
+            req.bearer_auth(&viewer_tok).json(&body).send().await.unwrap().status(),
+            StatusCode::FORBIDDEN,
+            "viewer should be forbidden on {} {}",
+            method,
+            path
+        );
+    }
+
+    // 5. Operator permissions: allowed day-to-day actions, denied admin actions & security approvals.
+    assert_eq!(
+        client
+            .post(format!("{}/api/v1/kids/kid_younger/bonus", base))
+            .bearer_auth(&op_tok)
+            .json(&json!({"minutes": 10}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/api/v1/alerts/{}/ack", base, alert_id))
+            .bearer_auth(&op_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/api/v1/approvals/{}/resolve", base, bonus_approval_id))
+            .bearer_auth(&op_tok)
+            .json(&json!({"decision": "approve", "minutes": 15}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    // Operator CANNOT approve InstallBlocked (admin-only security exception).
+    assert_eq!(
+        client
+            .post(format!("{}/api/v1/approvals/{}/resolve", base, install_approval_id))
+            .bearer_auth(&op_tok)
+            .json(&json!({"decision": "approve", "duration_minutes": 30}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    // Operator CANNOT use admin-only kid actions or admin routes.
+    assert_eq!(
+        client
+            .post(format!("{}/api/v1/kids/kid_younger/actions", base))
+            .bearer_auth(&op_tok)
+            .json(&json!({"action": "toggle_trust_mode", "enabled": true}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/api/v1/kids/kid_younger/actions", base))
+            .bearer_auth(&op_tok)
+            .json(&json!({"action": "allow_installs", "machine_id": "PC-RBAC"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/api/v1/auth/parents", base))
+            .bearer_auth(&op_tok)
+            .json(&json!({"id": "sneaky", "display_name": "Sneaky", "password": "Password123!", "role": "admin"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/api/v1/backup/export", base))
+            .bearer_auth(&op_tok)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/api/v1/updates/publish", base))
+            .bearer_auth(&op_tok)
+            .json(&json!({"version": "9.9.9", "target": "windows-x64", "binary_base64": BASE64.encode(b"x")}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .get(format!("{}/api/v1/offline-totp", base))
+            .bearer_auth(&op_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/api/v1/offline-totp/rotate", base))
+            .bearer_auth(&op_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 6. Viewer CAN revoke their own session, after which their token is rejected with 401.
+    let viewer_tok_sha = tether_core::sha256_hex(viewer_tok.as_bytes());
+    assert_eq!(
+        client
+            .post(format!("{}/api/v1/auth/sessions/{}/revoke", base, viewer_tok_sha))
+            .bearer_auth(&viewer_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .get(format!("{}/api/v1/overview", base))
+            .bearer_auth(&viewer_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn login_and_pairing_endpoints_enforce_rate_limiting() {
+    let dir = temp_test_dir("login-ratelimit");
+    let mut cfg = test_server_config(&dir);
+    cfg.auth.login_max_failures = 3;
+    cfg.auth.login_window_secs = 60;
+    cfg.server.trust_proxy_headers = false;
+    let server = start_server(cfg, dir.clone()).await.expect("start server");
+    let base = format!("http://{}", server.http_addr);
+    let client = reqwest::Client::builder().no_proxy().build().expect("http client");
+
+    // Setup admin account without MFA so password verification is directly exercised.
+    let setup = client
+        .post(format!("{}/api/v1/auth/setup", base))
+        .json(&json!({
+            "id": "parent_admin",
+            "display_name": "Admin",
+            "password": "CorrectPassword99!",
+            "enable_mfa": false
+        }))
+        .send()
+        .await
+        .expect("setup");
+    assert_eq!(setup.status(), StatusCode::OK);
+
+    // 3 wrong passwords -> 401; spoofing X-Forwarded-For must NOT bypass limiter!
+    for i in 0..3 {
+        let resp = client
+            .post(format!("{}/api/v1/auth/login", base))
+            .header("x-forwarded-for", format!("203.0.113.{}", i + 1))
+            .json(&json!({
+                "id": "parent_admin",
+                "password": "WrongPassword!"
+            }))
+            .send()
+            .await
+            .expect("bad login");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // 4th attempt MUST be rejected with 429 + Retry-After even with the CORRECT password and spoofed XFF.
+    let limited = client
+        .post(format!("{}/api/v1/auth/login", base))
+        .header("x-forwarded-for", "198.51.100.77")
+        .json(&json!({
+            "id": "parent_admin",
+            "password": "CorrectPassword99!"
+        }))
+        .send()
+        .await
+        .expect("rate limited login");
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_after = limited
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    assert!(retry_after >= 1, "expected positive Retry-After header");
+
+    // Pairing redeem endpoint also rate-limits repeated invalid tokens.
+    for _ in 0..3 {
+        let resp = client
+            .post(format!("{}/api/v1/auth/pairing/redeem", base))
+            .json(&json!({ "token": "invalid-pairing-token" }))
+            .send()
+            .await
+            .expect("bad pair");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+    let pair_limited = client
+        .post(format!("{}/api/v1/auth/pairing/redeem", base))
+        .json(&json!({ "token": "invalid-pairing-token" }))
+        .send()
+        .await
+        .expect("rate limited pair");
+    assert_eq!(pair_limited.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn chunked_signed_agent_update_over_1mib_swaps_and_arms_restart() {
+    let srv_dir = temp_test_dir("chunked-srv");
+    let agt_dir = temp_test_dir("chunked-agt");
+    let server = start_server(test_server_config(&srv_dir), srv_dir.clone())
+        .await
+        .expect("start server");
+    let base = format!("http://{}", server.http_addr);
+    let client = reqwest::Client::builder().no_proxy().build().expect("http client");
+
+    let setup: Value = client
+        .post(format!("{}/api/v1/auth/setup", base))
+        .json(&json!({
+            "id": "parent_admin",
+            "display_name": "Admin",
+            "password": "AdminPassword123!",
+            "enable_mfa": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bearer = setup["token"].as_str().unwrap().to_string();
+
+    let enroll: Value = client
+        .post(format!("{}/api/v1/machines/enroll", base))
+        .bearer_auth(&bearer)
+        .json(&json!({
+            "device_name": "CHUNK-PC",
+            "server_addr": server.tunnel_addr.to_string()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let profile_path = agt_dir.join("agent.tethercfg");
+    std::fs::write(&profile_path, enroll["profile_json"].as_str().unwrap()).unwrap();
+
+    let target_exe = agt_dir.join("guard-agent.exe");
+    std::fs::write(&target_exe, b"OLD-BINARY-V1").unwrap();
+
+    let mut agt_cfg = AgentConfig::default();
+    agt_cfg.machine_id = "CHUNK-PC".to_string();
+    agt_cfg.data_dir = agt_dir.clone();
+    agt_cfg.tunnel.profile_path = Some(profile_path);
+    agt_cfg.update_target_exe = Some(target_exe.clone());
+    let agt_master = MasterKey::load_or_create_with_env(&agt_dir, "TG_CHUNK_UPD_KEY").unwrap();
+    let agt_store = AgentStore::open(&agt_dir.join("guard-agent.db"), agt_master).unwrap();
+    let init_policy =
+        PolicyDocument::from_json_str(guard_server::state::DEFAULT_POLICY_JSON).unwrap();
+    let dns_state = Arc::new(RwLock::new(
+        DnsRuntimeState::new(
+            init_policy.clone(),
+            None,
+            agt_cfg.self_protection_scope(),
+            agt_cfg.dns_proxy.sinkhole_mode,
+        )
+        .unwrap(),
+    ));
+    let engine = EnforcementEngine::new(
+        agt_cfg.clone(),
+        agt_store,
+        Arc::new(MockHostPlatform::new()),
+        init_policy,
+        None,
+        dns_state,
+    )
+    .unwrap();
+    let tunnel_cfg = load_tunnel_client_config(&agt_cfg).unwrap().unwrap();
+    let engine_arc = Arc::new(tokio::sync::Mutex::new(engine));
+    let agt_shutdown = CancellationToken::new();
+    let agt_task = tokio::spawn(run_tunnel_loop(
+        tunnel_cfg,
+        Arc::clone(&engine_arc),
+        Duration::from_millis(100),
+        agt_shutdown.clone(),
+    ));
+
+    // Wait for TOFU key pinning over mTLS.
+    let mut connected = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if !server.state.agents.online_machine_ids().await.is_empty()
+            && engine_arc
+                .lock()
+                .await
+                .store()
+                .load_parent_signing_pubkey_hex()
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            connected = true;
+            break;
+        }
+    }
+    assert!(connected, "Agent did not connect and pin TOFU signing key");
+
+    // Build a > 1 MiB deterministic payload so guard-server uses multi-chunk streaming.
+    let payload: Vec<u8> = (0..(1_200_000usize))
+        .map(|i| (i.wrapping_mul(31).wrapping_add(17) & 0xFF) as u8)
+        .collect();
+    let host_target = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "aarch64") => "windows-arm64",
+        ("windows", _) => "windows-x64",
+        ("linux", "aarch64") => "linux-arm64",
+        ("linux", _) => "linux-x64",
+        ("macos", "x86_64") => "macos-x64",
+        ("macos", _) => "macos-arm64",
+        _ => "windows-x64",
+    };
+
+    let pub_resp = client
+        .post(format!("{}/api/v1/updates/publish", base))
+        .bearer_auth(&bearer)
+        .json(&json!({
+            "version": "1.2.0",
+            "target": host_target,
+            "release_notes": "Chunked >1MiB update",
+            "binary_base64": BASE64.encode(&payload)
+        }))
+        .send()
+        .await
+        .expect("publish chunked update");
+    assert_eq!(pub_resp.status(), StatusCode::OK);
+
+    let push_resp: Value = client
+        .post(format!("{}/api/v1/updates/1.2.0/push", base))
+        .bearer_auth(&bearer)
+        .json(&json!({
+            "machine_id": "CHUNK-PC",
+            "target": host_target,
+            "inline_payload": true
+        }))
+        .send()
+        .await
+        .expect("push chunked update")
+        .json()
+        .await
+        .expect("push json");
+    assert_eq!(push_resp["delivered_machines"], json!(["CHUNK-PC"]));
+
+    let mut applied = false;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if std::fs::read(&target_exe).unwrap_or_default() == payload {
+            applied = true;
+            break;
+        }
+    }
+    assert!(applied, "Agent did not verify and swap chunked >1MiB update");
+    assert_eq!(
+        std::fs::read(agt_dir.join("guard-agent.exe.bak")).unwrap(),
+        b"OLD-BINARY-V1"
+    );
+    assert!(engine_arc.lock().await.pending_update_restart().is_some());
+    assert!(agt_shutdown.is_cancelled());
+
+    let _ = agt_task.await;
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&srv_dir);
+    let _ = std::fs::remove_dir_all(&agt_dir);
+}
+
+#[tokio::test]
+async fn server_persistence_settings_api_and_ui_end_to_end() {
+    #[derive(Default)]
+    struct MockPersistence {
+        installed: Mutex<bool>,
+        last_start_now: Mutex<Option<bool>>,
+    }
+
+    impl ServerPersistenceBackend for MockPersistence {
+        fn status(&self, spec: &ServerRuntimeSpec) -> ServerPersistenceStatus {
+            let installed = *self.installed.lock().unwrap();
+            ServerPersistenceStatus {
+                installed,
+                running_as_service: spec.running_as_service,
+                mechanism: "Mock OS Service".to_string(),
+                service_or_task_name: "TetherGuardServerMock".to_string(),
+                executable_path: "/mock/guard-server".to_string(),
+                data_dir: spec.data_dir.to_string_lossy().into_owned(),
+                can_install_system_service: true,
+                note: Some("Mock persistence backend for E2E verification".to_string()),
+            }
+        }
+
+        fn install(&self, _spec: &ServerRuntimeSpec, start_now: bool) -> Result<String, String> {
+            *self.installed.lock().unwrap() = true;
+            *self.last_start_now.lock().unwrap() = Some(start_now);
+            Ok("Mock server persistence enabled".to_string())
+        }
+
+        fn uninstall(&self, _spec: &ServerRuntimeSpec) -> Result<String, String> {
+            *self.installed.lock().unwrap() = false;
+            Ok("Mock server persistence disabled".to_string())
+        }
+    }
+
+    let srv_dir = temp_test_dir("srv-persist-e2e");
+    let cfg = test_server_config(&srv_dir);
+    let runtime_spec = ServerRuntimeSpec::from_defaults(
+        srv_dir.clone(),
+        cfg.server.http_bind.clone(),
+        cfg.tunnel.bind_addr.clone(),
+    );
+    let mock_backend = Arc::new(MockPersistence::default());
+    let server = start_server_with_options(
+        cfg,
+        srv_dir.clone(),
+        runtime_spec,
+        mock_backend.clone(),
+    )
+    .await
+    .expect("start server with mock persistence");
+    let base = format!("http://{}", server.http_addr);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("http client");
+
+    // 1. Embedded Web UI serves the new Settings tab and Server Persistence controls.
+    let index_resp = client
+        .get(format!("{}/", base))
+        .send()
+        .await
+        .expect("get index html");
+    assert_eq!(index_resp.status(), StatusCode::OK, "GET / must return 200 OK");
+    let index_html = index_resp.text().await.expect("index html text");
+    assert!(
+        index_html.contains("data-tab=\"settings\""),
+        "index.html (len={}) missing data-tab=\"settings\"; tail={:?}",
+        index_html.len(),
+        &index_html[index_html.len().saturating_sub(400)..]
+    );
+    assert!(index_html.contains("id=\"tab-settings\""));
+    assert!(index_html.contains("id=\"btn-toggle-server-persistence\""));
+
+    // 2. Unauthenticated GET /api/v1/server/persistence is rejected with 401.
+    let unauth_resp = client
+        .get(format!("{}/api/v1/server/persistence", base))
+        .send()
+        .await
+        .expect("unauth persistence get");
+    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Complete first-run admin setup.
+    let setup_resp: Value = client
+        .post(format!("{}/api/v1/auth/setup", base))
+        .json(&json!({
+            "id": "parent_admin",
+            "display_name": "Parent Admin",
+            "password": "AdminPassword!123",
+            "enable_mfa": false
+        }))
+        .send()
+        .await
+        .expect("setup parent")
+        .json()
+        .await
+        .expect("setup json");
+    let bearer = setup_resp["token"].as_str().expect("bearer token").to_string();
+
+    // 4. Initial status reports installed = false.
+    let init_status: Value = client
+        .get(format!("{}/api/v1/server/persistence", base))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .expect("get persistence")
+        .json()
+        .await
+        .expect("persistence json");
+    assert_eq!(init_status["status"]["installed"], Value::Bool(false));
+    assert_eq!(
+        init_status["status"]["service_or_task_name"],
+        json!("TetherGuardServerMock")
+    );
+    assert!(init_status["runtime"]["signing_pubkey_hex"].is_string());
+
+    // 5. Enable persistence via POST -> installed = true, start_now = false (never restarts over live sockets).
+    let enable_resp: Value = client
+        .post(format!("{}/api/v1/server/persistence", base))
+        .bearer_auth(&bearer)
+        .header("X-Requested-With", "TetherGuard")
+        .json(&json!({ "enabled": true }))
+        .send()
+        .await
+        .expect("enable persistence")
+        .json()
+        .await
+        .expect("enable json");
+    assert_eq!(enable_resp["ok"], Value::Bool(true));
+    assert_eq!(enable_resp["status"]["installed"], Value::Bool(true));
+    assert_eq!(*mock_backend.last_start_now.lock().unwrap(), Some(false));
+
+    // 6. Disable persistence via POST -> installed = false.
+    let disable_resp: Value = client
+        .post(format!("{}/api/v1/server/persistence", base))
+        .bearer_auth(&bearer)
+        .header("X-Requested-With", "TetherGuard")
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .expect("disable persistence")
+        .json()
+        .await
+        .expect("disable json");
+    assert_eq!(disable_resp["ok"], Value::Bool(true));
+    assert_eq!(disable_resp["status"]["installed"], Value::Bool(false));
+
+    // 7. Verify both actions were recorded in the tamper-evident audit log.
+    let audit: Value = client
+        .get(format!("{}/api/v1/audit?limit=50", base))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .expect("get audit")
+        .json()
+        .await
+        .expect("audit json");
+    assert_eq!(audit["chain_valid"], Value::Bool(true));
+    let entries = audit["entries"].as_array().expect("audit entries");
+    assert!(entries
+        .iter()
+        .any(|e| e["action"] == "server_persistence_enabled"
+            && e["target"] == "TetherGuardServerMock"));
+    assert!(entries
+        .iter()
+        .any(|e| e["action"] == "server_persistence_disabled"
+            && e["target"] == "TetherGuardServerMock"));
 
     server.shutdown().await;
     let _ = std::fs::remove_dir_all(&srv_dir);

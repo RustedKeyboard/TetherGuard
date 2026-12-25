@@ -1,7 +1,13 @@
 use crate::error::AgentError;
-use guard_policy::{AgentUpdateManifest, SignedAgentUpdate};
+use guard_policy::{AgentUpdateManifest, OsFamily, SignedAgentUpdate};
+use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tether_core::sha256_hex;
+
+/// Maximum permitted agent update binary size (64 MiB).
+pub const MAX_UPDATE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Result returned after verifying an Ed25519 signed update and swapping the target binary.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -9,6 +15,163 @@ pub struct UpdateApplyResult {
     pub manifest: AgentUpdateManifest,
     pub target_path: PathBuf,
     pub backup_path: Option<PathBuf>,
+}
+
+fn normalize_arch(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "x64" | "amd64" | "x86_64" => "x86_64".to_string(),
+        "arm64" | "aarch64" => "aarch64".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Reject signed updates built for a different OS family or CPU architecture than this host.
+pub fn verify_update_target_matches_host(manifest: &AgentUpdateManifest) -> Result<(), AgentError> {
+    let host_os = OsFamily::current();
+    if manifest.os_family != host_os {
+        return Err(AgentError::Crypto(format!(
+            "Signed agent update OS mismatch: update is for '{}', host is '{}'",
+            manifest.os_family.as_str(),
+            host_os.as_str()
+        )));
+    }
+    if !manifest.arch.trim().is_empty() {
+        let want = normalize_arch(&manifest.arch);
+        let host = normalize_arch(std::env::consts::ARCH);
+        if want != host {
+            return Err(AgentError::Crypto(format!(
+                "Signed agent update architecture mismatch: update is for '{}', host is '{}'",
+                manifest.arch,
+                std::env::consts::ARCH
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Best-effort cleanup of stale `<exe>.bak*` and `<exe>.new*` files left by previous self-updates.
+pub fn cleanup_stale_update_backups(target_exe_path: &Path) {
+    let (Some(parent), Some(file_name)) = (
+        target_exe_path.parent(),
+        target_exe_path.file_name().and_then(|s| s.to_str()),
+    ) else {
+        return;
+    };
+    let bak_prefix = format!("{}.bak", file_name);
+    let new_prefix = format!("{}.new", file_name);
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with(&bak_prefix) || name_str.starts_with(&new_prefix) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// In-progress multi-chunk signed update transfer persisted to a temporary file under `data_dir`.
+/// Automatically removes its temporary file if dropped before `finish_and_apply` succeeds.
+pub struct PendingChunkedUpdate {
+    signed: SignedAgentUpdate,
+    manifest: AgentUpdateManifest,
+    temp_path: PathBuf,
+    file: Option<File>,
+    received_bytes: u64,
+}
+
+impl PendingChunkedUpdate {
+    /// Verify the signed manifest signature, host OS/arch compatibility, and size bounds
+    /// before opening a temporary download file under `data_dir`.
+    pub fn start(
+        data_dir: &Path,
+        signed: SignedAgentUpdate,
+        trusted_pubkey: &[u8; 32],
+    ) -> Result<Self, AgentError> {
+        let manifest = signed.verify(trusted_pubkey).map_err(|e| {
+            AgentError::Crypto(format!("Signed agent update verification failed: {}", e))
+        })?;
+        verify_update_target_matches_host(&manifest)?;
+        if manifest.size_bytes == 0 || manifest.size_bytes > MAX_UPDATE_BYTES {
+            return Err(AgentError::Crypto(format!(
+                "Signed agent update size {} bytes is outside allowed range (1..={} bytes)",
+                manifest.size_bytes, MAX_UPDATE_BYTES
+            )));
+        }
+        std::fs::create_dir_all(data_dir)?;
+        let temp_path = data_dir.join(format!(
+            "update-download-{}.tmp",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let file = File::create(&temp_path)?;
+        Ok(Self {
+            signed,
+            manifest,
+            temp_path,
+            file: Some(file),
+            received_bytes: 0,
+        })
+    }
+
+    pub fn manifest(&self) -> &AgentUpdateManifest {
+        &self.manifest
+    }
+
+    pub fn write_chunk(&mut self, version: &str, offset: u64, data: &[u8]) -> Result<(), AgentError> {
+        if version.trim() != self.manifest.version {
+            return Err(AgentError::Crypto(format!(
+                "Update chunk version mismatch: expected '{}', got '{}'",
+                self.manifest.version,
+                version.trim()
+            )));
+        }
+        if offset != self.received_bytes {
+            return Err(AgentError::Crypto(format!(
+                "Update chunk offset mismatch: expected {}, got {}",
+                self.received_bytes, offset
+            )));
+        }
+        let next_total = self.received_bytes.saturating_add(data.len() as u64);
+        if next_total > self.manifest.size_bytes || next_total > MAX_UPDATE_BYTES {
+            return Err(AgentError::Crypto(format!(
+                "Update chunk stream exceeded declared size {} bytes",
+                self.manifest.size_bytes
+            )));
+        }
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| AgentError::Io(std::io::Error::other("update temp file already closed")))?;
+        file.write_all(data)?;
+        self.received_bytes = next_total;
+        Ok(())
+    }
+
+    pub fn finish_and_apply(
+        mut self,
+        trusted_pubkey: &[u8; 32],
+        target_exe_path: &Path,
+    ) -> Result<UpdateApplyResult, AgentError> {
+        if let Some(mut f) = self.file.take() {
+            f.flush()?;
+        }
+        if self.received_bytes != self.manifest.size_bytes {
+            return Err(AgentError::Crypto(format!(
+                "Incomplete chunked update: expected {} bytes, received {} bytes",
+                self.manifest.size_bytes, self.received_bytes
+            )));
+        }
+        let payload = std::fs::read(&self.temp_path)?;
+        verify_and_apply_signed_update(&self.signed, &payload, trusted_pubkey, target_exe_path)
+    }
+}
+
+impl Drop for PendingChunkedUpdate {
+    fn drop(&mut self) {
+        self.file.take();
+        let _ = std::fs::remove_file(&self.temp_path);
+    }
 }
 
 /// Verify an Ed25519-signed `SignedAgentUpdate` manifest and payload digest BEFORE atomically
@@ -64,19 +227,29 @@ pub fn verify_and_apply_signed_update(
     }
 
     // 4. Backup existing binary (if present) and swap `.new` into place with rollback on failure.
+    //    If `<target>.bak` is still locked (e.g., by an older helper process on Windows),
+    //    fall back to a timestamped `<target>.bak.<epoch>` sibling so updates never stall.
     let mut created_backup = false;
+    let mut actual_bak_path = bak_path.clone();
     if target_exe_path.exists() {
-        if bak_path.exists() {
-            let _ = std::fs::remove_file(&bak_path);
+        if actual_bak_path.exists() && std::fs::remove_file(&actual_bak_path).is_err() {
+            let epoch = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            actual_bak_path = sibling_with_suffix(target_exe_path, &format!(".bak.{}", epoch));
         }
-        std::fs::rename(target_exe_path, &bak_path)?;
+        if let Err(err) = std::fs::rename(target_exe_path, &actual_bak_path) {
+            let _ = std::fs::remove_file(&new_path);
+            return Err(AgentError::Io(err));
+        }
         created_backup = true;
     }
 
     if let Err(err) = std::fs::rename(&new_path, target_exe_path) {
         let _ = std::fs::remove_file(&new_path);
         if created_backup {
-            let _ = std::fs::rename(&bak_path, target_exe_path);
+            let _ = std::fs::rename(&actual_bak_path, target_exe_path);
         }
         return Err(AgentError::Io(err));
     }
@@ -84,7 +257,11 @@ pub fn verify_and_apply_signed_update(
     Ok(UpdateApplyResult {
         manifest,
         target_path: target_exe_path.to_path_buf(),
-        backup_path: if created_backup { Some(bak_path) } else { None },
+        backup_path: if created_backup {
+            Some(actual_bak_path)
+        } else {
+            None
+        },
     })
 }
 
@@ -197,6 +374,108 @@ mod tests {
             std::fs::read(&exe_path).expect("still original"),
             b"ORIGINAL-INTACT-V1"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn target_os_check_and_stale_backup_cleanup() {
+        let wrong_os = match OsFamily::current() {
+            OsFamily::Windows => OsFamily::Linux,
+            OsFamily::Linux | OsFamily::MacOs => OsFamily::Windows,
+        };
+        let manifest = AgentUpdateManifest {
+            version: "0.9.0".to_string(),
+            target: "wrong-target".to_string(),
+            os_family: wrong_os,
+            arch: std::env::consts::ARCH.to_string(),
+            sha256_hex: "a".repeat(64),
+            size_bytes: 16,
+            download_path: "/api/v1/updates/0.9.0/binary".to_string(),
+            released_at_epoch: 1_766_500_000,
+            release_notes: "Cross-OS".to_string(),
+        };
+        assert!(verify_update_target_matches_host(&manifest).is_err());
+
+        let mut ok_manifest = manifest;
+        ok_manifest.os_family = OsFamily::current();
+        assert!(verify_update_target_matches_host(&ok_manifest).is_ok());
+
+        let mut wrong_arch = ok_manifest;
+        wrong_arch.arch = if std::env::consts::ARCH == "x86_64" {
+            "aarch64".to_string()
+        } else {
+            "x86_64".to_string()
+        };
+        assert!(verify_update_target_matches_host(&wrong_arch).is_err());
+
+        let dir = temp_test_dir("cleanup");
+        let exe = dir.join("guard-agent.exe");
+        let bak = dir.join("guard-agent.exe.bak");
+        let bak_ts = dir.join("guard-agent.exe.bak.12345");
+        let tmp_new = dir.join("guard-agent.exe.new");
+        std::fs::write(&exe, b"live").unwrap();
+        std::fs::write(&bak, b"old").unwrap();
+        std::fs::write(&bak_ts, b"older").unwrap();
+        std::fs::write(&tmp_new, b"partial").unwrap();
+
+        cleanup_stale_update_backups(&exe);
+        assert!(exe.exists());
+        assert!(!bak.exists());
+        assert!(!bak_ts.exists());
+        assert!(!tmp_new.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunked_update_applies_valid_and_rejects_bad_offset_or_tamper() {
+        let dir = temp_test_dir("chunked");
+        let data_dir = dir.join("data");
+        let exe_path = dir.join("guard-agent.exe");
+        std::fs::write(&exe_path, b"OLD-V1").unwrap();
+
+        let signing_key = Ed25519SigningKey::generate().unwrap();
+        let pk = signing_key.public_key_bytes();
+        let payload = b"CHUNKED-VERIFIED-PAYLOAD-BYTES-V2";
+        let manifest = AgentUpdateManifest {
+            version: "0.3.0".to_string(),
+            target: "host".to_string(),
+            os_family: OsFamily::current(),
+            arch: std::env::consts::ARCH.to_string(),
+            sha256_hex: sha256_hex(payload),
+            size_bytes: payload.len() as u64,
+            download_path: "/api/v1/updates/0.3.0/binary".to_string(),
+            released_at_epoch: 1_766_500_000,
+            release_notes: "Chunked".to_string(),
+        };
+        let signed = SignedAgentUpdate::sign(&manifest, &signing_key).unwrap();
+
+        // Happy path across two chunks.
+        let mut pending = PendingChunkedUpdate::start(&data_dir, signed.clone(), &pk).unwrap();
+        let mid = payload.len() / 2;
+        pending.write_chunk("0.3.0", 0, &payload[..mid]).unwrap();
+        pending
+            .write_chunk("0.3.0", mid as u64, &payload[mid..])
+            .unwrap();
+        let res = pending.finish_and_apply(&pk, &exe_path).unwrap();
+        assert_eq!(res.manifest.version, "0.3.0");
+        assert_eq!(std::fs::read(&exe_path).unwrap(), payload);
+        assert_eq!(std::fs::read(res.backup_path.unwrap()).unwrap(), b"OLD-V1");
+
+        // Bad offset rejected.
+        let mut bad_off = PendingChunkedUpdate::start(&data_dir, signed.clone(), &pk).unwrap();
+        assert!(bad_off.write_chunk("0.3.0", 5, &payload[..5]).is_err());
+        let temp_path = bad_off.temp_path.clone();
+        drop(bad_off);
+        assert!(!temp_path.exists());
+
+        // Tampered chunk rejected before overwriting binary.
+        let mut tampered = PendingChunkedUpdate::start(&data_dir, signed, &pk).unwrap();
+        let mut bad_bytes = payload.to_vec();
+        bad_bytes[0] ^= 0xFF;
+        tampered.write_chunk("0.3.0", 0, &bad_bytes).unwrap();
+        assert!(tampered.finish_and_apply(&pk, &exe_path).is_err());
+        assert_eq!(std::fs::read(&exe_path).unwrap(), payload);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -10,10 +10,174 @@ use qrcode::render::svg;
 use qrcode::QrCode;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::HashMap;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tether_core::sha256_hex;
 
 pub const SESSION_COOKIE_NAME: &str = "tetherguard_session";
+const LOGIN_LIMITER_MAX_ENTRIES: usize = 4096;
+
+/// Ordered parent RBAC role (`Viewer < Operator < Admin`).
+/// Unknown stored roles always fail closed (`None`) and never elevate privileges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParentRole {
+    Viewer,
+    Operator,
+    Admin,
+}
+
+impl ParentRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Operator => "operator",
+            Self::Admin => "admin",
+        }
+    }
+
+    pub fn parse_strict(raw: &str) -> Result<Self, ServerError> {
+        Self::from_stored(raw).ok_or_else(|| {
+            ServerError::BadRequest(format!(
+                "Invalid role '{}'; expected 'admin', 'operator', or 'viewer'",
+                raw.trim()
+            ))
+        })
+    }
+
+    pub fn from_stored(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "viewer" => Some(Self::Viewer),
+            "operator" => Some(Self::Operator),
+            "admin" => Some(Self::Admin),
+            _ => None,
+        }
+    }
+}
+
+/// Sliding-window rate limiter for authentication & pairing endpoints.
+/// Bounds tracked keys to prevent unbounded memory growth under key-flooding.
+#[derive(Debug)]
+pub struct LoginRateLimiter {
+    max_failures: usize,
+    window: Duration,
+    audit_cooldown: Duration,
+    failures: HashMap<String, Vec<Instant>>,
+    last_audit: HashMap<String, Instant>,
+    max_entries: usize,
+}
+
+impl LoginRateLimiter {
+    pub fn new(max_failures: usize, window: Duration, audit_cooldown: Duration) -> Self {
+        Self {
+            max_failures: max_failures.max(1),
+            window: window.max(Duration::from_secs(1)),
+            audit_cooldown,
+            failures: HashMap::new(),
+            last_audit: HashMap::new(),
+            max_entries: LOGIN_LIMITER_MAX_ENTRIES,
+        }
+    }
+
+    pub fn check_retry_after(&mut self, keys: &[String]) -> Option<u64> {
+        self.check_retry_after_at(keys, Instant::now())
+    }
+
+    pub fn check_retry_after_at(&mut self, keys: &[String], now: Instant) -> Option<u64> {
+        let mut max_retry: Option<u64> = None;
+        for key in keys {
+            if key.is_empty() {
+                continue;
+            }
+            let remove_empty = if let Some(list) = self.failures.get_mut(key) {
+                list.retain(|t| now.saturating_duration_since(*t) < self.window);
+                if list.len() >= self.max_failures {
+                    if let Some(oldest) = list.first().copied() {
+                        let elapsed = now.saturating_duration_since(oldest);
+                        let rem = self.window.saturating_sub(elapsed);
+                        let secs = rem.as_secs().saturating_add(u64::from(rem.subsec_nanos() > 0)).max(1);
+                        max_retry = Some(max_retry.map_or(secs, |prev| prev.max(secs)));
+                    }
+                }
+                list.is_empty()
+            } else {
+                false
+            };
+            if remove_empty {
+                self.failures.remove(key);
+            }
+        }
+        max_retry
+    }
+
+    pub fn record_failure(&mut self, keys: &[String]) -> (bool, bool) {
+        self.record_failure_at(keys, Instant::now())
+    }
+
+    pub fn record_failure_at(&mut self, keys: &[String], now: Instant) -> (bool, bool) {
+        if self.failures.len() >= self.max_entries {
+            self.prune_at(now);
+        }
+
+        let mut any_limited = false;
+        let mut should_audit = false;
+        for key in keys {
+            if key.is_empty() {
+                continue;
+            }
+            let list = self.failures.entry(key.clone()).or_default();
+            list.retain(|t| now.saturating_duration_since(*t) < self.window);
+            list.push(now);
+            let limited = list.len() >= self.max_failures;
+            if limited {
+                any_limited = true;
+                let audit_ok = match self.last_audit.get(key) {
+                    Some(prev) if now.saturating_duration_since(*prev) < self.audit_cooldown => {
+                        false
+                    }
+                    _ => {
+                        self.last_audit.insert(key.clone(), now);
+                        true
+                    }
+                };
+                should_audit |= audit_ok;
+            }
+        }
+        (any_limited, should_audit)
+    }
+
+    pub fn clear(&mut self, keys: &[String]) {
+        for key in keys {
+            self.failures.remove(key);
+            self.last_audit.remove(key);
+        }
+    }
+
+    fn prune_at(&mut self, now: Instant) {
+        let window = self.window;
+        self.failures.retain(|_, list| {
+            list.retain(|t| now.saturating_duration_since(*t) < window);
+            !list.is_empty()
+        });
+        let audit_window = self.audit_cooldown.max(window);
+        self.last_audit
+            .retain(|_, ts| now.saturating_duration_since(*ts) < audit_window);
+
+        while self.failures.len() >= self.max_entries {
+            let oldest_key = self
+                .failures
+                .iter()
+                .filter_map(|(k, v)| v.last().copied().map(|t| (k.clone(), t)))
+                .min_by_key(|(_, t)| *t)
+                .map(|(k, _)| k);
+            let Some(k) = oldest_key else {
+                break;
+            };
+            self.failures.remove(&k);
+            self.last_audit.remove(&k);
+        }
+    }
+}
 
 /// Authenticated parent principal extracted from either an `HttpOnly` cookie or `Authorization: Bearer`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -23,6 +187,16 @@ pub struct AuthenticatedParent {
     pub role: String,
     pub session_token_sha256: String,
     pub via_cookie: bool,
+}
+
+impl AuthenticatedParent {
+    pub fn parsed_role(&self) -> Option<ParentRole> {
+        ParentRole::from_stored(&self.role)
+    }
+
+    pub fn has_role(&self, required: ParentRole) -> bool {
+        self.parsed_role().is_some_and(|r| r >= required)
+    }
 }
 
 pub fn now_unix_epoch() -> u64 {
@@ -338,4 +512,96 @@ fn url_encode_simple(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parent_role_ordering_and_fail_closed_parsing() {
+        assert!(ParentRole::Admin > ParentRole::Operator);
+        assert!(ParentRole::Operator > ParentRole::Viewer);
+
+        assert_eq!(ParentRole::parse_strict("ADMIN").unwrap(), ParentRole::Admin);
+        assert_eq!(
+            ParentRole::parse_strict(" operator ").unwrap(),
+            ParentRole::Operator
+        );
+        assert_eq!(
+            ParentRole::parse_strict("viewer").unwrap(),
+            ParentRole::Viewer
+        );
+        assert!(ParentRole::parse_strict("superadmin").is_err());
+        assert!(ParentRole::parse_strict("").is_err());
+
+        let unknown = AuthenticatedParent {
+            id: "u1".to_string(),
+            display_name: "Unknown".to_string(),
+            role: "custom_unknown".to_string(),
+            session_token_sha256: "abc".to_string(),
+            via_cookie: false,
+        };
+        assert_eq!(unknown.parsed_role(), None);
+        assert!(!unknown.has_role(ParentRole::Viewer));
+        assert!(!unknown.has_role(ParentRole::Operator));
+        assert!(!unknown.has_role(ParentRole::Admin));
+
+        let op = AuthenticatedParent {
+            role: "operator".to_string(),
+            ..unknown.clone()
+        };
+        assert!(op.has_role(ParentRole::Viewer));
+        assert!(op.has_role(ParentRole::Operator));
+        assert!(!op.has_role(ParentRole::Admin));
+    }
+
+    #[test]
+    fn login_rate_limiter_sliding_window_expiry_clear_and_cap() {
+        let mut lim =
+            LoginRateLimiter::new(3, Duration::from_secs(60), Duration::from_secs(30));
+        let keys = vec!["ip:127.0.0.1".to_string(), "acct:mom".to_string()];
+        let t0 = Instant::now();
+
+        assert_eq!(lim.check_retry_after_at(&keys, t0), None);
+        assert_eq!(lim.record_failure_at(&keys, t0), (false, false));
+        assert_eq!(
+            lim.record_failure_at(&keys, t0 + Duration::from_secs(5)),
+            (false, false)
+        );
+        assert_eq!(
+            lim.record_failure_at(&keys, t0 + Duration::from_secs(10)),
+            (true, true)
+        );
+        // Immediate second limited failure suppresses duplicate audit during cooldown.
+        assert_eq!(
+            lim.record_failure_at(&keys, t0 + Duration::from_secs(11)),
+            (true, false)
+        );
+        let retry = lim
+            .check_retry_after_at(&keys, t0 + Duration::from_secs(12))
+            .expect("should be limited");
+        assert!(retry >= 48 && retry <= 60, "unexpected retry_after={}", retry);
+
+        // Once the oldest failure ages past 60s, the limiter admits again.
+        assert_eq!(
+            lim.check_retry_after_at(&keys, t0 + Duration::from_secs(66)),
+            None
+        );
+
+        // Successful login clears history.
+        lim.clear(&keys);
+        assert_eq!(
+            lim.check_retry_after_at(&keys, t0 + Duration::from_secs(12)),
+            None
+        );
+
+        // Entry cap bounds memory under flooding.
+        lim.max_entries = 4;
+        for i in 0..10 {
+            let k = vec![format!("ip:10.0.0.{}", i)];
+            lim.record_failure_at(&k, t0 + Duration::from_secs(i));
+        }
+        assert!(lim.failures.len() <= 4);
+    }
 }

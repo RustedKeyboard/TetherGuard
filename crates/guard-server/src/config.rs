@@ -83,6 +83,25 @@ impl ServerConfig {
                 "auth.session_ttl_hours must be >= 1".to_string(),
             ));
         }
+        if self.auth.login_max_failures == 0 {
+            return Err(ServerError::Config(
+                "auth.login_max_failures must be >= 1".to_string(),
+            ));
+        }
+        if self.auth.login_window_secs < 10 {
+            return Err(ServerError::Config(
+                "auth.login_window_secs must be >= 10".to_string(),
+            ));
+        }
+        for p in &self.auth.parents {
+            let role = p.role.trim().to_ascii_lowercase();
+            if !matches!(role.as_str(), "admin" | "operator" | "viewer") {
+                return Err(ServerError::Config(format!(
+                    "Invalid role '{}' for parent '{}' (expected 'admin', 'operator', or 'viewer')",
+                    p.role, p.id
+                )));
+            }
+        }
         if self.agent_defaults.heartbeat_interval_secs == 0 {
             return Err(ServerError::Config(
                 "agent_defaults.heartbeat_interval_secs must be >= 1".to_string(),
@@ -222,6 +241,10 @@ pub struct AuthConfig {
     pub pairing_token_ttl_secs: u64,
     #[serde(default = "default_session_ttl_hours")]
     pub session_ttl_hours: u64,
+    #[serde(default = "default_login_max_failures")]
+    pub login_max_failures: usize,
+    #[serde(default = "default_login_window_secs")]
+    pub login_window_secs: u64,
     #[serde(default)]
     pub parents: Vec<ParentIdentityConfig>,
     #[serde(default)]
@@ -234,6 +257,8 @@ impl Default for AuthConfig {
             require_mfa: true,
             pairing_token_ttl_secs: default_pairing_token_ttl_secs(),
             session_ttl_hours: default_session_ttl_hours(),
+            login_max_failures: default_login_max_failures(),
+            login_window_secs: default_login_window_secs(),
             parents: Vec::new(),
             offline_totp: OfflineTotpSettings::default(),
         }
@@ -517,6 +542,12 @@ fn default_pairing_token_ttl_secs() -> u64 {
 }
 fn default_session_ttl_hours() -> u64 {
     168
+}
+fn default_login_max_failures() -> usize {
+    5
+}
+fn default_login_window_secs() -> u64 {
+    300
 }
 fn default_parent_role() -> String {
     "admin".to_string()

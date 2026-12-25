@@ -262,6 +262,10 @@ fn main() {
 
     println!(
         "cargo:rerun-if-changed={}",
+        manifest_dir.join("ui").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
         workspace_root.join("crates/guard-agent/Cargo.toml").display()
     );
     println!(

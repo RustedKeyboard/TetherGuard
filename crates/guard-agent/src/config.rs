@@ -42,6 +42,12 @@ pub struct AgentConfig {
     pub max_clock_drift_secs: u64,
     #[serde(default = "default_helper_pipe_name")]
     pub helper_pipe_name: String,
+    /// Optional target executable path for atomic self-updates (defaults to `std::env::current_exe()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_target_exe: Option<PathBuf>,
+    /// Automatically spawn and supervise `guard-agent --helper` inside active desktop user sessions.
+    #[serde(default = "default_true")]
+    pub supervise_helper: bool,
     #[serde(default)]
     pub dns_proxy: DnsProxyConfig,
     #[serde(default)]
@@ -59,6 +65,8 @@ impl Default for AgentConfig {
             dead_mans_switch_ack_secs: default_dead_mans_switch_secs(),
             max_clock_drift_secs: default_max_clock_drift_secs(),
             helper_pipe_name: default_helper_pipe_name(),
+            update_target_exe: None,
+            supervise_helper: true,
             dns_proxy: DnsProxyConfig::default(),
             tunnel: TunnelSettings::default(),
         }
@@ -132,11 +140,73 @@ impl AgentConfig {
         self.data_dir.join("enrolled.tethercfg")
     }
 
-    /// Resolve the default Windows installation path for the unified `guard-agent.exe` binary
-    /// (`C:\Program Files\TetherGuard\guard-agent.exe`).
+    /// Resolve the default OS installation path for the unified `guard-agent` binary.
     pub fn installed_binary_path(&self) -> PathBuf {
-        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
-        PathBuf::from(pf).join("TetherGuard").join("guard-agent.exe")
+        #[cfg(windows)]
+        {
+            let pf =
+                std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
+            PathBuf::from(pf).join("TetherGuard").join("guard-agent.exe")
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if is_unix_root() {
+                PathBuf::from("/Library/Application Support/TetherGuard/guard-agent")
+            } else {
+                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+                PathBuf::from(home)
+                    .join("Library/Application Support/TetherGuard/guard-agent")
+            }
+        }
+        #[cfg(all(not(windows), not(target_os = "macos")))]
+        {
+            if is_unix_root() {
+                PathBuf::from("/usr/local/bin/guard-agent")
+            } else {
+                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+                PathBuf::from(home).join(".local/bin/guard-agent")
+            }
+        }
+    }
+
+    /// Resolve the unprivileged per-user fallback installation path (used on Windows if UAC is declined).
+    pub fn user_fallback_binary_path(&self) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let base = std::env::var("LOCALAPPDATA")
+                .or_else(|_| std::env::var("APPDATA"))
+                .unwrap_or_else(|_| r"C:\ProgramData".to_string());
+            PathBuf::from(base)
+                .join("TetherGuard")
+                .join("guard-agent.exe")
+        }
+        #[cfg(not(windows))]
+        {
+            self.installed_binary_path()
+        }
+    }
+
+    /// Resolve the unprivileged per-user fallback data directory (used on Windows if UAC is declined).
+    pub fn user_fallback_data_dir(&self) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let base = std::env::var("LOCALAPPDATA")
+                .or_else(|_| std::env::var("APPDATA"))
+                .unwrap_or_else(|_| r"C:\ProgramData".to_string());
+            PathBuf::from(base).join("TetherGuard").join("data")
+        }
+        #[cfg(not(windows))]
+        {
+            self.data_dir.clone()
+        }
+    }
+
+    /// Resolve the executable path replaced during a verified self-update.
+    pub fn resolve_update_target_exe(&self) -> Result<PathBuf, AgentError> {
+        match &self.update_target_exe {
+            Some(path) => Ok(path.clone()),
+            None => std::env::current_exe().map_err(AgentError::Io),
+        }
     }
 
     /// Parse the optional Ed25519 parent signing public key into a 32-byte array.
@@ -171,25 +241,41 @@ impl AgentConfig {
     /// service data directory, or upstream DNS / TetherGuard server domains.
     pub fn self_protection_scope(&self) -> SelfProtectionScope {
         let mut scope = SelfProtectionScope::default();
-        let data_glob = format!("{}\\*", self.data_dir.to_string_lossy().trim_end_matches(['\\', '/']));
-        if !scope
-            .protected_path_globs
-            .iter()
-            .any(|g| g.eq_ignore_ascii_case(&data_glob))
+
+        if let Some(data_glob) = dir_glob_for_path(&self.data_dir) {
+            scope.add_protected_path_glob(data_glob);
+        }
+        if let Ok(canon_data) = std::fs::canonicalize(&self.data_dir) {
+            if let Some(data_glob) = dir_glob_for_path(&canon_data) {
+                scope.add_protected_path_glob(data_glob);
+            }
+        }
+
+        let installed = self.installed_binary_path();
+        scope.add_protected_exe_path(strip_windows_verbatim_prefix(&installed.to_string_lossy()));
+        let user_installed = self.user_fallback_binary_path();
+        scope.add_protected_exe_path(strip_windows_verbatim_prefix(
+            &user_installed.to_string_lossy(),
+        ));
+        if cfg!(windows)
+            || installed
+                .parent()
+                .and_then(|p| p.file_name())
+                .is_some_and(|n| n.eq_ignore_ascii_case("TetherGuard"))
         {
-            scope.protected_path_globs.push(data_glob);
+            if let Some(parent) = installed.parent() {
+                if let Some(install_glob) = dir_glob_for_path(parent) {
+                    scope.add_protected_path_glob(install_glob);
+                }
+            }
         }
 
         if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let exe_dir_glob = format!("{}\\*", dir.to_string_lossy().trim_end_matches(['\\', '/']));
-                if !scope
-                    .protected_path_globs
-                    .iter()
-                    .any(|g| g.eq_ignore_ascii_case(&exe_dir_glob))
-                {
-                    scope.protected_path_globs.push(exe_dir_glob);
-                }
+            scope.add_protected_exe_path(strip_windows_verbatim_prefix(&exe.to_string_lossy()));
+            if let Ok(canon_exe) = std::fs::canonicalize(&exe) {
+                scope.add_protected_exe_path(strip_windows_verbatim_prefix(
+                    &canon_exe.to_string_lossy(),
+                ));
             }
         }
 
@@ -204,6 +290,36 @@ impl AgentConfig {
         }
         scope.with_exempt_domains(exempt_domains)
     }
+}
+
+fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+        format!(r"\\{}", &trimmed[8..])
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn dir_glob_for_path(dir: &Path) -> Option<String> {
+    if !dir
+        .components()
+        .any(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let clean = strip_windows_verbatim_prefix(&dir.to_string_lossy());
+    let trimmed = clean.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let is_win = trimmed.contains('\\')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':');
+    let sep = if is_win { '\\' } else { '/' };
+    Some(format!("{}{}*", trimmed, sep))
 }
 
 /// Extract hostname from a URL (`https://family.adguard-dns.com/dns-query` -> `family.adguard-dns.com`)
@@ -237,18 +353,75 @@ pub fn extract_url_host(url_or_host: &str) -> Option<String> {
 fn default_machine_id() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "windows-host".to_string())
+        .unwrap_or_else(|_| {
+            #[cfg(target_os = "macos")]
+            {
+                "macos-host".to_string()
+            }
+            #[cfg(target_os = "linux")]
+            {
+                "linux-host".to_string()
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            {
+                "windows-host".to_string()
+            }
+        })
 }
 
 fn default_service_name() -> String {
     DEFAULT_SERVICE_NAME.to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_unix_root() -> bool {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                if let Some(first) = rest.split_whitespace().next() {
+                    return first == "0";
+                }
+            }
+        }
+    }
+    std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+        .unwrap_or(false)
+}
+
 fn default_data_dir() -> PathBuf {
-    let base = std::env::var("ProgramData")
-        .or_else(|_| std::env::var("ALLUSERSPROFILE"))
-        .unwrap_or_else(|_| r"C:\ProgramData".to_string());
-    PathBuf::from(base).join("TetherGuard")
+    #[cfg(windows)]
+    {
+        let base = std::env::var("ProgramData")
+            .or_else(|_| std::env::var("ALLUSERSPROFILE"))
+            .unwrap_or_else(|_| r"C:\ProgramData".to_string());
+        PathBuf::from(base).join("TetherGuard")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if is_unix_root() {
+            PathBuf::from("/Library/Application Support/TetherGuard")
+        } else {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            PathBuf::from(home).join("Library/Application Support/TetherGuard")
+        }
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        if is_unix_root() {
+            PathBuf::from("/var/lib/tetherguard")
+        } else {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            PathBuf::from(home).join(".local/share/tetherguard")
+        }
+    }
 }
 
 fn default_heartbeat_secs() -> u64 {
@@ -283,8 +456,26 @@ mod tests {
         let scope = cfg.self_protection_scope();
         assert!(scope.is_protected_process(r"D:\CustomGuardData\guard-agent.exe"));
         assert!(scope.is_protected_process(r"C:\ProgramData\TetherGuard\guard-helper.exe"));
+        assert!(scope.is_protected_process(&cfg.installed_binary_path().to_string_lossy()));
+        assert!(!scope.is_protected_process(r"C:\Users\kid1\Downloads\guard-helper.exe"));
+        assert!(!scope.is_protected_process(r"C:\Users\kid1\Desktop\guard-agent.exe"));
         assert!(scope.is_exempt_domain("family.adguard-dns.com"));
         assert!(scope.is_exempt_domain("guard.home.lan"));
+
+        if let Ok(exe) = std::env::current_exe() {
+            assert!(
+                scope.is_protected_process(&exe.to_string_lossy()),
+                "current_exe must be protected"
+            );
+            if let Some(parent) = exe.parent() {
+                let sibling = parent.join("not-tetherguard-sibling.exe");
+                assert!(
+                    !scope.is_protected_process(&sibling.to_string_lossy()),
+                    "sibling binary in current_exe parent must NOT be protected: {}",
+                    sibling.display()
+                );
+            }
+        }
     }
 
     #[test]

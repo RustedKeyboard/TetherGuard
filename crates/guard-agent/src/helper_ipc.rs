@@ -266,3 +266,152 @@ pub mod windows_pipe {
         Ok(())
     }
 }
+
+/// Unix domain socket IPC server for Linux/macOS with kernel-verified peer UID/GID/PID
+/// (`SO_PEERCRED` / `LOCAL_PEERCRED`), group resolution, and login session detection.
+#[cfg(unix)]
+pub mod unix_socket {
+    use super::*;
+    use std::collections::HashSet;
+    use tether_core::ipc::{UnixAgentIpc, UnixPeerCred};
+
+    fn resolve_unix_groups_for_uid(uid: u32, primary_gid: u32) -> Vec<String> {
+        let mut groups: HashSet<String> = HashSet::new();
+        let uid_str = uid.to_string();
+        let gid_str = primary_gid.to_string();
+
+        let username = std::fs::read_to_string("/etc/passwd")
+            .ok()
+            .and_then(|content| {
+                content.lines().find_map(|line| {
+                    let parts: Vec<&str> = line.split(':').collect();
+                    if parts.len() >= 3 && parts[2].trim() == uid_str {
+                        Some(parts[0].trim().to_string())
+                    } else {
+                        None
+                    }
+                })
+            });
+
+        if let Ok(group_content) = std::fs::read_to_string("/etc/group") {
+            for line in group_content.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let parts: Vec<&str> = trimmed.split(':').collect();
+                if parts.len() < 4 {
+                    continue;
+                }
+                let gname = parts[0].trim();
+                if gname.is_empty() {
+                    continue;
+                }
+                let is_primary = parts[2].trim() == gid_str;
+                let is_member = username
+                    .as_deref()
+                    .map(|uname| parts[3].split(',').map(str::trim).any(|m| m == uname))
+                    .unwrap_or(false);
+                if is_primary || is_member {
+                    groups.insert(gname.to_string());
+                }
+            }
+        }
+
+        let mut out: Vec<String> = groups.into_iter().collect();
+        out.sort();
+        out
+    }
+
+    fn resolve_unix_session_id(pid: u32, uid: u32) -> u32 {
+        if pid > 0 {
+            if let Ok(cgroup) = std::fs::read_to_string(format!("/proc/{}/cgroup", pid)) {
+                if let Some(id) = parse_cgroup_session_id(&cgroup) {
+                    return id;
+                }
+            }
+            if let Ok(raw_sid) = std::fs::read_to_string(format!("/proc/{}/sessionid", pid)) {
+                if let Ok(id) = raw_sid.trim().parse::<u32>() {
+                    if id != u32::MAX {
+                        return id;
+                    }
+                }
+            }
+        }
+        if let Ok(out) = std::process::Command::new("loginctl")
+            .args(["list-sessions", "--no-legend"])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let uid_str = uid.to_string();
+                for line in text.lines() {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    if parts.len() >= 2 && parts[1] == uid_str {
+                        if let Ok(id) = parts[0].parse::<u32>() {
+                            return id;
+                        }
+                    }
+                }
+            }
+        }
+        uid
+    }
+
+    fn parse_cgroup_session_id(cgroup: &str) -> Option<u32> {
+        for segment in cgroup.split('/') {
+            if let Some(rest) = segment.strip_prefix("session-") {
+                if let Some(id_str) = rest.strip_suffix(".scope") {
+                    if let Ok(id) = id_str.parse::<u32>() {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn peer_from_cred(cred: UnixPeerCred) -> VerifiedIpcPeer {
+        VerifiedIpcPeer {
+            pid: cred.pid,
+            session_id: resolve_unix_session_id(cred.pid, cred.uid),
+            user_sid: cred.uid.to_string(),
+            group_sids: resolve_unix_groups_for_uid(cred.uid, cred.gid),
+        }
+    }
+
+    /// Run the Unix domain socket accept loop until `shutdown` is cancelled.
+    pub async fn run_unix_socket_server<F, Fut>(
+        pipe_name: String,
+        handler: Arc<F>,
+        shutdown: tokio_util::sync::CancellationToken,
+    ) -> Result<(), AgentError>
+    where
+        F: Fn(VerifiedIpcPeer, HelperToAgent) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Vec<AgentToHelper>> + Send + 'static,
+    {
+        // Use mode 0o666 so unprivileged kid user sessions can connect;
+        // peer identity is strictly verified via kernel `peer_cred()` (never trusted from JSON).
+        let server = UnixAgentIpc::create_server_with_mode(&pipe_name, 0o666)
+            .map_err(AgentError::Ipc)?
+            .into_tokio()
+            .map_err(AgentError::Ipc)?;
+
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                res = server.accept() => {
+                    let (stream, cred) = res.map_err(AgentError::Ipc)?;
+                    let peer = peer_from_cred(cred);
+                    let h = handler.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = serve_ipc_stream(stream, peer, h).await {
+                            tracing::debug!(error = %e, "Helper Unix IPC session closed");
+                        }
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}

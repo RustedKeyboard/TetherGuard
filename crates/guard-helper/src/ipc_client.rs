@@ -133,13 +133,77 @@ impl IpcConnector for WindowsNamedPipeConnector {
     }
 }
 
-/// Non-Windows fallback connector returning a clear platform error (tests inject duplex streams).
-#[cfg(not(windows))]
+/// Unix domain socket client connector for Linux/macOS matching `guard-agent`'s socket path.
+#[cfg(unix)]
+pub struct UnixDomainSocketConnector {
+    endpoint: String,
+}
+
+#[cfg(unix)]
+impl UnixDomainSocketConnector {
+    pub fn new(pipe_name: impl Into<String>) -> Self {
+        Self {
+            endpoint: pipe_name.into(),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl IpcConnector for UnixDomainSocketConnector {
+    fn connect(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<BoxedIpcStream, HelperError>> + Send + '_>> {
+        let endpoint = self.endpoint.clone();
+        Box::pin(async move {
+            let stream = tokio::net::UnixStream::connect(normalize_unix_socket_path(&endpoint))
+                .await
+                .map_err(HelperError::Io)?;
+            Ok(Box::new(stream) as BoxedIpcStream)
+        })
+    }
+}
+
+#[cfg(unix)]
+fn normalize_unix_socket_path(endpoint: &str) -> std::path::PathBuf {
+    let trimmed = endpoint.trim();
+    if trimmed.starts_with('/') {
+        return std::path::PathBuf::from(trimmed);
+    }
+    let stripped = trimmed
+        .strip_prefix(r"\\.\pipe\")
+        .or_else(|| trimmed.strip_prefix("//./pipe/"))
+        .unwrap_or(trimmed);
+    let sanitized: String = stripped
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let base = sanitized.trim_matches('.');
+    let file_base = if base.is_empty() {
+        "tetherguard-helper"
+    } else {
+        base
+    };
+    let file_name = if file_base.ends_with(".sock") {
+        file_base.to_string()
+    } else {
+        format!("{}.sock", file_base)
+    };
+    std::path::Path::new("/run/tetherguard").join(file_name)
+}
+
+/// Fallback connector for platforms without Named Pipes or Unix domain sockets.
+#[cfg(not(any(windows, unix)))]
 pub struct NativeNamedPipeConnector {
     pipe_name: String,
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 impl NativeNamedPipeConnector {
     pub fn new(pipe_name: impl Into<String>) -> Self {
         Self {
@@ -148,7 +212,7 @@ impl NativeNamedPipeConnector {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 impl IpcConnector for NativeNamedPipeConnector {
     fn connect(
         &self,
@@ -156,7 +220,7 @@ impl IpcConnector for NativeNamedPipeConnector {
         let pipe_name = self.pipe_name.clone();
         Box::pin(async move {
             Err(HelperError::Platform(format!(
-                "Windows Named Pipe '{}' is only supported on Windows",
+                "Local IPC endpoint '{}' is not supported on this OS",
                 pipe_name
             )))
         })
@@ -165,3 +229,5 @@ impl IpcConnector for NativeNamedPipeConnector {
 
 #[cfg(windows)]
 pub type NativeNamedPipeConnector = WindowsNamedPipeConnector;
+#[cfg(unix)]
+pub type NativeNamedPipeConnector = UnixDomainSocketConnector;

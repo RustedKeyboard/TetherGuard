@@ -96,6 +96,9 @@
         <button class="nav-item" data-tab="agents" role="tab" aria-selected="false">
           <span>Agents</span>
         </button>
+        <button class="nav-item" data-tab="settings" role="tab" aria-selected="false">
+          <span>Settings</span>
+        </button>
       </nav>
 
       <div class="sidebar-footer">
@@ -614,6 +617,67 @@
               <tbody id="updates-tbody"></tbody>
             </table>
           </div>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- VIEW 6: SETTINGS                                                 -->
+      <!-- ================================================================ -->
+      <section id="tab-settings" class="tab-panel">
+        <div class="card stack">
+          <div class="row-between">
+            <div>
+              <h3>Server Persistence (Auto-Start)</h3>
+              <p class="muted">Configure whether <code>guard-server</code> automatically starts on boot or sign-in as a background OS service/task.</p>
+            </div>
+            <span id="srv-persist-pill" class="status-pill offline">Checking...</span>
+          </div>
+
+          <div class="kid-metrics">
+            <div class="metric-cell">
+              <span class="metric-label">Mechanism</span>
+              <span id="srv-persist-mechanism" class="metric-val">—</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">Service / Task Name</span>
+              <span id="srv-persist-name" class="metric-val mono-inline">—</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">Running As Service</span>
+              <span id="srv-persist-running" class="metric-val">—</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">System Service Privilege</span>
+              <span id="srv-persist-priv" class="metric-val">—</span>
+            </div>
+          </div>
+
+          <div class="stack">
+            <div class="muted">Executable: <code id="srv-persist-exe" class="mono-inline">—</code></div>
+            <div class="muted">Data Directory: <code id="srv-persist-data-dir" class="mono-inline">—</code></div>
+            <div id="srv-persist-note" class="muted"></div>
+          </div>
+
+          <div class="kid-actions">
+            <button id="btn-toggle-server-persistence" type="button" class="btn btn-primary">Enable Server Persistence</button>
+            <button id="btn-refresh-server-persistence" type="button" class="btn btn-secondary">Refresh Status</button>
+          </div>
+        </div>
+
+        <div class="card stack">
+          <h3>Server Runtime Information</h3>
+          <div class="kid-metrics">
+            <div class="metric-cell">
+              <span class="metric-label">Web UI / HTTP Bind</span>
+              <span id="srv-runtime-http" class="metric-val mono-inline">—</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">Agent mTLS Tunnel Bind</span>
+              <span id="srv-runtime-tunnel" class="metric-val mono-inline">—</span>
+            </div>
+          </div>
+          <div class="muted">Parent Ed25519 Signing Public Key: <code id="srv-runtime-pubkey" class="mono-inline">—</code></div>
+          <p class="muted">CLI equivalent: <code>guard-server service install</code>, <code>guard-server service uninstall</code>, or <code>guard-server service status</code> (run elevated/root for a boot-time system service).</p>
         </div>
       </section>
     </main>

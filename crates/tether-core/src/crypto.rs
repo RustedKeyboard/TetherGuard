@@ -253,7 +253,12 @@ pub fn set_private_file_permissions(path: &Path) {
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn set_private_file_permissions(path: &Path) {
+    let _ = apply_private_windows_dacl(path, false);
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn set_private_file_permissions(_path: &Path) {}
 
 #[cfg(unix)]
@@ -262,8 +267,164 @@ pub fn set_private_dir_permissions(path: &Path) {
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn set_private_dir_permissions(path: &Path) {
+    let _ = apply_private_windows_dacl(path, true);
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn set_private_dir_permissions(_path: &Path) {}
+
+#[cfg(windows)]
+fn current_process_user_sid() -> Option<String> {
+    use std::ffi::c_void;
+    use std::ptr::{null_mut};
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token: HANDLE = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+            return None;
+        }
+        let mut needed: u32 = 0;
+        GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr() as *mut c_void,
+            needed,
+            &mut needed,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return None;
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_ptr: *mut u16 = null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut sid_ptr) == 0 || sid_ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *sid_ptr.add(len) != 0 {
+            len += 1;
+        }
+        let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(sid_ptr, len));
+        LocalFree(sid_ptr as HLOCAL);
+        Some(sid_str)
+    }
+}
+
+#[cfg(windows)]
+fn apply_private_windows_dacl(path: &Path, is_dir: bool) -> Result<(), String> {
+    use std::ffi::{c_void, OsStr};
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{GetLastError, LocalFree, HLOCAL};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
+        SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+
+    let sddl = if crate::win_service::windows_impl::is_running_as_system()
+        || crate::win_service::windows_impl::is_elevated()
+    {
+        if is_dir {
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)".to_string()
+        } else {
+            "D:P(A;;FA;;;SY)(A;;FA;;;BA)".to_string()
+        }
+    } else {
+        let user_sid = current_process_user_sid()
+            .ok_or_else(|| "current_process_user_sid returned None".to_string())?;
+        if is_dir {
+            format!(
+                "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{})",
+                user_sid
+            )
+        } else {
+            format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{})", user_sid)
+        }
+    };
+
+    let sddl_w: Vec<u16> = OsStr::new(&sddl)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut path_w: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let mut sd_ptr: *mut c_void = null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd_ptr,
+            null_mut(),
+        ) == 0
+            || sd_ptr.is_null()
+        {
+            return Err(format!(
+                "ConvertStringSecurityDescriptorToSecurityDescriptorW failed (err={})",
+                GetLastError()
+            ));
+        }
+
+        let mut dacl_present: i32 = 0;
+        let mut dacl_defaulted: i32 = 0;
+        let mut dacl_ptr: *mut ACL = null_mut();
+        let res = if GetSecurityDescriptorDacl(
+            sd_ptr,
+            &mut dacl_present,
+            &mut dacl_ptr,
+            &mut dacl_defaulted,
+        ) != 0
+            && dacl_present != 0
+            && !dacl_ptr.is_null()
+        {
+            let err = SetNamedSecurityInfoW(
+                path_w.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                dacl_ptr,
+                null_mut(),
+            );
+            if err == 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "SetNamedSecurityInfoW failed (err={}, sddl={}, path={})",
+                    err,
+                    sddl,
+                    path.display()
+                ))
+            }
+        } else {
+            Err(format!(
+                "GetSecurityDescriptorDacl failed (err={})",
+                GetLastError()
+            ))
+        };
+        LocalFree(sd_ptr as HLOCAL);
+        res
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -330,5 +491,72 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn set_private_dir_permissions_removes_users_and_blocks_inheritance() {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Foundation::{LocalFree, HLOCAL};
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
+            SDDL_REVISION_1, SE_FILE_OBJECT,
+        };
+        use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+
+        let dir = unique_temp_dir("win-acl");
+        fs::create_dir_all(&dir).expect("create temp dir");
+        apply_private_windows_dacl(&dir, true).expect("apply_private_windows_dacl");
+
+        let path_w: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let sddl = unsafe {
+            let mut sd_ptr: *mut c_void = null_mut();
+            let err = GetNamedSecurityInfoW(
+                path_w.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut sd_ptr,
+            );
+            assert_eq!(err, 0, "GetNamedSecurityInfoW failed with code {}", err);
+            assert!(!sd_ptr.is_null());
+
+            let mut str_ptr: *mut u16 = null_mut();
+            let mut str_len: u32 = 0;
+            let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd_ptr,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut str_ptr,
+                &mut str_len,
+            );
+            assert_ne!(ok, 0, "ConvertSecurityDescriptorToStringSecurityDescriptorW failed");
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(str_ptr, str_len as usize));
+            LocalFree(str_ptr as HLOCAL);
+            LocalFree(sd_ptr as HLOCAL);
+            text
+        };
+
+        assert!(sddl.starts_with("D:P"), "Expected protected DACL (D:P), got: {}", sddl);
+        assert!(sddl.contains(";;;SY)"), "Expected SYSTEM ACE in SDDL: {}", sddl);
+        assert!(sddl.contains(";;;BA)"), "Expected Administrators ACE in SDDL: {}", sddl);
+        assert!(!sddl.contains(";BU)"), "BUILTIN\\Users must not have access: {}", sddl);
+        assert!(!sddl.contains(";WD)"), "Everyone must not have access: {}", sddl);
+
+        // Verify caller did not lock itself out.
+        let probe = dir.join("probe.txt");
+        fs::write(&probe, b"ok").expect("write probe file");
+        assert_eq!(fs::read(&probe).expect("read probe file"), b"ok");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

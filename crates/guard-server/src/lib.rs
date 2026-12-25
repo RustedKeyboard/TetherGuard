@@ -6,6 +6,7 @@ pub mod bundled_assets;
 pub mod config;
 pub mod error;
 pub mod event_bus;
+pub mod persistence;
 pub mod state;
 pub mod storage;
 pub mod templates;
@@ -16,10 +17,12 @@ use crate::api::build_router;
 use crate::auth::now_unix_epoch;
 use crate::config::ServerConfig;
 use crate::error::ServerError;
+use crate::persistence::{NativeServerPersistence, ServerPersistenceBackend, ServerRuntimeSpec};
 use crate::state::AppState;
 use crate::tunnel_server::{run_offline_watchdog, run_tunnel_listener};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -48,7 +51,29 @@ pub async fn start_server(
     config: ServerConfig,
     data_dir: PathBuf,
 ) -> Result<RunningServer, ServerError> {
-    let state = AppState::bootstrap(config, data_dir)?;
+    let runtime_spec = ServerRuntimeSpec::from_defaults(
+        data_dir.clone(),
+        config.server.http_bind.clone(),
+        config.tunnel.bind_addr.clone(),
+    );
+    start_server_with_options(
+        config,
+        data_dir,
+        runtime_spec,
+        Arc::new(NativeServerPersistence),
+    )
+    .await
+}
+
+/// Start `guard-server` with an explicit `ServerRuntimeSpec` and `ServerPersistenceBackend`
+/// (used by the CLI binary and persistence integration tests).
+pub async fn start_server_with_options(
+    config: ServerConfig,
+    data_dir: PathBuf,
+    runtime_spec: ServerRuntimeSpec,
+    persistence: Arc<dyn ServerPersistenceBackend>,
+) -> Result<RunningServer, ServerError> {
+    let state = AppState::bootstrap_with_options(config, data_dir, runtime_spec, persistence)?;
     let http_listener = TcpListener::bind(&state.config.server.http_bind).await?;
     let http_addr = http_listener.local_addr()?;
 
@@ -62,7 +87,11 @@ pub async fn start_server(
     let router = build_router(state.clone());
     let http_sd = shutdown.child_token();
     tasks.push(tokio::spawn(async move {
-        let server = axum::serve(http_listener, router).with_graceful_shutdown(async move {
+        let server = axum::serve(
+            http_listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
             http_sd.cancelled().await;
         });
         if let Err(e) = server.await {

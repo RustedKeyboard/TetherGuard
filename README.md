@@ -81,26 +81,37 @@ cd android
 ```
 
 ### Deploy to Managed Devices
-In the Parent Web UI, open **Agents → Build Server-Signed Client**, enter the device name and tunnel address (`<server-host>:9443`), pick the target OS/arch, and download the signed `guard-agent` binary:
+In the Parent Web UI, open **Agents → Build Server-Signed Client**, enter the device name and tunnel address (`<server-host>:9443`), pick the target OS/arch, and download the signed `guard-agent` binary.
 
-- **Windows (Elevated PowerShell):**
+**Zero-Setup Automatic Persistence & Supervised Helper:** Simply running a downloaded `guard-agent` binary automatically installs it as a persistent OS service (with graceful user-level fallback if launched non-elevated), hands off to the background service, and supervises `guard-agent --helper` automatically as a child subprocess for every active interactive desktop session — no manual Scheduled Tasks, XDG autostart entries, or LaunchAgent plists are required.
+
+- **Windows (Elevated PowerShell — or double-click/run directly):**
   ```powershell
-  .\guard-agent-KIDS-WIN-01-windows-x64.exe --install
+  .\guard-agent-KIDS-WIN-01-windows-x64.exe
   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-lockdown.ps1 -Mode Apply -ServerHost 192.168.1.10 -KidAccounts kid1,kid2 -WhatIf
   ```
-  `--install` seals credentials into `C:\ProgramData\TetherGuard\enrolled.tethercfg`, registers the `TetherGuardAgent` `LocalSystem` service, and adds the `\TetherGuard\TetherGuardHelper` logon Scheduled Task.
-- **Linux (`root`):**
-  Install the binary to `/usr/local/bin/guard-agent` (with your enrolled profile at `/etc/tetherguard/enrolled.tethercfg`, mode `0600`), then preview and apply `systemd`, `nftables`, and browser DoH policies:
+  On first launch (or with `--install`), `guard-agent` seals credentials into `C:\ProgramData\TetherGuard\enrolled.tethercfg`, installs to `C:\Program Files\TetherGuard\guard-agent.exe`, registers and starts the `TetherGuardAgent` `LocalSystem` service (or a hidden logon Scheduled Task if non-elevated), cleans up any legacy `\TetherGuard\TetherGuardHelper` task, and spawns/supervises `guard-agent --helper` per active desktop session.
+- **Linux (`root` for boot-time `systemd` service, or standard user for `systemd --user`):**
   ```bash
+  chmod +x ./guard-agent-KIDS-LINUX-01-linux-x64
+  sudo ./guard-agent-KIDS-LINUX-01-linux-x64
   sudo ./scripts/linux-lockdown.sh --dry-run
   sudo ./scripts/linux-lockdown.sh
   ```
-- **macOS (`root`):**
-  Install the binary to `/Library/Application Support/TetherGuard/guard-agent`, then preview and apply `launchd`, `pf`, and DoH `.mobileconfig` lockdown (and grant Accessibility / Screen Recording / Full Disk Access TCC permissions):
+  On first launch (or with `--install`), `guard-agent` installs `/usr/local/bin/guard-agent`, registers and starts `/etc/systemd/system/tetherguard-agent.service` (or `~/.config/systemd/user/tetherguard-agent.service` with `@reboot` cron fallback), and automatically supervises `--helper` for active desktop sessions.
+- **macOS (`root` for boot-time `LaunchDaemon`, or standard user for `LaunchAgent`):**
   ```bash
+  chmod +x ./guard-agent-KIDS-MACBOOK-macos-arm64
+  sudo ./guard-agent-KIDS-MACBOOK-macos-arm64
   sudo ./scripts/macos-lockdown.sh --dry-run
   sudo ./scripts/macos-lockdown.sh
   ```
+  On first launch (or with `--install`), `guard-agent` installs `/Library/Application Support/TetherGuard/guard-agent`, registers and loads `/Library/LaunchDaemons/com.tetherguard.agent.plist` (or `~/Library/LaunchAgents/com.tetherguard.agent.plist`), and supervises `--helper` per Aqua GUI session via `launchctl asuser`. Remember to grant Accessibility / Screen Recording / Full Disk Access TCC permissions.
+
+### Server Persistence (Opt-In)
+`guard-server` runs on demand by default and includes an opt-in persistence toggle:
+- **Parent Web UI:** Open **Settings → Server Persistence (Auto-Start)** and click **Enable Server Persistence** (or **Disable Server Persistence**).
+- **CLI:** Run `guard-server service install`, `guard-server service status`, or `guard-server service uninstall` (run elevated/root for a boot-time Windows Service, Linux `systemd` system unit, or macOS `LaunchDaemon`; non-elevated installs a hidden logon task / user service / `LaunchAgent`).
 
 See [DEPLOYMENT.md](DEPLOYMENT.md) for the full firmware hardening, `systemd-resolved`, X11/Wayland, macOS TCC/MDM, mixed-OS binding, signed OTA update, and offline recovery checklist.
 
@@ -111,12 +122,20 @@ See [DEPLOYMENT.md](DEPLOYMENT.md) for the full firmware hardening, `systemd-res
 - `--data-dir <DIR>` — Persistent storage directory for `master.key`, encrypted SQLite DB, snapshots, and PKI store (default: `./tetherguard-server-data`)
 - `--http-bind <ADDR>` — Override Web UI & `/api/v1/*` HTTP bind address (default: `127.0.0.1:8443`)
 - `--tunnel-bind <ADDR>` — Override mTLS 1.3 agent tunnel bind address (default: `0.0.0.0:9443`)
+- `service <install|uninstall|status>` — Manage opt-in OS auto-start persistence for `guard-server` from the CLI
+- `--background` — Detach console window on Windows (used by non-elevated logon Scheduled Task)
+- `--service <NAME>` — Internal flag passed by Windows Service Control Manager
 
 ### `guard-agent`
 Daemon & service flags:
-- `--install` / `--uninstall` — Install or remove the Windows `LocalSystem` service and per-user helper logon Scheduled Task *(Windows only; Linux uses `scripts/linux-lockdown.sh` / `systemd`, macOS uses `scripts/macos-lockdown.sh` / `launchd`)*
-- `--service <NAME>` — Internal flag passed by Windows Service Control Manager *(Windows only)*
-- `--run-foreground` — Run directly in the foreground for diagnostics or local testing
+- `--install` / `--uninstall` — Explicitly install or remove OS persistence across Windows (Service / Logon Task), Linux (`systemd` / cron), and macOS (`LaunchDaemon` / `LaunchAgent`)
+- `--persistence-status` — Print JSON persistence status for this machine and exit
+- `--service <NAME>` — Internal flag passed by Windows Service Control Manager
+- `--service-daemon` — Internal flag passed by Linux `systemd` / macOS `launchd`
+- `--background` — Detach console window on Windows (used by user-level logon fallback)
+- `--run-foreground` — Run directly in the foreground for diagnostics or local testing (skips automatic persistence install)
+- `--no-auto-persist` — Skip automatic persistence installation on launch
+- `--no-helper` — Disable automatic child-subprocess supervision of `guard-agent --helper`
 - `--config <FILE>` — Path to `agent.toml` or `agent.json`
 - `--data-dir <DIR>` — Override data directory for encrypted SQLite DB and master key
 - `--policy <FILE>` — Initial `policy.json` file to seed into encrypted local storage

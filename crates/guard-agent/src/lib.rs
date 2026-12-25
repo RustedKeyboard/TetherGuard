@@ -10,6 +10,8 @@ pub mod dns_proxy;
 pub mod enforcer;
 pub mod error;
 pub mod helper_ipc;
+pub mod helper_supervisor;
+pub mod persistence;
 pub mod platform;
 pub mod storage;
 pub mod tunnel_client;
@@ -29,6 +31,15 @@ pub use helper_ipc::{
     read_ipc_message, serve_ipc_stream, write_ipc_message, AgentToHelper, HelperToAgent,
     VerifiedIpcPeer, MAX_IPC_LINE_BYTES,
 };
+pub use helper_supervisor::{
+    HelperSpawner, HelperSupervisor, NativeHelperSpawner, SupervisedHelperHandle, SupervisorEvent,
+};
+pub use persistence::{
+    agent_persistence_status, build_linux_agent_systemd_unit, build_macos_agent_plist,
+    build_windows_user_agent_task_xml, cleanup_legacy_helper_task, detach_console_if_windows,
+    ensure_auto_persistence_on_launch, install_agent_persistence, uninstall_agent_persistence,
+    AgentInstallOutcome, AgentPersistenceStatus, AutoPersistAction,
+};
 pub use platform::{
     compute_file_sha256_streaming, current_local_datetime, ActiveSession, HostPlatform,
     MockHostPlatform, MockHostState, RunningProcess,
@@ -44,4 +55,7 @@ pub use tunnel_client::{
     dispatch_server_command, extract_raw_stamped_trailer, load_tunnel_client_config,
     persist_stamped_trailer_to_data_dir, run_tunnel_loop, GuardAgentEvent, GuardServerCommand,
 };
-pub use updater::{verify_and_apply_signed_update, UpdateApplyResult};
+pub use updater::{
+    cleanup_stale_update_backups, verify_and_apply_signed_update,
+    verify_update_target_matches_host, PendingChunkedUpdate, UpdateApplyResult, MAX_UPDATE_BYTES,
+};

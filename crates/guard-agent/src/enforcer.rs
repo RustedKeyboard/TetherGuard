@@ -4,7 +4,10 @@ use crate::error::AgentError;
 use crate::helper_ipc::{AgentToHelper, HelperToAgent, VerifiedIpcPeer};
 use crate::platform::{ActiveSession, HostPlatform, RunningProcess};
 use crate::storage::AgentStore;
-use crate::updater::{verify_and_apply_signed_update, UpdateApplyResult};
+use crate::updater::{
+    verify_and_apply_signed_update, verify_update_target_matches_host, PendingChunkedUpdate,
+    UpdateApplyResult,
+};
 use guard_policy::{
     apply_chore_reward, bind_discovered_account, compute_end_of_day_rollover, evaluate_app_launch,
     evaluate_budget, evaluate_curfew, evaluate_install, extract_basename, is_homework_mode_active,
@@ -64,6 +67,8 @@ pub struct EnforcementEngine {
     rolled_over_dates: HashSet<(String, String)>,
     seen_transparency_sessions: HashSet<u32>,
     pending_toasts: HashMap<u32, Vec<AgentToHelper>>,
+    pending_chunked_update: Option<PendingChunkedUpdate>,
+    pending_update_restart: Option<UpdateApplyResult>,
 }
 
 impl EnforcementEngine {
@@ -153,6 +158,8 @@ impl EnforcementEngine {
             rolled_over_dates: HashSet::new(),
             seen_transparency_sessions: HashSet::new(),
             pending_toasts: HashMap::new(),
+            pending_chunked_update: None,
+            pending_update_restart: None,
         })
     }
 
@@ -238,6 +245,101 @@ impl EnforcementEngine {
             )
         })?;
         verify_and_apply_signed_update(update, payload_bytes, &pubkey, target_exe_path)
+    }
+
+    /// Verify a signed inline update (signature, host OS/arch, size, SHA-256), atomically swap
+    /// the configured/running agent executable, and arm clean restart.
+    pub fn apply_inline_update(
+        &mut self,
+        update: &SignedAgentUpdate,
+        payload_bytes: &[u8],
+    ) -> Result<UpdateApplyResult, AgentError> {
+        let pubkey = self.parent_signing_pubkey.ok_or_else(|| {
+            AgentError::Config(
+                "No pinned Ed25519 parent signing public key configured for update verification"
+                    .to_string(),
+            )
+        })?;
+        let manifest = update.verify(&pubkey).map_err(|e| {
+            AgentError::Crypto(format!("Signed agent update verification failed: {}", e))
+        })?;
+        verify_update_target_matches_host(&manifest)?;
+        let target_exe = self.config.resolve_update_target_exe()?;
+        let res = verify_and_apply_signed_update(update, payload_bytes, &pubkey, &target_exe)?;
+        self.pending_update_restart = Some(res.clone());
+        Ok(res)
+    }
+
+    /// Begin receiving a multi-chunk signed agent update after verifying its signature and target.
+    pub fn begin_chunked_update(
+        &mut self,
+        update: SignedAgentUpdate,
+    ) -> Result<guard_policy::AgentUpdateManifest, AgentError> {
+        let pubkey = self.parent_signing_pubkey.ok_or_else(|| {
+            AgentError::Config(
+                "No pinned Ed25519 parent signing public key configured for update verification"
+                    .to_string(),
+            )
+        })?;
+        // Clear any superseded transfer before starting a new one.
+        self.pending_chunked_update = None;
+        let pending = PendingChunkedUpdate::start(&self.config.data_dir, update, &pubkey)?;
+        let manifest = pending.manifest().clone();
+        self.pending_chunked_update = Some(pending);
+        Ok(manifest)
+    }
+
+    /// Append a chunk to an active chunked update; when `eof` is true, verify SHA-256,
+    /// atomically swap the target executable, and arm clean restart.
+    pub fn append_update_chunk(
+        &mut self,
+        version: &str,
+        offset: u64,
+        data: &[u8],
+        eof: bool,
+    ) -> Result<Option<UpdateApplyResult>, AgentError> {
+        let Some(ref mut pending) = self.pending_chunked_update else {
+            return Err(AgentError::Crypto(format!(
+                "Received update chunk for '{}' with no active update transfer",
+                version
+            )));
+        };
+        if let Err(e) = pending.write_chunk(version, offset, data) {
+            self.pending_chunked_update = None;
+            return Err(e);
+        }
+        if !eof {
+            return Ok(None);
+        }
+        let pubkey = match self.parent_signing_pubkey {
+            Some(pk) => pk,
+            None => {
+                self.pending_chunked_update = None;
+                return Err(AgentError::Config(
+                    "No pinned Ed25519 parent signing public key configured for update verification"
+                        .to_string(),
+                ));
+            }
+        };
+        let target_exe = match self.config.resolve_update_target_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                self.pending_chunked_update = None;
+                return Err(e);
+            }
+        };
+        let pending = self.pending_chunked_update.take().unwrap();
+        let res = pending.finish_and_apply(&pubkey, &target_exe)?;
+        self.pending_update_restart = Some(res.clone());
+        Ok(Some(res))
+    }
+
+    pub fn pending_update_restart(&self) -> Option<&UpdateApplyResult> {
+        self.pending_update_restart.as_ref()
+    }
+
+    pub fn take_pending_update_restart(&mut self) -> Option<UpdateApplyResult> {
+        self.pending_update_restart.take()
     }
 
     /// Enumerate all local and active-session Windows accounts for `GuardAgentEvent::AccountInventory`.
@@ -1666,9 +1768,7 @@ fn process_belongs_to_session(
     norm_session_sid: &str,
 ) -> bool {
     if let Some(ref owner) = proc_info.owner_sid {
-        if normalize_sid(owner) == norm_session_sid {
-            return true;
-        }
+        return normalize_sid(owner) == norm_session_sid;
     }
     proc_info.session_id == session.session_id && proc_info.session_id != 0
 }

@@ -1168,57 +1168,105 @@ fn normalize_arch_token(raw: &str) -> String {
     }
 }
 
+/// Threshold above which signed agent updates are streamed in 512 KiB `AgentUpdateChunk` frames
+/// so multi-megabyte release binaries always fit safely within `MAX_FRAME_BYTES` (4 MiB).
+const INLINE_UPDATE_MAX_BYTES: usize = 1024 * 1024;
+const UPDATE_CHUNK_BYTES: usize = 512 * 1024;
+
 pub async fn push_signed_agent_update(
     state: &AppState,
     update: SignedAgentUpdate,
-    payload_base64: Option<String>,
+    payload_bytes: Option<Vec<u8>>,
     machine_id: Option<&str>,
     target_os: Option<guard_policy::OsFamily>,
     target_arch: Option<&str>,
 ) -> Vec<String> {
-    if let Some(mid) = machine_id.map(str::trim).filter(|s| !s.is_empty()) {
-        return send_profile_command(
-            state,
-            GuardServerCommand::AgentUpdateAvailable {
-                update,
-                payload_base64,
-            },
-            Some(mid),
-        )
-        .await;
-    }
-
-    let online = state.agents.online_machine_ids().await;
-    let req_arch = target_arch
-        .map(normalize_arch_token)
-        .filter(|s| !s.is_empty());
-    let mut delivered = Vec::new();
-    for mid in online {
-        if let Ok(Some(machine)) = state.store.get_machine(&mid) {
-            if let (Some(req_os), Some(m_os)) = (target_os, machine.os_family) {
-                if m_os != req_os {
-                    continue;
+    let targets: Vec<String> = if let Some(mid) = machine_id.map(str::trim).filter(|s| !s.is_empty()) {
+        vec![mid.to_string()]
+    } else {
+        let online = state.agents.online_machine_ids().await;
+        let req_arch = target_arch
+            .map(normalize_arch_token)
+            .filter(|s| !s.is_empty());
+        let mut matched = Vec::new();
+        for mid in online {
+            if let Ok(Some(machine)) = state.store.get_machine(&mid) {
+                if let (Some(req_os), Some(m_os)) = (target_os, machine.os_family) {
+                    if m_os != req_os {
+                        continue;
+                    }
+                }
+                if let (Some(ref want_arch), Some(ref m_arch)) = (&req_arch, &machine.arch) {
+                    let norm_m_arch = normalize_arch_token(m_arch);
+                    if !norm_m_arch.is_empty() && norm_m_arch != *want_arch {
+                        continue;
+                    }
                 }
             }
-            if let (Some(ref want_arch), Some(ref m_arch)) = (&req_arch, &machine.arch) {
-                let norm_m_arch = normalize_arch_token(m_arch);
-                if !norm_m_arch.is_empty() && norm_m_arch != *want_arch {
+            matched.push(mid);
+        }
+        matched
+    };
+
+    let mut delivered = Vec::new();
+    match payload_bytes {
+        Some(bytes) if bytes.len() > INLINE_UPDATE_MAX_BYTES => {
+            let version = serde_json::from_str::<guard_policy::AgentUpdateManifest>(&update.manifest_json)
+                .map(|m| m.version)
+                .unwrap_or_default();
+            for mid in targets {
+                if !state
+                    .agents
+                    .send_to_machine(
+                        &mid,
+                        GuardServerCommand::AgentUpdateAvailable {
+                            update: update.clone(),
+                            payload_base64: None,
+                        },
+                    )
+                    .await
+                {
                     continue;
+                }
+                let mut offset = 0usize;
+                let mut ok = true;
+                while offset < bytes.len() {
+                    let end = (offset + UPDATE_CHUNK_BYTES).min(bytes.len());
+                    let eof = end == bytes.len();
+                    let chunk_cmd = GuardServerCommand::AgentUpdateChunk {
+                        version: version.clone(),
+                        offset: offset as u64,
+                        data_base64: BASE64.encode(&bytes[offset..end]),
+                        eof,
+                    };
+                    if !state.agents.send_to_machine(&mid, chunk_cmd).await {
+                        ok = false;
+                        break;
+                    }
+                    offset = end;
+                }
+                if ok {
+                    delivered.push(mid);
                 }
             }
         }
-        if state
-            .agents
-            .send_to_machine(
-                &mid,
-                GuardServerCommand::AgentUpdateAvailable {
-                    update: update.clone(),
-                    payload_base64: payload_base64.clone(),
-                },
-            )
-            .await
-        {
-            delivered.push(mid);
+        other => {
+            let payload_base64 = other.map(|b| BASE64.encode(&b));
+            for mid in targets {
+                if state
+                    .agents
+                    .send_to_machine(
+                        &mid,
+                        GuardServerCommand::AgentUpdateAvailable {
+                            update: update.clone(),
+                            payload_base64: payload_base64.clone(),
+                        },
+                    )
+                    .await
+                {
+                    delivered.push(mid);
+                }
+            }
         }
     }
     delivered

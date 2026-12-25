@@ -328,6 +328,13 @@ pub enum GuardServerCommand {
         #[serde(default)]
         payload_base64: Option<String>,
     },
+    AgentUpdateChunk {
+        version: String,
+        offset: u64,
+        data_base64: String,
+        #[serde(default)]
+        eof: bool,
+    },
 }
 
 /// Live per-kid session telemetry reported by `guard-agent` inside `GuardAgentEvent::Heartbeat`.
