@@ -113,8 +113,11 @@ impl HelperSupervisor {
         let mut wanted_sessions: HashMap<u32, &ActiveSession> = HashMap::new();
 
         for sess in sessions {
-            // Never spawn a GUI helper inside Windows Session 0 (non-interactive service session).
-            if cfg!(windows) && sess.session_id == 0 {
+            // Never spawn a GUI helper inside Windows Session 0 or for SYSTEM / root (UID 0).
+            if (cfg!(windows) && sess.session_id == 0)
+                || sess.account.sid.eq_ignore_ascii_case("S-1-5-18")
+                || sess.account.sid.trim() == "0"
+            {
                 continue;
             }
             // Skip invalid/empty user IDs.
@@ -680,19 +683,22 @@ mod tests {
         );
         let t0 = Instant::now();
 
-        // Spawn helper for session 1 (and skip session 0 on Windows).
+        // Spawn helper for session 1 (and skip SYSTEM / Session 0).
         let sessions = vec![
             make_session(0, "S-1-5-18", "SYSTEM"),
             make_session(1, "S-1-5-21-1001", "kid1"),
         ];
         let evs = sup.reconcile(&sessions, t0);
-        assert!(evs
-            .iter()
-            .any(|e| matches!(e, SupervisorEvent::Spawned { session_id: 1, pid: 1000, .. })));
-        assert_eq!(sup.running_pid_for_session(1), Some(1000));
-        if cfg!(windows) {
-            assert_eq!(sup.running_pid_for_session(0), None);
-        }
+        let first_pid = sup.running_pid_for_session(1).expect("session 1 helper spawned");
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            SupervisorEvent::Spawned {
+                session_id: 1,
+                pid,
+                ..
+            } if *pid == first_pid
+        )));
+        assert_eq!(sup.running_pid_for_session(0), None);
 
         // Simulate kid killing the helper process: should record Exited and respect 2s backoff.
         {
@@ -721,7 +727,7 @@ mod tests {
             .iter()
             .any(|e| matches!(e, SupervisorEvent::Spawned { session_id: 1, .. })));
         let new_pid = sup.running_pid_for_session(1).unwrap();
-        assert!(new_pid > 1000);
+        assert!(new_pid > first_pid);
 
         // Log off session 1 -> terminates helper and removes entry.
         let evs_logoff = sup.reconcile(&[], t0 + Duration::from_secs(10));
