@@ -222,3 +222,39 @@ tetherguard/
 - [x] Add/Update `.github/workflows/ci.yml` matrix to run `cargo check` and `cargo test` on `windows-latest`, `ubuntu-latest`, and `macos-latest`.
 - [x] Perform final audit confirming Windows compatibility remains 100% intact.
 - [x] **Acceptance:** CI pipeline passes completely on all three operating systems.
+
+---
+
+## Phase 12: Cross-Device Pooled Budgets, Scoped Soft-Landing, Generic Launcher Rules & Helper Actions
+**Goal:** Close device-hopping budget gaps across multi-PC households, add humane soft-landing enforcement, enable launcher/Java sub-process matching, and complete kid-facing helper actions & snapshot transparency.
+- [x] **Cross-Device Pooled Time Budgets:** Add server-authoritative `profile_daily_pool` / `profile_daily_app_usage` / `usage_report_dedup` SQLite ledger in `guard-server`, idempotent `UsageDeltaReport` sync and 10-minute `BudgetPoolSync` leases over mTLS, offline fallback in `guard-agent`, pooled `/api/v1/overview` reporting, and single-credit parent/chore bonus sync (preventing multi-PC double-crediting).
+- [x] **Scoped Graceful "Soft Landing" Enforcement:** Add `SoftLandingConfig` (`lock_session_on_budget_exhausted`, `curfew_warning_thresholds_mins`, `graceful_close_secs`, `notify_on_parent_snapshot`), pre-curfew countdown toasts, session-lock-without-killing-open-apps on daily budget exhaustion, and graceful close (`WM_CLOSE` / `SIGTERM`) before forced termination on per-app daily caps and Homework Mode.
+- [x] **Generic `cmdline_glob` & `parent_path_glob` App Rules + `count_in_background` Fix:** Extend `AppRule`, `BudgetedAppRule`, `RunningProcess`, and `evaluate_app_launch` to match launcher/Java child processes without brittle title scrapers, and honor `count_in_background: false` using `guard-helper` foreground activity.
+- [x] **Snapshot Transparency & Kid Helper Actions:** Show kid-visible `"Parent Safety Check"` toast on `RequestSnapshot`, wire `BonusTimeRequest` / `FlagToParent` / `RequestResult` over helper IPC, add Win32 tray menu actions (`Request +30 Min`, `Flag Something Weird`) and `guard-agent` one-shot CLI flags (`--request-bonus`, `--bonus-reason`, `--flag`).
+- [x] **Acceptance:** `cargo check --workspace` and `cargo test --workspace` pass with unit and E2E tests covering cross-device pooled sync, idempotent dedup, single-credit bonuses, soft-landing escalation, `cmdline_glob`/`parent_path_glob`, `count_in_background`, snapshot transparency, and helper actions.
+
+---
+
+## Phase 13: Single-File Download Quarantine, VPN/TUN & Boot Tamper Detection, and Browser Policy Parity
+**Goal:** Close remaining endpoint bypass vectors with one-tap SHA-256 download approval, VPN interface & boot/sleep anomaly detection, and hardened browser policy parity across Windows, Linux, and macOS.
+- [x] **Single-File Download Quarantine:** Extend `InstallBlocked` with SHA-256 hash & publisher metadata into a one-tap **Approve This File (SHA-256)** parent approval action issuing a single-hash `SignedAllowInstallsToken`.
+- [x] **VPN/TUN & Boot/Sleep Tamper Detection:** Detect newly created TUN/TAP/WireGuard/OpenVPN interfaces, unexpected heartbeat/boot gaps (Safe Mode / offline gaps), and unauthorized WSL/VM evasion signals without false-positive lockouts.
+- [x] **Enforced Browser Policy Parity:** Extend `scripts/windows-lockdown.ps1` (per-SID `HKU\<SID>` policies for non-admin kids), `scripts/linux-lockdown.sh`, and `scripts/macos-lockdown.sh` (`.mobileconfig`) to lock down DoH/DoQ, Incognito/Guest profiles, extension allowlists, and SafeSearch/YouTube Restricted Mode.
+- [x] **Acceptance:** Lockdown scripts pass syntax validation (`PSParser` / `bash -n`) with `-WhatIf`/`--dry-run` & `-Revert`/`--revert`, and E2E tests verify SHA-256 single-file approval and tamper alert generation.
+
+---
+
+## Phase 14: Weekly Family Digests & Age-Tiered Starter Presets
+**Goal:** Give parents low-friction weekly visibility and curated starter policies with gradual relaxation into Trust Mode.
+- [x] **Weekly Family Digests:** Server-side weekly rollup job summarizing top apps, pooled screen-time & time-bank trends, and top blocked domains/services; display in embedded Web UI and optionally dispatch to enabled notification sinks.
+- [x] **Age-Tiered Starter Presets:** Built-in starter policy templates (e.g., Ages 6–9, 10–12, 13–15, 16+ Trust Mode) selectable in the Web UI and onboarding flow without overriding admin exemptions.
+- [x] **Acceptance:** Weekly digest calculations and preset validation pass unit/E2E tests cleanly with zero external dependencies.
+
+---
+
+## Phase 15: Optional Adapters — AdGuard Schedule Sync, Router/Firewall Adapters & Local AI Triage
+**Goal:** Add strictly opt-in `config.toml` adapters that leave core binaries 100% self-contained when disabled.
+- [x] **AdGuard Home Curfew/Homework/Budget Sync:** Extend the optional AdGuard Home adapter to mirror live curfew, Homework Mode, and budget exhaustion states to LAN devices.
+- [x] **Router & Firewall Adapters (UniFi / OPNsense / OpenWrt):** Optional per-child MAC/VLAN pause/resume adapter triggered on curfew, Homework Mode, or pooled budget exhaustion.
+- [x] **Optional Local AI Alert Triage (Ollama HTTP):** Opt-in server-side triage adapter sending escalated alert snippets to a local Ollama endpoint for false-positive reduction and topic-only summaries without storing raw transcripts.
+- [x] **Acceptance:** Mock HTTP adapter tests pass when enabled and `guard-server` runs cleanly with zero external dependencies when all adapters are disabled.

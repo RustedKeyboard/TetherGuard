@@ -48,6 +48,96 @@ pub struct PolicyDefaults {
     #[serde(default)]
     pub unapproved_browsers_blocked: Vec<String>,
     pub install_blocker: InstallBlockerConfig,
+    #[serde(default)]
+    pub soft_landing: SoftLandingConfig,
+    #[serde(default)]
+    pub tamper_detection: TamperDetectionConfig,
+}
+
+fn default_heartbeat_gap_alert_secs() -> u64 {
+    900
+}
+
+fn default_quarantine_extensions() -> Vec<String> {
+    vec![
+        ".exe".to_string(),
+        ".msi".to_string(),
+        ".msix".to_string(),
+        ".bat".to_string(),
+        ".cmd".to_string(),
+        ".ps1".to_string(),
+        ".vbs".to_string(),
+        ".dmg".to_string(),
+        ".pkg".to_string(),
+        ".appimage".to_string(),
+        ".sh".to_string(),
+    ]
+}
+
+/// VPN/TUN interface, Safe Mode boot, unexplained running-uptime gap, and VM/WSL/Tor tamper detection.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TamperDetectionConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub detect_vpn_interfaces: bool,
+    #[serde(default)]
+    pub allowed_vpn_interfaces: Vec<String>,
+    #[serde(default = "default_true")]
+    pub detect_boot_and_sleep_gaps: bool,
+    #[serde(default = "default_heartbeat_gap_alert_secs")]
+    pub heartbeat_gap_alert_secs: u64,
+    #[serde(default = "default_true")]
+    pub detect_vm_and_wsl_processes: bool,
+    #[serde(default)]
+    pub block_unauthorized_vm_wsl: bool,
+}
+
+impl Default for TamperDetectionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            detect_vpn_interfaces: true,
+            allowed_vpn_interfaces: Vec::new(),
+            detect_boot_and_sleep_gaps: true,
+            heartbeat_gap_alert_secs: default_heartbeat_gap_alert_secs(),
+            detect_vm_and_wsl_processes: true,
+            block_unauthorized_vm_wsl: false,
+        }
+    }
+}
+
+fn default_curfew_warning_thresholds() -> Vec<u32> {
+    vec![15, 5, 1]
+}
+
+fn default_graceful_close_secs() -> u64 {
+    15
+}
+
+/// Graceful "Soft Landing" enforcement settings (curfew countdown warnings, session lock on
+/// daily budget exhaustion instead of hard-killing apps, graceful close window, and snapshot transparency).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SoftLandingConfig {
+    #[serde(default = "default_true")]
+    pub lock_session_on_budget_exhausted: bool,
+    #[serde(default = "default_curfew_warning_thresholds")]
+    pub curfew_warning_thresholds_mins: Vec<u32>,
+    #[serde(default = "default_graceful_close_secs")]
+    pub graceful_close_secs: u64,
+    #[serde(default = "default_true")]
+    pub notify_on_parent_snapshot: bool,
+}
+
+impl Default for SoftLandingConfig {
+    fn default() -> Self {
+        Self {
+            lock_session_on_budget_exhausted: true,
+            curfew_warning_thresholds_mins: default_curfew_warning_thresholds(),
+            graceful_close_secs: default_graceful_close_secs(),
+            notify_on_parent_snapshot: true,
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -85,6 +175,13 @@ pub struct InstallBlockerConfig {
     pub deny_removable_drive_execution: bool,
     #[serde(default)]
     pub global_whitelist: InstallWhitelist,
+    /// Watch active non-admin kid Downloads directories for newly downloaded executables/installers
+    /// and enqueue single-file SHA-256 parent approval requests.
+    #[serde(default = "default_true")]
+    pub watch_downloads_quarantine: bool,
+    /// Lowercase file extensions (with leading dot) watched by the Downloads quarantine scanner.
+    #[serde(default = "default_quarantine_extensions")]
+    pub quarantine_extensions: Vec<String>,
 }
 
 /// Multi-factor install / execution whitelist (path globs, exact SHA-256 hashes, verified Authenticode publishers).
@@ -241,6 +338,14 @@ pub struct AppRulesConfig {
 pub struct AppRule {
     pub name: String,
     pub path_glob: String,
+    /// Optional case-insensitive wildcard pattern matched against the process command line
+    /// (e.g. `"*minecraft*"` to match `javaw.exe` running Minecraft without blocking other Java apps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmdline_glob: Option<String>,
+    /// Optional path glob matched against the parent process executable path
+    /// (e.g. `"*\\steam.exe"` or `"*\\RobloxStudioBeta.exe"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_path_glob: Option<String>,
 }
 
 /// Time-budgeted application rule with optional per-app daily cap and allowed time window.
@@ -248,6 +353,12 @@ pub struct AppRule {
 pub struct BudgetedAppRule {
     pub name: String,
     pub path_glob: String,
+    /// Optional case-insensitive wildcard pattern matched against the process command line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmdline_glob: Option<String>,
+    /// Optional path glob matched against the parent process executable path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_path_glob: Option<String>,
     #[serde(default)]
     pub count_in_background: bool,
     #[serde(default)]

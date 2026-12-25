@@ -22,6 +22,7 @@ const KEY_TOTP_SECRET: &str = "offline_totp_secret";
 const KEY_TOTP_LAST_STEP: &str = "offline_totp_last_step";
 const KEY_PARENT_PUBKEY: &str = "parent_signing_pubkey_hex";
 const KEY_ACTIVE_REVISION: &str = "active_revision_id";
+const KEY_LAST_TICK_STATE: &str = "last_tick_state_json";
 
 /// A persisted rollback snapshot armed by the Dead-Man's Switch prior to applying a pushed update.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,6 +158,16 @@ impl AgentStore {
                 created_at_epoch INTEGER NOT NULL,
                 event_kind TEXT NOT NULL,
                 payload_enc TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_pool_deltas (
+                profile_id TEXT NOT NULL,
+                os_user_id TEXT NOT NULL,
+                local_date TEXT NOT NULL,
+                delta_used_seconds INTEGER NOT NULL DEFAULT 0,
+                app_deltas_json TEXT NOT NULL DEFAULT '{}',
+                report_id TEXT NOT NULL,
+                PRIMARY KEY (profile_id, os_user_id, local_date)
             );
             ",
         )?;
@@ -294,6 +305,34 @@ impl AgentStore {
     pub fn load_totp_last_used_step(&self) -> Result<Option<u64>, AgentError> {
         match self.get_kv(KEY_TOTP_LAST_STEP)? {
             Some(raw) => Ok(raw.trim().parse::<u64>().ok()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_last_tick_state(
+        &self,
+        now_epoch: u64,
+        uptime_secs: u64,
+    ) -> Result<(), AgentError> {
+        let json = serde_json::json!({
+            "epoch": now_epoch,
+            "uptime_secs": uptime_secs,
+        })
+        .to_string();
+        self.put_kv(KEY_LAST_TICK_STATE, &json, now_epoch)
+    }
+
+    pub fn load_last_tick_state(&self) -> Result<Option<(u64, u64)>, AgentError> {
+        match self.get_kv(KEY_LAST_TICK_STATE)? {
+            Some(raw) => {
+                let parsed: serde_json::Value = serde_json::from_str(&raw)?;
+                let epoch = parsed.get("epoch").and_then(|v| v.as_u64());
+                let uptime = parsed.get("uptime_secs").and_then(|v| v.as_u64());
+                match (epoch, uptime) {
+                    (Some(e), Some(u)) => Ok(Some((e, u))),
+                    _ => Ok(None),
+                }
+            }
             None => Ok(None),
         }
     }
@@ -489,6 +528,122 @@ impl AgentStore {
             )
             .optional()?;
         Ok((secs.unwrap_or(0).max(0) as u64 / 60) as u32)
+    }
+
+    /// Reconcile a local `daily_app_usage` counter up to at least `min_seconds` (from server pool sync).
+    pub fn ensure_min_app_usage_seconds(
+        &self,
+        sid: &str,
+        local_date: &str,
+        app_name: &str,
+        min_seconds: u64,
+    ) -> Result<(), AgentError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "INSERT INTO daily_app_usage (os_user_id, local_date, app_name, used_seconds)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(os_user_id, local_date, app_name) DO UPDATE SET
+               used_seconds = MAX(daily_app_usage.used_seconds, excluded.used_seconds)",
+            params![sid, local_date, app_name, min_seconds as i64],
+        )?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------------
+    // Unsynced Cross-Device Pool Usage Deltas (Offline-Resilient)
+    // ------------------------------------------------------------------------
+
+    pub fn add_pending_pool_delta(
+        &self,
+        profile_id: &str,
+        os_user_id: &str,
+        local_date: &str,
+        delta_used_seconds: u64,
+        app_delta: Option<(&str, u64)>,
+        new_report_id: &str,
+    ) -> Result<(), AgentError> {
+        if delta_used_seconds == 0 && app_delta.is_none_or(|(_, s)| s == 0) {
+            return Ok(());
+        }
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let existing: Option<(i64, String, String)> = conn
+            .query_row(
+                "SELECT delta_used_seconds, app_deltas_json, report_id
+                 FROM pending_pool_deltas
+                 WHERE profile_id = ?1 AND os_user_id = ?2 AND local_date = ?3",
+                params![profile_id, os_user_id, local_date],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let (mut total_secs, mut apps, report_id) = match existing {
+            Some((secs, apps_json, rid)) => {
+                let map: BTreeMap<String, u64> =
+                    serde_json::from_str(&apps_json).unwrap_or_default();
+                (secs.max(0) as u64, map, rid)
+            }
+            None => (0u64, BTreeMap::new(), new_report_id.to_string()),
+        };
+
+        total_secs = total_secs.saturating_add(delta_used_seconds);
+        if let Some((app_name, app_secs)) = app_delta {
+            if app_secs > 0 && !app_name.trim().is_empty() {
+                let entry = apps.entry(app_name.to_string()).or_insert(0);
+                *entry = entry.saturating_add(app_secs);
+            }
+        }
+        let apps_json = serde_json::to_string(&apps)?;
+        conn.execute(
+            "INSERT INTO pending_pool_deltas
+               (profile_id, os_user_id, local_date, delta_used_seconds, app_deltas_json, report_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(profile_id, os_user_id, local_date) DO UPDATE SET
+               delta_used_seconds = excluded.delta_used_seconds,
+               app_deltas_json = excluded.app_deltas_json,
+               report_id = excluded.report_id",
+            params![
+                profile_id,
+                os_user_id,
+                local_date,
+                total_secs as i64,
+                apps_json,
+                report_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn take_pending_pool_deltas(
+        &self,
+    ) -> Result<Vec<(String, String, String, u64, BTreeMap<String, u64>, String)>, AgentError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT profile_id, os_user_id, local_date, delta_used_seconds, app_deltas_json, report_id
+             FROM pending_pool_deltas",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (pid, sid, date, secs, apps_json, rid) = row?;
+            let apps: BTreeMap<String, u64> =
+                serde_json::from_str(&apps_json).unwrap_or_default();
+            if secs > 0 || !apps.is_empty() {
+                out.push((pid, sid, date, secs.max(0) as u64, apps, rid));
+            }
+        }
+        if !out.is_empty() {
+            conn.execute("DELETE FROM pending_pool_deltas", [])?;
+        }
+        Ok(out)
     }
 
     /// Return the most recent prior day's `(local_date, BudgetState)` before `before_date` for rollover calculation.

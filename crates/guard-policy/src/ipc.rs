@@ -45,6 +45,21 @@ pub enum HelperToAgent {
         width: u32,
         height: u32,
     },
+    BonusTimeRequest {
+        requested_minutes: u32,
+        #[serde(default)]
+        reason: String,
+    },
+    FlagToParent {
+        #[serde(default)]
+        note: String,
+        #[serde(default)]
+        jpeg_base64: Option<String>,
+        #[serde(default)]
+        width: u32,
+        #[serde(default)]
+        height: u32,
+    },
     StatusRequest,
 }
 
@@ -84,6 +99,10 @@ pub enum AgentToHelper {
         alert_id: String,
         rule_id: String,
         reason: String,
+    },
+    RequestResult {
+        ok: bool,
+        message: String,
     },
     Error {
         message: String,

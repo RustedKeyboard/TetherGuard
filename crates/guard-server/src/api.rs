@@ -16,8 +16,8 @@ use crate::storage::{EncryptedBackupBundle, ParentRecord};
 use crate::templates::{available_targets, load_agent_template};
 use crate::tunnel_server::{
     broadcast_offline_totp_secret, broadcast_policy_update, broadcast_rules_update,
-    issue_and_push_allow_installs_token, push_signed_agent_update, send_bonus_minutes,
-    send_homework_toggle,
+    credit_and_sync_pool_bonus, current_local_date_str, issue_and_push_allow_installs_token,
+    push_signed_agent_update, send_homework_toggle,
 };
 use axum::body::Bytes;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
@@ -36,10 +36,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use futures_util::stream::{Stream, StreamExt};
 use guard_policy::{
-    bound_account_matches, is_builtin_admin_or_system_sid, is_exempt_admin_or_system,
-    normalize_sid, parse_update_target, AgentUpdateManifest, BindingSource, BoundAccount,
-    DiscoveredAccount, DnsProxyConfig, OfflineTotpVerifier, PolicyDocument, RulesDocument,
-    SignedAgentUpdate,
+    bound_account_matches, evaluate_budget, is_builtin_admin_or_system_sid,
+    is_exempt_admin_or_system, normalize_sid, parse_update_target, AgentUpdateManifest,
+    BindingSource, BoundAccount, DiscoveredAccount, DnsProxyConfig, LocalDate,
+    OfflineTotpVerifier, PolicyDocument, RulesDocument, SignedAgentUpdate,
 };
 use rust_embed::RustEmbed;
 use serde::Deserialize;
@@ -90,6 +90,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/accounts/bind", post(post_bind_account))
         .route("/api/v1/accounts/unbind", post(post_unbind_account))
         .route("/api/v1/policy", get(get_policy).put(put_policy))
+        .route("/api/v1/presets", get(get_age_presets))
+        .route("/api/v1/presets/apply", post(post_apply_age_preset))
+        .route("/api/v1/digest/weekly", get(get_weekly_digest))
+        .route(
+            "/api/v1/digest/weekly/dispatch",
+            post(post_dispatch_weekly_digest),
+        )
         .route("/api/v1/rules", get(get_rules).put(put_rules))
         .route("/api/v1/backup/export", post(post_backup_export))
         .route("/api/v1/backup/import", post(post_backup_import))
@@ -970,6 +977,25 @@ async fn get_overview(
         }
         active_pcs.sort();
 
+        // Prefer authoritative cross-device pooled totals from `profile_daily_pool` when present.
+        let today_str = current_local_date_str();
+        if let Ok(Some(pool)) = state
+            .store
+            .get_profile_daily_pool(&prof.profile_id, &today_str)
+        {
+            if let Ok(today_date) = LocalDate::parse(&today_str) {
+                let eval = evaluate_budget(
+                    &policy.defaults,
+                    prof,
+                    today_date,
+                    &pool.to_budget_state(),
+                );
+                used_minutes = Some(eval.used_minutes);
+                remaining_minutes = Some(eval.remaining_minutes);
+                time_bank_minutes = Some(pool.banked_minutes);
+            }
+        }
+
         let mut bound_pcs: Vec<String> = discovered_accounts
             .iter()
             .filter(|a| a.bound_profile_id.as_deref() == Some(prof.profile_id.as_str()))
@@ -1019,6 +1045,8 @@ async fn get_overview(
             "home_assistant_enabled": state.config.adapters.home_assistant.enabled,
             "adguard_home_enabled": state.config.adapters.adguard_home.enabled,
             "push_enabled": state.config.adapters.push.enabled,
+            "router_enabled": state.config.adapters.router.enabled,
+            "ai_triage_enabled": state.config.adapters.ai_triage.enabled,
         }
     })))
 }
@@ -1061,8 +1089,14 @@ async fn post_kid_bonus(
             profile_id
         )));
     }
-    let delivered =
-        send_bonus_minutes(&state, &profile_id, req.minutes, req.machine_id.as_deref()).await;
+    let delivered = credit_and_sync_pool_bonus(
+        &state,
+        &profile_id,
+        req.minutes,
+        false,
+        req.machine_id.as_deref(),
+    )
+    .await;
     state.record_audit(
         &actor.id,
         &actor.display_name,
@@ -1746,7 +1780,12 @@ async fn get_approvals(
                 "chore_label": chore_label,
                 "reward_minutes": chore_reward,
                 "exe_path": p.get("exe_path").or_else(|| p.get("file_path")).and_then(|v| v.as_str()),
+                "file_name": p.get("file_name").and_then(|v| v.as_str()),
                 "sha256": p.get("sha256").or_else(|| p.get("file_sha256")).and_then(|v| v.as_str()),
+                "verified_publisher": p.get("verified_publisher").and_then(|v| v.as_str()),
+                "file_size_bytes": p.get("file_size_bytes").and_then(|v| v.as_u64()),
+                "quarantine_scope": p.get("quarantine_scope").and_then(|v| v.as_str()),
+                "source": p.get("source").and_then(|v| v.as_str()),
                 "usb_serial": p.get("serial_number").or_else(|| p.get("serial")).and_then(|v| v.as_str()),
                 "usb_hardware_id": p.get("hardware_id").and_then(|v| v.as_str()),
                 "usb_label": p.get("label").or_else(|| p.get("device_name")).and_then(|v| v.as_str()),
@@ -2586,5 +2625,170 @@ async fn post_server_persistence(
         "ok": true,
         "message": message,
         "status": status,
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// Phase 14: Age-Tiered Starter Presets & Weekly Family Digests
+// ---------------------------------------------------------------------------
+
+async fn get_age_presets(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
+    Ok(Json(json!({
+        "presets": guard_policy::list_age_presets(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct ApplyPresetRequest {
+    preset_id: String,
+    profile_id: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    auto_match_usernames: Vec<String>,
+    #[serde(default)]
+    create_new: bool,
+}
+
+async fn post_apply_age_preset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ApplyPresetRequest>,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let actor = require_auth(&state, &headers, true, ParentRole::Operator)?;
+    let (mut policy, _) = state.current_policy()?;
+    let pid = req.profile_id.trim();
+    if pid.is_empty() {
+        return Err(ServerError::BadRequest(
+            "profile_id cannot be empty".to_string(),
+        ));
+    }
+
+    let created = if let Some(existing) = policy.profile_mut(pid) {
+        guard_policy::apply_preset_to_profile(existing, &req.preset_id)?;
+        if let Some(ref dn) = req.display_name {
+            if !dn.trim().is_empty() {
+                existing.display_name = dn.trim().to_string();
+            }
+        }
+        false
+    } else if req.create_new {
+        let dn = req
+            .display_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(pid);
+        let new_prof = guard_policy::build_profile_from_preset(
+            &req.preset_id,
+            pid,
+            dn,
+            req.auto_match_usernames.clone(),
+        )?;
+        policy.profiles.push(new_prof);
+        true
+    } else {
+        return Err(ServerError::NotFound(format!(
+            "Kid profile '{}' not found (pass create_new: true to create one from preset)",
+            pid
+        )));
+    };
+
+    policy.validate()?;
+    let now = now_unix_epoch();
+    let new_rev = format!("rev-{}", Uuid::new_v4().simple());
+    state.store.save_policy(&policy, &new_rev, now)?;
+    let dns_cfg = state.current_dns_config().ok();
+    let pushed_machines = broadcast_policy_update(&state, &new_rev, policy.clone(), dns_cfg).await;
+    state.event_bus.publish(ServerEvent::PolicyUpdated {
+        revision_id: new_rev.clone(),
+        updated_by: actor.display_name.clone(),
+    });
+    state.record_audit(
+        &actor.id,
+        &actor.display_name,
+        if created {
+            "create_profile_from_preset"
+        } else {
+            "apply_age_preset"
+        },
+        pid,
+        json!({
+            "preset_id": req.preset_id,
+            "revision_id": new_rev,
+            "created": created,
+            "pushed_machines": pushed_machines,
+        }),
+    )?;
+
+    Ok(Json(json!({
+        "applied": true,
+        "created": created,
+        "preset_id": req.preset_id,
+        "profile_id": pid,
+        "revision_id": new_rev,
+        "pushed_machines": pushed_machines,
+        "profile": policy.profile(pid),
+    })))
+}
+
+#[derive(Deserialize)]
+struct DigestQuery {
+    #[serde(default = "default_digest_days")]
+    days: u32,
+}
+
+fn default_digest_days() -> u32 {
+    7
+}
+
+async fn get_weekly_digest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<DigestQuery>,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
+    let (policy, _) = state.current_policy()?;
+    let now = now_unix_epoch();
+    let report = crate::digest::generate_weekly_digest(&state.store, &policy, now, q.days)?;
+    let last_dispatched_epoch = state.store.get_last_weekly_digest_epoch()?;
+    Ok(Json(json!({
+        "digest": report,
+        "last_dispatched_epoch": last_dispatched_epoch,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct DispatchDigestRequest {
+    #[serde(default = "default_digest_days")]
+    days: u32,
+}
+
+async fn post_dispatch_weekly_digest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<DispatchDigestRequest>>,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let actor = require_auth(&state, &headers, true, ParentRole::Operator)?;
+    let days = body.map(|b| b.days).unwrap_or(7);
+    let now = now_unix_epoch();
+    let report = crate::digest::dispatch_weekly_digest(&state, now, days)?;
+    state.record_audit(
+        &actor.id,
+        &actor.display_name,
+        "dispatch_weekly_digest",
+        &format!("{}..{}", report.start_date, report.end_date),
+        json!({
+            "window_days": report.window_days,
+            "household_total_screen_minutes": report.household_total_screen_minutes,
+            "kids_count": report.kids.len(),
+        }),
+    )?;
+    Ok(Json(json!({
+        "dispatched": true,
+        "digest": report,
     })))
 }

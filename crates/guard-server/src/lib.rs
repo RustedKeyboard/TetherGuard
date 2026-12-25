@@ -4,6 +4,7 @@ pub mod api;
 pub mod auth;
 pub mod bundled_assets;
 pub mod config;
+pub mod digest;
 pub mod error;
 pub mod event_bus;
 pub mod persistence;
@@ -153,7 +154,35 @@ pub async fn start_server_with_options(
         crate::adapters::push::run_registered_device_push_loop(dev_store, dev_bus, dev_sd).await;
     }));
 
-    // 6. Optional External Adapters (strictly disabled unless `enabled = true` in config)
+    // 6. Weekly Family Digest Scheduler (100% self-contained; checks hourly, dispatches every 7 days)
+    let digest_state = state.clone();
+    let digest_sd = shutdown.child_token();
+    tasks.push(tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(3600));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume immediate tick so server startup never fires a digest synchronously before setup.
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = digest_sd.cancelled() => break,
+                _ = ticker.tick() => {
+                    let now = now_unix_epoch();
+                    let due = match digest_state.store.get_last_weekly_digest_epoch() {
+                        Ok(Some(last)) => now.saturating_sub(last) >= crate::digest::WEEKLY_DIGEST_INTERVAL_SECS,
+                        Ok(None) => false,
+                        Err(_) => false,
+                    };
+                    if due {
+                        if let Err(e) = crate::digest::dispatch_weekly_digest(&digest_state, now, 7) {
+                            tracing::warn!(error = %e, "Scheduled Weekly Family Digest dispatch failed");
+                        }
+                    }
+                }
+            }
+        }
+    }));
+
+    // 7. Optional External Adapters (strictly disabled unless `enabled = true` in config)
     tasks.extend(AdapterManager::spawn_enabled(
         state.clone(),
         shutdown.child_token(),

@@ -1,5 +1,9 @@
 use crate::error::AgentError;
-use crate::platform::{compute_file_sha256_streaming, ActiveSession, HostPlatform, RunningProcess};
+use crate::platform::{
+    compute_file_sha256_streaming, is_vpn_or_tunnel_interface_name, scan_downloads_dir,
+    ActiveSession, DownloadedFileInfo, HostBootInfo, HostPlatform, NetworkInterfaceInfo,
+    RunningProcess,
+};
 use guard_policy::{DiscoveredAccount, HardwareCurfewActions};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -152,20 +156,45 @@ impl HostPlatform for NativeHostPlatform {
     fn list_processes(&self) -> Result<Vec<RunningProcess>, AgentError> {
         let mut sys = sysinfo::System::new().map_err(|e| AgentError::Platform(e.to_string()))?;
         sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let mut exe_by_pid: HashMap<u32, String> = HashMap::new();
         let mut out = Vec::new();
         for (pid, proc_info) in sys.processes() {
             if let Some(exe) = proc_info.exe() {
+                let raw_pid = pid.as_u32();
                 let exe_str = exe.to_string_lossy().into_owned();
+                exe_by_pid.insert(raw_pid, exe_str.clone());
                 let is_removable_drive =
                     exe_str.starts_with("/media/") || exe_str.starts_with("/run/media/");
                 let uid = proc_info.user_id().map(|id| id.to_string());
+                let parent_pid = proc_info.parent().map(|p| p.as_u32());
+                let cmdline = {
+                    let parts: Vec<String> = proc_info
+                        .cmd()
+                        .iter()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if parts.is_empty() {
+                        None
+                    } else {
+                        Some(parts.join(" "))
+                    }
+                };
                 out.push(RunningProcess {
-                    pid: pid.as_u32(),
+                    pid: raw_pid,
                     session_id: 0,
                     owner_sid: uid,
                     exe_path: exe_str,
                     is_removable_drive,
+                    parent_pid,
+                    parent_exe_path: None,
+                    cmdline,
                 });
+            }
+        }
+        for proc_entry in &mut out {
+            if let Some(ppid) = proc_entry.parent_pid {
+                proc_entry.parent_exe_path = exe_by_pid.get(&ppid).cloned();
             }
         }
         Ok(out)
@@ -177,6 +206,20 @@ impl HostPlatform for NativeHostPlatform {
 
     fn verify_authenticode_publisher(&self, _path: &Path) -> Option<String> {
         None
+    }
+
+    fn request_graceful_close(&self, pid: u32) -> Result<bool, AgentError> {
+        if pid == std::process::id() {
+            return Err(AgentError::Platform(
+                "Refusing to close self process".to_string(),
+            ));
+        }
+        let ok = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        Ok(ok)
     }
 
     fn terminate_process(&self, pid: u32) -> Result<(), AgentError> {
@@ -236,6 +279,79 @@ impl HostPlatform for NativeHostPlatform {
                 .status();
         }
         Ok(())
+    }
+
+    fn list_network_interfaces(&self) -> Result<Vec<NetworkInterfaceInfo>, AgentError> {
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+            return Ok(out);
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "lo" {
+                continue;
+            }
+            let base = entry.path();
+            let oper = std::fs::read_to_string(base.join("operstate"))
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let is_up = oper != "down";
+            let has_tun_flags = base.join("tun_flags").exists();
+            let is_vpn = has_tun_flags || is_vpn_or_tunnel_interface_name(&name, &name);
+            out.push(NetworkInterfaceInfo {
+                name: name.clone(),
+                description: if has_tun_flags {
+                    format!("{} (TUN/TAP)", name)
+                } else {
+                    name
+                },
+                is_up,
+                is_vpn_or_tunnel: is_vpn,
+            });
+        }
+        Ok(out)
+    }
+
+    fn host_boot_info(&self) -> Result<HostBootInfo, AgentError> {
+        let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        let lower = cmdline.to_ascii_lowercase();
+        let tokens: Vec<&str> = lower.split_whitespace().collect();
+        let safe_mode = tokens.iter().any(|t| {
+            *t == "single"
+                || *t == "1"
+                || *t == "emergency"
+                || *t == "rescue"
+                || t.starts_with("init=/bin/sh")
+                || t.starts_with("init=/bin/bash")
+                || *t == "systemd.unit=rescue.target"
+                || *t == "systemd.unit=emergency.target"
+        });
+        Ok(HostBootInfo {
+            safe_mode,
+            safe_mode_detail: if safe_mode {
+                Some("Linux single-user / rescue boot detected".to_string())
+            } else {
+                None
+            },
+            uptime_secs: sysinfo::System::uptime().unwrap_or(0),
+        })
+    }
+
+    fn list_user_downloads(
+        &self,
+        _user_sid: &str,
+        username: &str,
+        extensions: &[String],
+    ) -> Result<Vec<DownloadedFileInfo>, AgentError> {
+        let clean = username.trim();
+        if clean.is_empty() || clean.contains('/') || clean.contains("..") {
+            return Ok(Vec::new());
+        }
+        let dir = std::path::PathBuf::from("/home")
+            .join(clean)
+            .join("Downloads");
+        Ok(scan_downloads_dir(&dir, extensions))
     }
 }
 

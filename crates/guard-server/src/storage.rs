@@ -2,12 +2,13 @@ use crate::config::RetentionConfig;
 use crate::error::ServerError;
 use argon2::Argon2;
 use guard_policy::{
-    normalize_sid, AgentUpdateManifest, DnsProxyConfig, OsFamily, PolicyDocument, RulesDocument,
-    Severity, SignedAgentUpdate,
+    compute_end_of_day_rollover, normalize_sid, AgentUpdateManifest, BudgetState, DnsProxyConfig,
+    KidProfile, LocalDate, OsFamily, PolicyDocument, RulesDocument, Severity, SignedAgentUpdate,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tether_core::{sha256_hex, EncryptedEnvelope, MasterKey, MasterKeySource};
@@ -25,6 +26,7 @@ const KEY_RULES_TOML: &str = "rules_toml";
 const KEY_DNS_CONFIG: &str = "dns_config_json";
 const KEY_OFFLINE_TOTP: &str = "offline_totp_secret";
 const KEY_SIGNING_KEY_PKCS8: &str = "parent_ed25519_pkcs8_b64";
+const KEY_LAST_WEEKLY_DIGEST_EPOCH: &str = "weekly_digest_last_sent_epoch";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ParentRecord {
@@ -118,6 +120,33 @@ pub struct PruneReport {
     pub events_deleted: usize,
     pub snapshots_deleted: usize,
     pub audit_deleted: usize,
+}
+
+/// Authoritative server-pooled daily screen-time ledger shared across all devices bound to a `KidProfile`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileDailyPool {
+    pub profile_id: String,
+    pub local_date: String,
+    pub used_seconds: u64,
+    pub banked_minutes: u32,
+    pub chore_bonus_minutes: u32,
+    pub parent_bonus_minutes: u32,
+    pub updated_at: u64,
+    #[serde(default)]
+    pub app_used_seconds: BTreeMap<String, u64>,
+}
+
+impl ProfileDailyPool {
+    pub fn to_budget_state(&self) -> BudgetState {
+        BudgetState {
+            used_minutes: (self.used_seconds / 60) as u32,
+            banked_minutes: self.banked_minutes,
+            chore_bonus_minutes: self.chore_bonus_minutes,
+            parent_bonus_minutes: self.parent_bonus_minutes,
+            emitted_warnings: Vec::new(),
+            completed_chores: BTreeMap::new(),
+        }
+    }
 }
 
 /// Discovered OS local/domain account persisted from `AccountInventory` messages.
@@ -367,6 +396,30 @@ impl ServerStore {
                  signature_hex TEXT NOT NULL,
                  file_name TEXT NOT NULL,
                  PRIMARY KEY (version, target)
+             );
+
+             CREATE TABLE IF NOT EXISTS profile_daily_pool (
+                 profile_id TEXT NOT NULL,
+                 local_date TEXT NOT NULL,
+                 used_seconds INTEGER NOT NULL DEFAULT 0,
+                 banked_minutes INTEGER NOT NULL DEFAULT 0,
+                 chore_bonus_minutes INTEGER NOT NULL DEFAULT 0,
+                 parent_bonus_minutes INTEGER NOT NULL DEFAULT 0,
+                 updated_at INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (profile_id, local_date)
+             );
+
+             CREATE TABLE IF NOT EXISTS profile_daily_app_usage (
+                 profile_id TEXT NOT NULL,
+                 local_date TEXT NOT NULL,
+                 app_name TEXT NOT NULL,
+                 used_seconds INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (profile_id, local_date, app_name)
+             );
+
+             CREATE TABLE IF NOT EXISTS usage_report_dedup (
+                 report_id TEXT PRIMARY KEY,
+                 created_at INTEGER NOT NULL
              );",
         )?;
 
@@ -1054,6 +1107,73 @@ impl ServerStore {
         Ok(conn.last_insert_rowid())
     }
 
+    /// List alert events created at or after `since_epoch` (up to `limit`, newest first).
+    pub fn list_alert_events_since(
+        &self,
+        since_epoch: u64,
+        limit: usize,
+    ) -> Result<Vec<AlertEventRecord>, ServerError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, machine_id, profile_id, event_kind, severity, rule_id, alert_id, created_at, acknowledged, acked_by, payload_enc
+             FROM events_alerts
+             WHERE created_at >= ?1
+             ORDER BY id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![since_epoch as i64, limit.clamp(1, 5000) as i64],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Vec<u8>>(10)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                id,
+                machine_id,
+                profile_id,
+                event_kind,
+                sev_str,
+                rule_id,
+                alert_id,
+                created_at,
+                acked,
+                acked_by,
+                enc,
+            ) = row?;
+            let payload_bytes = self.open_bytes(AAD_EVENT, &enc)?;
+            let payload_json: serde_json::Value =
+                serde_json::from_slice(&payload_bytes).unwrap_or_else(|_| serde_json::json!({}));
+            out.push(AlertEventRecord {
+                id,
+                machine_id,
+                profile_id,
+                event_kind,
+                severity: str_to_severity(&sev_str),
+                rule_id,
+                alert_id,
+                created_at: created_at.max(0) as u64,
+                acknowledged: acked != 0,
+                acked_by,
+                payload_json,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn list_alert_events(&self, limit: usize) -> Result<Vec<AlertEventRecord>, ServerError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
@@ -1593,6 +1713,10 @@ impl ServerStore {
                 "DELETE FROM pairing_tokens WHERE expires_at < ?1 OR consumed = 1",
                 params![now_epoch as i64],
             )?;
+            conn.execute(
+                "DELETE FROM usage_report_dedup WHERE created_at < ?1",
+                params![events_cutoff as i64],
+            )?;
 
             fnames
         };
@@ -1889,6 +2013,275 @@ impl ServerStore {
         }
         let bytes = std::fs::read(&path)?;
         Ok(Some((meta, bytes)))
+    }
+
+    // ------------------------------------------------------------------------
+    // Cross-Device Pooled Daily Screen-Time Ledger
+    // ------------------------------------------------------------------------
+
+    fn load_pool_row_locked(
+        conn: &Connection,
+        profile_id: &str,
+        local_date: &str,
+    ) -> Result<Option<ProfileDailyPool>, ServerError> {
+        let row: Option<(i64, i64, i64, i64, i64)> = conn
+            .query_row(
+                "SELECT used_seconds, banked_minutes, chore_bonus_minutes, parent_bonus_minutes, updated_at
+                 FROM profile_daily_pool
+                 WHERE profile_id = ?1 AND local_date = ?2",
+                params![profile_id, local_date],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((used_secs, banked, chore_bonus, parent_bonus, updated_at)) = row else {
+            return Ok(None);
+        };
+        let mut app_used_seconds = BTreeMap::new();
+        let mut stmt = conn.prepare(
+            "SELECT app_name, used_seconds FROM profile_daily_app_usage
+             WHERE profile_id = ?1 AND local_date = ?2",
+        )?;
+        let rows = stmt.query_map(params![profile_id, local_date], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for r in rows {
+            let (name, secs) = r?;
+            app_used_seconds.insert(name, secs.max(0) as u64);
+        }
+        Ok(Some(ProfileDailyPool {
+            profile_id: profile_id.to_string(),
+            local_date: local_date.to_string(),
+            used_seconds: used_secs.max(0) as u64,
+            banked_minutes: banked.max(0) as u32,
+            chore_bonus_minutes: chore_bonus.max(0) as u32,
+            parent_bonus_minutes: parent_bonus.max(0) as u32,
+            updated_at: updated_at.max(0) as u64,
+            app_used_seconds,
+        }))
+    }
+
+    fn ensure_pool_row_locked(
+        conn: &Connection,
+        profile: &KidProfile,
+        local_date: &str,
+        now_epoch: u64,
+    ) -> Result<ProfileDailyPool, ServerError> {
+        if let Some(existing) = Self::load_pool_row_locked(conn, &profile.profile_id, local_date)? {
+            return Ok(existing);
+        }
+
+        // Compute end-of-day rollover from the most recent prior day's pooled ledger row.
+        let prior_row: Option<(String, i64, i64, i64, i64)> = conn
+            .query_row(
+                "SELECT local_date, used_seconds, banked_minutes, chore_bonus_minutes, parent_bonus_minutes
+                 FROM profile_daily_pool
+                 WHERE profile_id = ?1 AND local_date < ?2
+                 ORDER BY local_date DESC LIMIT 1",
+                params![profile.profile_id, local_date],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+
+        let banked_minutes = if let Some((p_date_str, p_used, p_banked, p_chore, p_parent)) =
+            prior_row
+        {
+            if let Ok(prior_date) = LocalDate::parse(&p_date_str) {
+                let prior_state = BudgetState {
+                    used_minutes: (p_used.max(0) as u64 / 60) as u32,
+                    banked_minutes: p_banked.max(0) as u32,
+                    chore_bonus_minutes: p_chore.max(0) as u32,
+                    parent_bonus_minutes: p_parent.max(0) as u32,
+                    emitted_warnings: Vec::new(),
+                    completed_chores: BTreeMap::new(),
+                };
+                compute_end_of_day_rollover(profile, prior_date, &prior_state)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        conn.execute(
+            "INSERT OR IGNORE INTO profile_daily_pool
+             (profile_id, local_date, used_seconds, banked_minutes, chore_bonus_minutes, parent_bonus_minutes, updated_at)
+             VALUES (?1, ?2, 0, ?3, 0, 0, ?4)",
+            params![
+                profile.profile_id,
+                local_date,
+                banked_minutes as i64,
+                now_epoch as i64
+            ],
+        )?;
+
+        Ok(Self::load_pool_row_locked(conn, &profile.profile_id, local_date)?
+            .unwrap_or_else(|| ProfileDailyPool {
+                profile_id: profile.profile_id.clone(),
+                local_date: local_date.to_string(),
+                used_seconds: 0,
+                banked_minutes,
+                chore_bonus_minutes: 0,
+                parent_bonus_minutes: 0,
+                updated_at: now_epoch,
+                app_used_seconds: BTreeMap::new(),
+            }))
+    }
+
+    /// Read-only lookup of a profile's pooled daily budget row for `local_date`.
+    pub fn get_profile_daily_pool(
+        &self,
+        profile_id: &str,
+        local_date: &str,
+    ) -> Result<Option<ProfileDailyPool>, ServerError> {
+        let conn = self.lock()?;
+        Self::load_pool_row_locked(&conn, profile_id, local_date)
+    }
+
+    /// Ensure a pooled daily row exists for `(profile, local_date)` (computing rollover once) and return it.
+    pub fn ensure_profile_daily_pool(
+        &self,
+        profile: &KidProfile,
+        local_date: &str,
+        now_epoch: u64,
+    ) -> Result<ProfileDailyPool, ServerError> {
+        let conn = self.lock()?;
+        Self::ensure_pool_row_locked(&conn, profile, local_date, now_epoch)
+    }
+
+    /// Atomically deduplicate `report_id` and apply an agent's screen-time & per-app usage deltas
+    /// to the shared cross-device pool. Returns `(updated_pool, applied_newly)`.
+    pub fn apply_usage_delta(
+        &self,
+        profile: &KidProfile,
+        local_date: &str,
+        report_id: &str,
+        delta_used_seconds: u64,
+        app_usage_deltas: &BTreeMap<String, u64>,
+        now_epoch: u64,
+    ) -> Result<(ProfileDailyPool, bool), ServerError> {
+        let conn = self.lock()?;
+        let _ = Self::ensure_pool_row_locked(&conn, profile, local_date, now_epoch)?;
+
+        let clean_report_id = report_id.trim();
+        if !clean_report_id.is_empty() {
+            let inserted = conn.execute(
+                "INSERT OR IGNORE INTO usage_report_dedup (report_id, created_at) VALUES (?1, ?2)",
+                params![clean_report_id, now_epoch as i64],
+            )?;
+            if inserted == 0 {
+                let current =
+                    Self::load_pool_row_locked(&conn, &profile.profile_id, local_date)?
+                        .unwrap_or_default();
+                return Ok((current, false));
+            }
+        }
+
+        if delta_used_seconds > 0 {
+            conn.execute(
+                "UPDATE profile_daily_pool
+                 SET used_seconds = used_seconds + ?3, updated_at = ?4
+                 WHERE profile_id = ?1 AND local_date = ?2",
+                params![
+                    profile.profile_id,
+                    local_date,
+                    delta_used_seconds as i64,
+                    now_epoch as i64
+                ],
+            )?;
+        }
+
+        for (app_name, &secs) in app_usage_deltas {
+            if secs == 0 || app_name.trim().is_empty() {
+                continue;
+            }
+            conn.execute(
+                "INSERT INTO profile_daily_app_usage (profile_id, local_date, app_name, used_seconds)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(profile_id, local_date, app_name) DO UPDATE SET
+                   used_seconds = profile_daily_app_usage.used_seconds + excluded.used_seconds",
+                params![profile.profile_id, local_date, app_name, secs as i64],
+            )?;
+        }
+
+        let updated = Self::load_pool_row_locked(&conn, &profile.profile_id, local_date)?
+            .unwrap_or_default();
+        Ok((updated, true))
+    }
+
+    /// Credit parent bonus or chore reward minutes **once** to the shared cross-device pool.
+    pub fn add_profile_bonus_minutes(
+        &self,
+        profile: &KidProfile,
+        local_date: &str,
+        minutes: u32,
+        is_chore: bool,
+        now_epoch: u64,
+    ) -> Result<ProfileDailyPool, ServerError> {
+        let conn = self.lock()?;
+        let _ = Self::ensure_pool_row_locked(&conn, profile, local_date, now_epoch)?;
+        if minutes > 0 {
+            let sql = if is_chore {
+                "UPDATE profile_daily_pool
+                 SET chore_bonus_minutes = chore_bonus_minutes + ?3, updated_at = ?4
+                 WHERE profile_id = ?1 AND local_date = ?2"
+            } else {
+                "UPDATE profile_daily_pool
+                 SET parent_bonus_minutes = parent_bonus_minutes + ?3, updated_at = ?4
+                 WHERE profile_id = ?1 AND local_date = ?2"
+            };
+            conn.execute(
+                sql,
+                params![
+                    profile.profile_id,
+                    local_date,
+                    minutes as i64,
+                    now_epoch as i64
+                ],
+            )?;
+        }
+        Ok(Self::load_pool_row_locked(&conn, &profile.profile_id, local_date)?.unwrap_or_default())
+    }
+
+    /// List daily cross-device pooled ledger rows for `profile_id` within `[start_date, end_date]` (inclusive),
+    /// ordered chronologically by `local_date ASC`.
+    pub fn list_profile_daily_pools_in_range(
+        &self,
+        profile_id: &str,
+        start_date: &str,
+        end_date: &str,
+    ) -> Result<Vec<ProfileDailyPool>, ServerError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT local_date FROM profile_daily_pool
+             WHERE profile_id = ?1 AND local_date >= ?2 AND local_date <= ?3
+             ORDER BY local_date ASC",
+        )?;
+        let dates: Vec<String> = stmt
+            .query_map(params![profile_id, start_date, end_date], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::new();
+        for d in dates {
+            if let Some(pool) = Self::load_pool_row_locked(&conn, profile_id, &d)? {
+                out.push(pool);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Retrieve the UTC epoch timestamp when the last Weekly Family Digest was dispatched.
+    pub fn get_last_weekly_digest_epoch(&self) -> Result<Option<u64>, ServerError> {
+        match self.get_kv(KEY_LAST_WEEKLY_DIGEST_EPOCH)? {
+            Some(bytes) => {
+                let s = String::from_utf8_lossy(&bytes);
+                Ok(s.trim().parse::<u64>().ok())
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Persist the UTC epoch timestamp when a Weekly Family Digest was dispatched.
+    pub fn set_last_weekly_digest_epoch(&self, epoch: u64) -> Result<(), ServerError> {
+        self.put_kv(KEY_LAST_WEEKLY_DIGEST_EPOCH, epoch.to_string().as_bytes(), epoch)
     }
 
     // ------------------------------------------------------------------------

@@ -1,24 +1,51 @@
 #!/usr/bin/env bash
 # TetherGuard Linux Lockdown Script
-# Applies DNS lockdown rules (nftables), disables DoH in browsers, and registers the systemd service.
+# Applies DNS lockdown rules (nftables), full Chrome/Chromium/Edge/Firefox browser policies,
+# and registers the systemd service. Supports --dry-run, --revert, --verify, and --allowed-extensions.
 
-set -e
+set -euo pipefail
 
 DRY_RUN=0
 REVERT=0
+VERIFY=0
+BLOCK_ALL_DOWNLOADS=0
+ALLOWED_EXTENSIONS=""
+UPSTREAM_DNS_IPS="94.140.14.15,94.140.15.16,1.1.1.3,1.0.0.3"
 
 usage() {
-    echo "Usage: $0 [--dry-run] [--revert]"
+    cat <<EOF
+Usage: $0 [--dry-run] [--revert] [--verify] [--block-all-downloads] [--allowed-extensions id1,id2] [--upstream-dns-ips ip1,ip2]
+EOF
     exit 1
 }
 
-for arg in "$@"; do
-    case $arg in
+while [ $# -gt 0 ]; do
+    case "$1" in
         --dry-run)
             DRY_RUN=1
+            shift
             ;;
         --revert)
             REVERT=1
+            shift
+            ;;
+        --verify)
+            VERIFY=1
+            shift
+            ;;
+        --block-all-downloads)
+            BLOCK_ALL_DOWNLOADS=1
+            shift
+            ;;
+        --allowed-extensions)
+            [ $# -ge 2 ] || usage
+            ALLOWED_EXTENSIONS="$2"
+            shift 2
+            ;;
+        --upstream-dns-ips)
+            [ $# -ge 2 ] || usage
+            UPSTREAM_DNS_IPS="$2"
+            shift 2
             ;;
         *)
             usage
@@ -26,41 +53,134 @@ for arg in "$@"; do
     esac
 done
 
-if [ "$EUID" -ne 0 ]; then
-  echo "Please run as root"
-  exit 1
+if [ "$DRY_RUN" -eq 0 ] && [ "$VERIFY" -eq 0 ] && [ "$EUID" -ne 0 ]; then
+    echo "Please run as root (or pass --dry-run / --verify)."
+    exit 1
 fi
 
+build_chromium_policy_json() {
+    local is_edge="$1"
+    local dl_restriction=1
+    if [ "$BLOCK_ALL_DOWNLOADS" -eq 1 ]; then
+        dl_restriction=3
+    fi
+
+    local private_key="IncognitoModeAvailability"
+    if [ "$is_edge" = "1" ]; then
+        private_key="InPrivateModeAvailability"
+    fi
+
+    local allowlist_json=""
+    if [ -n "$ALLOWED_EXTENSIONS" ]; then
+        local first=1
+        allowlist_json='    "ExtensionInstallAllowlist": ['
+        IFS=',' read -r -a ext_arr <<< "$ALLOWED_EXTENSIONS"
+        for ext in "${ext_arr[@]}"; do
+            ext="${ext#"${ext%%[![:space:]]*}"}"
+            ext="${ext%"${ext##*[![:space:]]}"}"
+            [ -z "$ext" ] && continue
+            if [ $first -eq 0 ]; then
+                allowlist_json="${allowlist_json}, "
+            fi
+            allowlist_json="${allowlist_json}\"${ext}\""
+            first=0
+        done
+        allowlist_json="${allowlist_json}],"
+    fi
+
+    cat <<EOF
+{
+    "DnsOverHttpsMode": "off",
+    "BuiltInDnsClientEnabled": false,
+    "QuicAllowed": false,
+    "${private_key}": 1,
+    "BrowserGuestModeEnabled": false,
+    "BrowserAddPersonEnabled": false,
+    "ForceGoogleSafeSearch": true,
+    "ForceYouTubeRestrict": 2,
+    "DownloadRestrictions": ${dl_restriction},
+    "DeveloperToolsAvailability": 2,
+    "ProxyMode": "direct",
+${allowlist_json}
+    "ExtensionInstallBlocklist": ["*"]
+}
+EOF
+}
+
+build_firefox_policy_json() {
+    local ext_entries='            "*": { "installation_mode": "blocked" }'
+    if [ -n "$ALLOWED_EXTENSIONS" ]; then
+        IFS=',' read -r -a ext_arr <<< "$ALLOWED_EXTENSIONS"
+        for ext in "${ext_arr[@]}"; do
+            ext="${ext#"${ext%%[![:space:]]*}"}"
+            ext="${ext%"${ext##*[![:space:]]}"}"
+            [ -z "$ext" ] && continue
+            ext_entries="${ext_entries},
+            \"${ext}\": { \"installation_mode\": \"allowed\" }"
+        done
+    fi
+
+    cat <<EOF
+{
+    "policies": {
+        "DNSOverHTTPS": {
+            "Enabled": false,
+            "Locked": true
+        },
+        "DisablePrivateBrowsing": true,
+        "BlockAboutConfig": true,
+        "ExtensionSettings": {
+${ext_entries}
+        }
+    }
+}
+EOF
+}
+
 apply_nftables() {
-    echo "[*] Configuring nftables..."
-    if [ $DRY_RUN -eq 1 ]; then
-        echo " (Dry-run: skipping nftables apply)"
+    echo "[*] Configuring nftables (exempting loopback and configured upstream DNS IPs)..."
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo " (Dry-run: would write /etc/nftables.conf.tetherguard allowing lo and [${UPSTREAM_DNS_IPS}], blocking external 53/853)"
         return
     fi
-    
+
+    local upstream_rules=""
+    IFS=',' read -r -a ip_arr <<< "$UPSTREAM_DNS_IPS"
+    for ip in "${ip_arr[@]}"; do
+        ip="${ip#"${ip%%[![:space:]]*}"}"
+        ip="${ip%"${ip##*[![:space:]]}"}"
+        [ -z "$ip" ] && continue
+        if [[ "$ip" == *:* ]]; then
+            upstream_rules="${upstream_rules}        ip6 daddr ${ip} accept
+"
+        else
+            upstream_rules="${upstream_rules}        ip daddr ${ip} accept
+"
+        fi
+    done
+
     cat <<EOF > /etc/nftables.conf.tetherguard
 table inet tetherguard {
     chain output {
         type filter hook output priority filter; policy accept;
-        
-        # Allow guard-agent (assuming UID 1000 for simplicity if running as a specific user, 
-        # or root. If running as root, we can't easily match UID. 
-        # Let's match cgroup or simply allow all loopback and block external 53)
+
         oifname "lo" accept
-        
-        # Block outbound 53 and 853 if not going to loopback
+${upstream_rules}
+        # Block direct external DNS / DoT / DoQ (UDP/TCP 53 and 853)
         udp dport 53 drop
         tcp dport 53 drop
         tcp dport 853 drop
+        udp dport 853 drop
     }
 }
 EOF
+    nft delete table inet tetherguard 2>/dev/null || true
     nft -f /etc/nftables.conf.tetherguard || echo "Warning: failed to apply nftables rules. Make sure nftables is installed."
 }
 
 revert_nftables() {
     echo "[*] Reverting nftables..."
-    if [ $DRY_RUN -eq 1 ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
         echo " (Dry-run: skipping nftables revert)"
         return
     fi
@@ -69,50 +189,36 @@ revert_nftables() {
 }
 
 apply_browser_policies() {
-    echo "[*] Applying browser policies (disabling DoH)..."
-    if [ $DRY_RUN -eq 1 ]; then
-        echo " (Dry-run: skipping browser policies)"
+    echo "[*] Applying managed browser policies (Chrome, Chromium, Edge, Firefox)..."
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo " (Dry-run: would write Chrome, Chromium, Edge, and Firefox managed policy files)"
+        build_chromium_policy_json 0
+        build_firefox_policy_json
         return
     fi
-    
-    # Chrome / Chromium
-    mkdir -p /etc/opt/chrome/policies/managed
-    cat <<EOF > /etc/opt/chrome/policies/managed/tetherguard.json
-{
-    "DnsOverHttpsMode": "off"
-}
-EOF
-    mkdir -p /etc/chromium/policies/managed
-    cp /etc/opt/chrome/policies/managed/tetherguard.json /etc/chromium/policies/managed/tetherguard.json
 
-    # Firefox
-    mkdir -p /etc/firefox/policies
-    cat <<EOF > /etc/firefox/policies/policies.json
-{
-    "policies": {
-        "DNSOverHTTPS": {
-            "Enabled": false,
-            "Locked": true
-        }
-    }
-}
-EOF
+    mkdir -p /etc/opt/chrome/policies/managed /etc/chromium/policies/managed /etc/opt/edge/policies/managed /etc/firefox/policies
+    build_chromium_policy_json 0 > /etc/opt/chrome/policies/managed/tetherguard.json
+    cp /etc/opt/chrome/policies/managed/tetherguard.json /etc/chromium/policies/managed/tetherguard.json
+    build_chromium_policy_json 1 > /etc/opt/edge/policies/managed/tetherguard.json
+    build_firefox_policy_json > /etc/firefox/policies/policies.json
 }
 
 revert_browser_policies() {
     echo "[*] Reverting browser policies..."
-    if [ $DRY_RUN -eq 1 ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
         echo " (Dry-run: skipping browser policy revert)"
         return
     fi
     rm -f /etc/opt/chrome/policies/managed/tetherguard.json
     rm -f /etc/chromium/policies/managed/tetherguard.json
+    rm -f /etc/opt/edge/policies/managed/tetherguard.json
     rm -f /etc/firefox/policies/policies.json
 }
 
 apply_systemd_service() {
     echo "[*] Ensuring systemd agent service (tetherguard-agent.service)..."
-    if [ $DRY_RUN -eq 1 ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
         echo " (Dry-run: would ensure /etc/systemd/system/tetherguard-agent.service is enabled)"
         return
     fi
@@ -150,7 +256,7 @@ EOF
 
 revert_systemd_service() {
     echo "[*] Removing systemd agent service..."
-    if [ $DRY_RUN -eq 1 ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
         echo " (Dry-run: skipping systemd service revert)"
         return
     fi
@@ -163,7 +269,40 @@ revert_systemd_service() {
     fi
 }
 
-if [ $REVERT -eq 1 ]; then
+verify_lockdown() {
+    local failures=0
+    for f in \
+        /etc/nftables.conf.tetherguard \
+        /etc/opt/chrome/policies/managed/tetherguard.json \
+        /etc/chromium/policies/managed/tetherguard.json \
+        /etc/opt/edge/policies/managed/tetherguard.json \
+        /etc/firefox/policies/policies.json
+    do
+        if [ -f "$f" ]; then
+            echo "[PASS] $f"
+        else
+            echo "[FAIL] Missing $f"
+            failures=$((failures + 1))
+        fi
+    done
+
+    if command -v nft >/dev/null 2>&1 && nft list table inet tetherguard >/dev/null 2>&1; then
+        echo "[PASS] nftables table inet tetherguard loaded"
+    else
+        echo "[FAIL] nftables table inet tetherguard not loaded"
+        failures=$((failures + 1))
+    fi
+
+    if [ "$failures" -gt 0 ]; then
+        echo "Verification failed with ${failures} issue(s)."
+        exit 1
+    fi
+    echo "All Linux lockdown compliance checks passed."
+}
+
+if [ "$VERIFY" -eq 1 ]; then
+    verify_lockdown
+elif [ "$REVERT" -eq 1 ]; then
     revert_nftables
     revert_browser_policies
     revert_systemd_service

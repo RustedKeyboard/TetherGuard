@@ -2,14 +2,16 @@ use crate::auth::now_unix_epoch;
 use crate::error::ServerError;
 use crate::event_bus::{DomainEventKind, ServerEvent};
 use crate::state::AppState;
-use crate::storage::{str_to_severity, DiscoveredAccountRecord, MachineRecord};
+use crate::storage::{
+    str_to_severity, DiscoveredAccountRecord, MachineRecord, ProfileDailyPool,
+};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use guard_policy::{
-    bind_discovered_account, is_exempt_admin_or_system, normalize_sid, AllowInstallsClaims,
-    BindOutcome, DnsProxyConfig, GuardAgentEvent, GuardServerCommand, HardwareControlsConfig,
-    OutboxEvent, PolicyDocument, ReportedAccount, Severity, SignedAgentUpdate,
-    SignedAllowInstallsToken,
+    bind_discovered_account, evaluate_budget, is_exempt_admin_or_system, normalize_sid,
+    AllowInstallsClaims, BindOutcome, DnsProxyConfig, GuardAgentEvent, GuardServerCommand,
+    HardwareControlsConfig, KidProfile, LocalDate, OutboxEvent, PolicyDocument, ReportedAccount,
+    Severity, SignedAgentUpdate, SignedAllowInstallsToken,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -397,6 +399,36 @@ async fn handle_incoming_tunnel(
                         .send(GuardServerCommand::RulesPush { rules_toml })
                         .await;
                 }
+
+                // Immediately push today's authoritative pooled budget state for profiles bound on this machine.
+                if let Ok((policy, _)) = state.current_policy() {
+                    let today = current_local_date_str();
+                    for prof in &policy.profiles {
+                        let bound_here = prof
+                            .bound_accounts
+                            .iter()
+                            .any(|b| b.machine_id == machine_id)
+                            || state
+                                .store
+                                .list_discovered_accounts(Some(&machine_id), false)
+                                .ok()
+                                .is_some_and(|accts| {
+                                    accts.iter().any(|a| {
+                                        a.bound_profile_id.as_deref()
+                                            == Some(prof.profile_id.as_str())
+                                    })
+                                });
+                        if bound_here {
+                            if let Ok(Some(pool)) =
+                                state.store.get_profile_daily_pool(&prof.profile_id, &today)
+                            {
+                                let sync_cmd =
+                                    build_budget_pool_sync_cmd(&policy, prof, &pool, now);
+                                let _ = cmd_tx.send(sync_cmd).await;
+                            }
+                        }
+                    }
+                }
             }
             GuardAgentEvent::AccountInventory {
                 machine_id,
@@ -432,10 +464,28 @@ async fn handle_incoming_tunnel(
                         let _ = cmd_tx
                             .send(GuardServerCommand::PolicyPush {
                                 revision_id: new_rev,
-                                policy: updated_policy,
+                                policy: updated_policy.clone(),
                                 dns_config: dns_cfg,
                             })
                             .await;
+                        // Immediately follow new auto-bindings with today's authoritative BudgetPoolSync.
+                        let now = now_unix_epoch();
+                        let today = current_local_date_str();
+                        for prof in &updated_policy.profiles {
+                            let bound_here = prof
+                                .bound_accounts
+                                .iter()
+                                .any(|b| b.machine_id == effective_mid);
+                            if bound_here {
+                                if let Ok(Some(pool)) =
+                                    state.store.get_profile_daily_pool(&prof.profile_id, &today)
+                                {
+                                    let sync_cmd =
+                                        build_budget_pool_sync_cmd(&updated_policy, prof, &pool, now);
+                                    let _ = cmd_tx.send(sync_cmd).await;
+                                }
+                            }
+                        }
                     }
                     Ok(None) => {}
                     Err(e) => {
@@ -552,6 +602,77 @@ async fn handle_incoming_tunnel(
                     detail = %detail,
                     "Received GuardAgentEvent::CommandAck"
                 );
+            }
+            GuardAgentEvent::UsageDeltaReport {
+                machine_id,
+                profile_id,
+                os_user_id: _,
+                local_date,
+                delta_used_seconds,
+                app_usage_deltas,
+                report_id,
+            } => {
+                let now = now_unix_epoch();
+                let effective_mid = if machine_id.trim().is_empty() {
+                    bound_machine_id
+                        .clone()
+                        .unwrap_or_else(|| key_rec.device_name.clone())
+                } else {
+                    machine_id
+                };
+                if let Ok((policy, _)) = state.current_policy() {
+                    if let Some(prof) = policy.profile(&profile_id) {
+                        match state.store.apply_usage_delta(
+                            prof,
+                            &local_date,
+                            &report_id,
+                            delta_used_seconds,
+                            &app_usage_deltas,
+                            now,
+                        ) {
+                            Ok((pool, applied_newly)) => {
+                                if applied_newly {
+                                    state.event_bus.publish(ServerEvent::KidTelemetryUpdated {
+                                        machine_id: effective_mid,
+                                        updated_at: now,
+                                    });
+                                }
+                                let sync_cmd =
+                                    build_budget_pool_sync_cmd(&policy, prof, &pool, now);
+                                // Fan out updated pool to all online agents so device-hopping sees the new total immediately.
+                                let targets = crate::actions::resolve_profile_target_machines(
+                                    &state,
+                                    &profile_id,
+                                )
+                                .await;
+                                if targets.is_empty() {
+                                    let _ = cmd_tx.send(sync_cmd).await;
+                                } else {
+                                    let mut sent_to_sender = false;
+                                    for tid in targets {
+                                        if Some(tid.as_str()) == bound_machine_id.as_deref() {
+                                            sent_to_sender = true;
+                                        }
+                                        let _ = state
+                                            .agents
+                                            .send_to_machine(&tid, sync_cmd.clone())
+                                            .await;
+                                    }
+                                    if !sent_to_sender {
+                                        let _ = cmd_tx.send(sync_cmd).await;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    profile_id = %profile_id,
+                                    error = %e,
+                                    "Failed to apply cross-device UsageDeltaReport"
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -994,6 +1115,96 @@ pub async fn broadcast_offline_totp_secret(state: &AppState, secret_base32: Stri
         .agents
         .broadcast(GuardServerCommand::SetOfflineTotpSecret { secret_base32 })
         .await
+}
+
+/// Default server-issued cross-device time lease window (10 minutes).
+pub const POOL_LEASE_SECS: u64 = 600;
+
+/// Format the current calendar date as `YYYY-MM-DD`.
+pub fn current_local_date_str() -> String {
+    let dt = time::OffsetDateTime::now_utc();
+    format!("{:04}-{:02}-{:02}", dt.year(), dt.month() as u8, dt.day())
+}
+
+/// Format a UTC epoch timestamp as `YYYY-MM-DD`.
+pub fn format_utc_date(epoch_secs: u64) -> String {
+    match time::OffsetDateTime::from_unix_timestamp(epoch_secs as i64) {
+        Ok(dt) => format!("{:04}-{:02}-{:02}", dt.year(), dt.month() as u8, dt.day()),
+        Err(_) => "1970-01-01".to_string(),
+    }
+}
+
+/// Construct an authoritative `GuardServerCommand::BudgetPoolSync` from `ProfileDailyPool`.
+pub fn build_budget_pool_sync_cmd(
+    policy: &PolicyDocument,
+    profile: &KidProfile,
+    pool: &ProfileDailyPool,
+    now_epoch: u64,
+) -> GuardServerCommand {
+    let date = LocalDate::parse(&pool.local_date)
+        .unwrap_or_else(|_| LocalDate::parse(&format_utc_date(now_epoch)).expect("valid utc date"));
+    let budget_state = pool.to_budget_state();
+    let eval = evaluate_budget(&policy.defaults, profile, date, &budget_state);
+    let remaining_secs = u64::from(eval.remaining_minutes).saturating_mul(60);
+    let lease_seconds = remaining_secs.min(POOL_LEASE_SECS);
+    GuardServerCommand::BudgetPoolSync {
+        profile_id: pool.profile_id.clone(),
+        local_date: pool.local_date.clone(),
+        pooled_used_seconds: pool.used_seconds,
+        banked_minutes: pool.banked_minutes,
+        chore_bonus_minutes: pool.chore_bonus_minutes,
+        parent_bonus_minutes: pool.parent_bonus_minutes,
+        lease_seconds,
+        lease_expires_at_epoch: now_epoch.saturating_add(POOL_LEASE_SECS),
+        pooled_app_used_seconds: pool.app_used_seconds.clone(),
+    }
+}
+
+/// Credit bonus or chore minutes **once** to the server-authoritative cross-device pool and
+/// broadcast `BudgetPoolSync` to all online machines associated with `profile_id`.
+pub async fn credit_and_sync_pool_bonus(
+    state: &AppState,
+    profile_id: &str,
+    minutes: u32,
+    is_chore: bool,
+    machine_id: Option<&str>,
+) -> Vec<String> {
+    let now = now_unix_epoch();
+    let today = current_local_date_str();
+    if let Ok((policy, _)) = state.current_policy() {
+        if let Some(prof) = policy.profile(profile_id) {
+            if let Ok(pool) =
+                state
+                    .store
+                    .add_profile_bonus_minutes(prof, &today, minutes, is_chore, now)
+            {
+                let sync_cmd = build_budget_pool_sync_cmd(&policy, prof, &pool, now);
+                let mut targets =
+                    crate::actions::resolve_profile_target_machines(state, profile_id).await;
+                if let Some(mid) = machine_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    if !targets.iter().any(|t| t == mid) {
+                        targets.push(mid.to_string());
+                    }
+                }
+                let mut delivered = Vec::new();
+                if targets.is_empty() {
+                    delivered = state.agents.broadcast(sync_cmd).await;
+                } else {
+                    for tid in targets {
+                        if state.agents.send_to_machine(&tid, sync_cmd.clone()).await {
+                            delivered.push(tid);
+                        }
+                    }
+                }
+                state.event_bus.publish(ServerEvent::KidTelemetryUpdated {
+                    machine_id: machine_id.unwrap_or("server-pool").to_string(),
+                    updated_at: now,
+                });
+                return delivered;
+            }
+        }
+    }
+    send_bonus_minutes(state, profile_id, minutes, machine_id).await
 }
 
 pub async fn send_bonus_minutes(

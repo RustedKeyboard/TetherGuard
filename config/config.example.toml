@@ -124,6 +124,8 @@ base_url = "http://192.168.1.2:3000"
 username_env = "TETHERGUARD_AGH_USER"
 password_env = "TETHERGUARD_AGH_PASS"
 sync_interval_secs = 120
+# Mirror live curfew, Homework Mode, and pooled budget exhaustion states to mapped LAN clients
+sync_live_schedules = true
 # Optional per-kid LAN client mappings (IPs, MACs, or CIDRs):
 # [[adapters.adguard_home.client_mappings]]
 # profile_id = "kid_younger"
@@ -137,3 +139,29 @@ provider = "ntfy"
 endpoint = "https://ntfy.example.lan/tetherguard-alerts"
 auth_token_env = "TETHERGUARD_PUSH_TOKEN"
 min_severity = "Medium"
+
+[adapters.router]
+# Optional router/firewall adapter to pause consoles/TVs on curfew or budget exhaustion:
+# "unifi" | "opnsense" | "openwrt"
+enabled = false
+provider = "unifi"
+base_url = "https://192.168.1.1"
+site = "default"
+api_key_env = "TETHERGUARD_ROUTER_API_KEY"
+api_secret_env = "TETHERGUARD_ROUTER_API_SECRET"
+sync_interval_secs = 60
+accept_invalid_certs = false
+# [[adapters.router.device_mappings]]
+# profile_id = "kid_younger"
+# label = "Living Room Switch"
+# mac_addresses = ["aa:bb:cc:dd:ee:01"]
+# rule_uuid = ""
+
+[adapters.ai_triage]
+# Optional local Ollama HTTP triage for High/Critical alerts (topic-only summary; no raw transcripts stored)
+enabled = false
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434"
+model = "llama3.2:3b"
+min_severity = "High"
+timeout_secs = 20

@@ -36,6 +36,8 @@ const WM_HELPER_DRAIN_COMMANDS: u32 = WM_APP + 2;
 const IDM_PARENT_UNLOCK: usize = 1001;
 const IDM_REFRESH_STATUS: usize = 1002;
 const IDM_QUIT_ADMIN: usize = 1003;
+const IDM_REQUEST_BONUS: usize = 1004;
+const IDM_FLAG_WEIRD: usize = 1005;
 const IDM_CHORE_BASE: usize = 2000;
 
 const IDC_TOTP_EDIT: isize = 3001;
@@ -62,6 +64,10 @@ enum UiCommand {
     ShowChoreResult {
         granted: bool,
         reward_minutes: u32,
+        message: String,
+    },
+    ShowRequestResult {
+        ok: bool,
         message: String,
     },
     Shutdown,
@@ -172,6 +178,13 @@ impl HelperUi for Win32HelperUi {
         self.post_command(UiCommand::ShowChoreResult {
             granted,
             reward_minutes,
+            message: message.to_string(),
+        });
+    }
+
+    fn show_request_result(&self, ok: bool, message: &str) {
+        self.post_command(UiCommand::ShowRequestResult {
+            ok,
             message: message.to_string(),
         });
     }
@@ -392,6 +405,15 @@ unsafe fn drain_ui_commands(hwnd: HWND, state: &mut TrayWindowState) {
                 };
                 show_balloon_toast(state, &title, &message, sev);
             }
+            UiCommand::ShowRequestResult { ok, message } => {
+                let title = if ok {
+                    "Request Sent to Parent"
+                } else {
+                    "Request Could Not Be Sent"
+                };
+                let sev = if ok { Severity::Low } else { Severity::Medium };
+                show_balloon_toast(state, title, &message, sev);
+            }
             UiCommand::Shutdown => {
                 Shell_NotifyIconW(NIM_DELETE, &state.nid);
                 DestroyWindow(hwnd);
@@ -453,6 +475,16 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayWindowState) {
         }
     }
 
+    if state.status.profile_id.is_some() {
+        let bonus_label = to_wide_null("Request +30 Min");
+        AppendMenuW(hmenu, MF_STRING, IDM_REQUEST_BONUS, bonus_label.as_ptr());
+
+        let flag_label = to_wide_null("Flag Something Weird");
+        AppendMenuW(hmenu, MF_STRING, IDM_FLAG_WEIRD, flag_label.as_ptr());
+
+        AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+    }
+
     let unlock_label = to_wide_null("Parent Unlock (Offline TOTP)...");
     AppendMenuW(hmenu, MF_STRING, IDM_PARENT_UNLOCK, unlock_label.as_ptr());
 
@@ -488,6 +520,25 @@ unsafe fn handle_menu_command(hwnd: HWND, state: &mut TrayWindowState, cmd_id: u
     }
     if cmd_id == IDM_QUIT_ADMIN && state.status.profile_id.is_none() {
         let _ = state.bridge.action_tx.send(UiAction::Quit);
+        return;
+    }
+    if cmd_id == IDM_REQUEST_BONUS && state.status.profile_id.is_some() {
+        let _ = state
+            .bridge
+            .action_tx
+            .send(UiAction::RequestBonusTime {
+                minutes: 30,
+                reason: "Requested from system tray".to_string(),
+            });
+        return;
+    }
+    if cmd_id == IDM_FLAG_WEIRD && state.status.profile_id.is_some() {
+        let _ = state
+            .bridge
+            .action_tx
+            .send(UiAction::FlagSomethingWeird {
+                note: "Flagged from system tray".to_string(),
+            });
         return;
     }
     if cmd_id == IDM_PARENT_UNLOCK {

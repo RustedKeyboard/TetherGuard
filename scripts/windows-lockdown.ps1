@@ -62,6 +62,10 @@ param(
 
     [string[]]$KidAccounts = @(),
 
+    [string[]]$AllowedExtensionIds = @(),
+
+    [switch]$MachineWideBrowserPolicies,
+
     [switch]$AllowLanDns,
 
     [switch]$BlockAllDownloads,
@@ -343,15 +347,75 @@ function Test-KidAccountRoles {
 
 <#
 .SYNOPSIS
+    Resolves verified non-admin kid account names to their immutable Windows SIDs (`S-1-5-21-...`).
+    Strictly excludes Windows Administrators (`S-1-5-32-544`) and built-in system SIDs.
+#>
+function Resolve-KidAccountSids {
+    param(
+        [string[]]$KidAccountNames = @(),
+        [hashtable]$MockSidMap = $null
+    )
+
+    $sids = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $KidAccountNames -or $KidAccountNames.Count -eq 0) {
+        return ,$sids.ToArray()
+    }
+
+    foreach ($k in $KidAccountNames) {
+        if ([string]::IsNullOrWhiteSpace($k)) { continue }
+        $leaf = $k.Trim()
+        if ($leaf.Contains('\')) {
+            $leaf = $leaf.Split('\')[-1]
+        }
+        $resolved = $null
+        if ($null -ne $MockSidMap) {
+            foreach ($mk in $MockSidMap.Keys) {
+                if ($mk.ToLowerInvariant() -eq $leaf.ToLowerInvariant()) {
+                    $resolved = "$($MockSidMap[$mk])".Trim()
+                    break
+                }
+            }
+        } else {
+            $WhatIfPreference = $false
+            try {
+                $localUser = Get-LocalUser -Name $leaf -ErrorAction Stop
+                if ($localUser -and $localUser.SID) {
+                    $resolved = $localUser.SID.Value
+                }
+            } catch {
+                try {
+                    $nt = New-Object System.Security.Principal.NTAccount($leaf)
+                    $resolved = $nt.Translate([System.Security.Principal.SecurityIdentifier]).Value
+                } catch {
+                    $resolved = $null
+                }
+            }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($resolved) -and $resolved -like 'S-1-5-21-*' -and -not ($resolved -like '*-500') -and -not ($resolved -like '*-501')) {
+            if (-not $sids.Contains($resolved)) {
+                $sids.Add($resolved)
+            }
+        }
+    }
+    return ,$sids.ToArray()
+}
+
+<#
+.SYNOPSIS
     Returns the declarative list of registry policy entries enforced by TetherGuard hardening.
     Every entry preserves Administrator access while blocking Standard User bypass vectors.
+    When -KidSids is supplied (without -MachineWideBrowserPolicies), browser policies are scoped
+    strictly per-SID under Registry::HKEY_USERS\<SID>\SOFTWARE\Policies\... so Administrators are unaffected.
 #>
 function Get-LockdownRegistrySpec {
     param(
         [switch]$BlockAllDownloads,
         [switch]$AutoDenyStandardUserUac,
         [switch]$SkipBrowserPolicies,
-        [switch]$SkipAccountHardening
+        [switch]$SkipAccountHardening,
+        [string[]]$KidSids = @(),
+        [string[]]$AllowedExtensionIds = @(),
+        [switch]$MachineWideBrowserPolicies
     )
 
     $entries = New-Object System.Collections.Generic.List[object]
@@ -403,42 +467,74 @@ function Get-LockdownRegistrySpec {
     }
 
     # 4. Approved Browser Enterprise Policies (Edge, Chrome, and Firefox)
+    #    When non-admin kid SIDs are provided (default), apply per-SID under HKEY_USERS\<SID> so
+    #    Windows Administrator accounts (S-1-5-32-544) retain unrestricted browsers.
     if (-not $SkipBrowserPolicies) {
         $dlRestriction = if ($BlockAllDownloads) { 3 } else { 1 }
+        $cleanAllowedExts = @($AllowedExtensionIds | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim() })
 
-        $edgeKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
-        Add-Spec 'Edge' $edgeKey 'DnsOverHttpsMode' 'String' 'off' $true
-        Add-Spec 'Edge' $edgeKey 'BuiltInDnsClientEnabled' 'DWord' 0 $true
-        Add-Spec 'Edge' $edgeKey 'QuicAllowed' 'DWord' 0 $true
-        Add-Spec 'Edge' $edgeKey 'InPrivateModeAvailability' 'DWord' 1 $true
-        Add-Spec 'Edge' $edgeKey 'BrowserGuestModeEnabled' 'DWord' 0 $true
-        Add-Spec 'Edge' $edgeKey 'BrowserAddPersonEnabled' 'DWord' 0 $true
-        Add-Spec 'Edge' $edgeKey 'ForceGoogleSafeSearch' 'DWord' 1 $true
-        Add-Spec 'Edge' $edgeKey 'ForceYouTubeRestrict' 'DWord' 2 $true
-        Add-Spec 'Edge' $edgeKey 'DownloadRestrictions' 'DWord' $dlRestriction $true
-        Add-Spec 'Edge' $edgeKey 'DeveloperToolsAvailability' 'DWord' 2 $true
-        Add-Spec 'Edge' $edgeKey 'ProxyMode' 'String' 'direct' $true
-        Add-Spec 'Edge' "$edgeKey\ExtensionInstallBlocklist" '1' 'String' '*' $true
+        $policyRoots = New-Object System.Collections.Generic.List[string]
+        if (-not $MachineWideBrowserPolicies -and $null -ne $KidSids -and $KidSids.Count -gt 0) {
+            foreach ($sid in $KidSids) {
+                $trimmedSid = "$sid".Trim()
+                if ($trimmedSid -like 'S-1-5-21-*') {
+                    $policyRoots.Add("Registry::HKEY_USERS\$trimmedSid\SOFTWARE\Policies")
+                }
+            }
+        }
+        if ($policyRoots.Count -eq 0) {
+            $policyRoots.Add('HKLM:\SOFTWARE\Policies')
+        }
 
-        $chromeKey = 'HKLM:\SOFTWARE\Policies\Google\Chrome'
-        Add-Spec 'Chrome' $chromeKey 'DnsOverHttpsMode' 'String' 'off' $true
-        Add-Spec 'Chrome' $chromeKey 'BuiltInDnsClientEnabled' 'DWord' 0 $true
-        Add-Spec 'Chrome' $chromeKey 'QuicAllowed' 'DWord' 0 $true
-        Add-Spec 'Chrome' $chromeKey 'IncognitoModeAvailability' 'DWord' 1 $true
-        Add-Spec 'Chrome' $chromeKey 'BrowserGuestModeEnabled' 'DWord' 0 $true
-        Add-Spec 'Chrome' $chromeKey 'BrowserAddPersonEnabled' 'DWord' 0 $true
-        Add-Spec 'Chrome' $chromeKey 'ForceGoogleSafeSearch' 'DWord' 1 $true
-        Add-Spec 'Chrome' $chromeKey 'ForceYouTubeRestrict' 'DWord' 2 $true
-        Add-Spec 'Chrome' $chromeKey 'DownloadRestrictions' 'DWord' $dlRestriction $true
-        Add-Spec 'Chrome' $chromeKey 'DeveloperToolsAvailability' 'DWord' 2 $true
-        Add-Spec 'Chrome' $chromeKey 'ProxyMode' 'String' 'direct' $true
-        Add-Spec 'Chrome' "$chromeKey\ExtensionInstallBlocklist" '1' 'String' '*' $true
+        # Build Firefox ExtensionSettings JSON (block all except explicitly allowed extension IDs).
+        $ffExtObj = [ordered]@{ '*' = [ordered]@{ installation_mode = 'blocked' } }
+        foreach ($extId in $cleanAllowedExts) {
+            $ffExtObj[$extId] = [ordered]@{ installation_mode = 'allowed' }
+        }
+        $ffExtJson = ($ffExtObj | ConvertTo-Json -Compress)
 
-        $firefoxKey = 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox'
-        Add-Spec 'Firefox' "$firefoxKey\DNSOverHTTPS" 'Enabled' 'DWord' 0 $true
-        Add-Spec 'Firefox' "$firefoxKey\DNSOverHTTPS" 'Locked' 'DWord' 1 $true
-        Add-Spec 'Firefox' $firefoxKey 'DisablePrivateBrowsing' 'DWord' 1 $true
-        Add-Spec 'Firefox' $firefoxKey 'BlockAboutConfig' 'DWord' 1 $true
+        foreach ($root in $policyRoots) {
+            $edgeKey = "$root\Microsoft\Edge"
+            Add-Spec 'Edge' $edgeKey 'DnsOverHttpsMode' 'String' 'off' $true
+            Add-Spec 'Edge' $edgeKey 'BuiltInDnsClientEnabled' 'DWord' 0 $true
+            Add-Spec 'Edge' $edgeKey 'QuicAllowed' 'DWord' 0 $true
+            Add-Spec 'Edge' $edgeKey 'InPrivateModeAvailability' 'DWord' 1 $true
+            Add-Spec 'Edge' $edgeKey 'BrowserGuestModeEnabled' 'DWord' 0 $true
+            Add-Spec 'Edge' $edgeKey 'BrowserAddPersonEnabled' 'DWord' 0 $true
+            Add-Spec 'Edge' $edgeKey 'ForceGoogleSafeSearch' 'DWord' 1 $true
+            Add-Spec 'Edge' $edgeKey 'ForceYouTubeRestrict' 'DWord' 2 $true
+            Add-Spec 'Edge' $edgeKey 'DownloadRestrictions' 'DWord' $dlRestriction $true
+            Add-Spec 'Edge' $edgeKey 'DeveloperToolsAvailability' 'DWord' 2 $true
+            Add-Spec 'Edge' $edgeKey 'ProxyMode' 'String' 'direct' $true
+            Add-Spec 'Edge' "$edgeKey\ExtensionInstallBlocklist" '1' 'String' '*' $true
+            for ($i = 0; $i -lt $cleanAllowedExts.Count; $i++) {
+                Add-Spec 'Edge' "$edgeKey\ExtensionInstallAllowlist" "$($i + 1)" 'String' $cleanAllowedExts[$i] $true
+            }
+
+            $chromeKey = "$root\Google\Chrome"
+            Add-Spec 'Chrome' $chromeKey 'DnsOverHttpsMode' 'String' 'off' $true
+            Add-Spec 'Chrome' $chromeKey 'BuiltInDnsClientEnabled' 'DWord' 0 $true
+            Add-Spec 'Chrome' $chromeKey 'QuicAllowed' 'DWord' 0 $true
+            Add-Spec 'Chrome' $chromeKey 'IncognitoModeAvailability' 'DWord' 1 $true
+            Add-Spec 'Chrome' $chromeKey 'BrowserGuestModeEnabled' 'DWord' 0 $true
+            Add-Spec 'Chrome' $chromeKey 'BrowserAddPersonEnabled' 'DWord' 0 $true
+            Add-Spec 'Chrome' $chromeKey 'ForceGoogleSafeSearch' 'DWord' 1 $true
+            Add-Spec 'Chrome' $chromeKey 'ForceYouTubeRestrict' 'DWord' 2 $true
+            Add-Spec 'Chrome' $chromeKey 'DownloadRestrictions' 'DWord' $dlRestriction $true
+            Add-Spec 'Chrome' $chromeKey 'DeveloperToolsAvailability' 'DWord' 2 $true
+            Add-Spec 'Chrome' $chromeKey 'ProxyMode' 'String' 'direct' $true
+            Add-Spec 'Chrome' "$chromeKey\ExtensionInstallBlocklist" '1' 'String' '*' $true
+            for ($i = 0; $i -lt $cleanAllowedExts.Count; $i++) {
+                Add-Spec 'Chrome' "$chromeKey\ExtensionInstallAllowlist" "$($i + 1)" 'String' $cleanAllowedExts[$i] $true
+            }
+
+            $firefoxKey = "$root\Mozilla\Firefox"
+            Add-Spec 'Firefox' "$firefoxKey\DNSOverHTTPS" 'Enabled' 'DWord' 0 $true
+            Add-Spec 'Firefox' "$firefoxKey\DNSOverHTTPS" 'Locked' 'DWord' 1 $true
+            Add-Spec 'Firefox' $firefoxKey 'DisablePrivateBrowsing' 'DWord' 1 $true
+            Add-Spec 'Firefox' $firefoxKey 'BlockAboutConfig' 'DWord' 1 $true
+            Add-Spec 'Firefox' $firefoxKey 'ExtensionSettings' 'String' $ffExtJson $true
+        }
     }
 
     return ,$entries.ToArray()
@@ -1002,19 +1098,81 @@ $resolvedHelperPath = if ([string]::IsNullOrWhiteSpace($HelperBinaryPath)) {
 }
 $backupPath = Join-Path $DataDir 'lockdown-backup.json'
 
+function Mount-OfflineKidUserHives {
+    param([string[]]$KidSids = @())
+
+    $loaded = New-Object System.Collections.Generic.List[string]
+    if ($WhatIfPreference -or $null -eq $KidSids -or $KidSids.Count -eq 0) {
+        return ,$loaded.ToArray()
+    }
+    foreach ($sid in $KidSids) {
+        $hiveKey = "Registry::HKEY_USERS\$sid"
+        if (Test-Path -LiteralPath $hiveKey) {
+            continue
+        }
+        $profileReg = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid"
+        if (Test-Path -LiteralPath $profileReg) {
+            try {
+                $profPath = (Get-ItemProperty -LiteralPath $profileReg -Name 'ProfileImagePath' -ErrorAction Stop).ProfileImagePath
+                $ntuser = Join-Path $profPath 'NTUSER.DAT'
+                if (Test-Path -LiteralPath $ntuser) {
+                    $proc = Start-Process -FilePath 'reg.exe' -ArgumentList @('load', "HKU\$sid", $ntuser) -Wait -PassThru -NoNewWindow
+                    if ($proc.ExitCode -eq 0) {
+                        $loaded.Add($sid)
+                    }
+                }
+            } catch {
+                Write-Warning "Could not load offline hive for SID ${sid}: $($_.Exception.Message)"
+            }
+        }
+    }
+    return ,$loaded.ToArray()
+}
+
+function Dismount-OfflineKidUserHives {
+    param([string[]]$LoadedSids = @())
+
+    if ($null -eq $LoadedSids -or $LoadedSids.Count -eq 0) {
+        return
+    }
+    [gc]::Collect()
+    [gc]::WaitForPendingFinalizers()
+    foreach ($sid in $LoadedSids) {
+        try {
+            $null = Start-Process -FilePath 'reg.exe' -ArgumentList @('unload', "HKU\$sid") -Wait -PassThru -NoNewWindow
+        } catch {
+            Write-Warning "Could not unload offline hive for SID ${sid}: $($_.Exception.Message)"
+        }
+    }
+}
+
+$resolvedKidSids = if (-not $MachineWideBrowserPolicies -and $KidAccounts.Count -gt 0) {
+    Resolve-KidAccountSids -KidAccountNames $KidAccounts
+} else {
+    @()
+}
+
 $registrySpecs = Get-LockdownRegistrySpec `
     -BlockAllDownloads:$BlockAllDownloads `
     -AutoDenyStandardUserUac:$AutoDenyStandardUserUac `
     -SkipBrowserPolicies:$SkipBrowserPolicies `
-    -SkipAccountHardening:$SkipAccountHardening
+    -SkipAccountHardening:$SkipAccountHardening `
+    -KidSids $resolvedKidSids `
+    -AllowedExtensionIds $AllowedExtensionIds `
+    -MachineWideBrowserPolicies:$MachineWideBrowserPolicies
 
 if ($effectiveMode -eq 'Verify') {
-    $report = Invoke-VerifyCompliance `
-        -Specs $registrySpecs `
-        -SvcName $ServiceName `
-        -KidAccountNames $KidAccounts `
-        -SkipFirewallCheck:$SkipFirewall `
-        -SkipAccountCheck:$SkipAccountHardening
+    $tempMounted = Mount-OfflineKidUserHives -KidSids $resolvedKidSids
+    try {
+        $report = Invoke-VerifyCompliance `
+            -Specs $registrySpecs `
+            -SvcName $ServiceName `
+            -KidAccountNames $KidAccounts `
+            -SkipFirewallCheck:$SkipFirewall `
+            -SkipAccountCheck:$SkipAccountHardening
+    } finally {
+        Dismount-OfflineKidUserHives -LoadedSids $tempMounted
+    }
     $passedCount = @($report | Where-Object { $_.Passed }).Count
     $totalCount = $report.Count
     Write-Output "TetherGuard Lockdown Compliance: $passedCount / $totalCount checks passed."
@@ -1031,21 +1189,26 @@ if (-not $WhatIfPreference -and -not (Test-IsAdministrator)) {
 }
 
 if ($effectiveMode -eq 'Apply') {
-    if (-not $WhatIfPreference) {
-        $savedNew = Save-LockdownBackup -BackupPath $backupPath -RegistrySpecs $registrySpecs
-        if ($savedNew) {
-            Write-Verbose "Saved pre-hardening baseline snapshot to '$backupPath'."
-        } else {
-            Write-Verbose "Existing baseline snapshot preserved at '$backupPath'."
-        }
-    } else {
-        Write-Output "[WHATIF] Would preserve or save baseline snapshot at '$backupPath'."
-    }
-
-    Invoke-ApplyRegistrySpecs -Specs $registrySpecs
-
     if (-not $SkipAccountHardening) {
         Invoke-ApplyAccountHardening -KidAccountNames $KidAccounts
+    }
+
+    $tempMounted = Mount-OfflineKidUserHives -KidSids $resolvedKidSids
+    try {
+        if (-not $WhatIfPreference) {
+            $savedNew = Save-LockdownBackup -BackupPath $backupPath -RegistrySpecs $registrySpecs
+            if ($savedNew) {
+                Write-Verbose "Saved pre-hardening baseline snapshot to '$backupPath'."
+            } else {
+                Write-Verbose "Existing baseline snapshot preserved at '$backupPath'."
+            }
+        } else {
+            Write-Output "[WHATIF] Would preserve or save baseline snapshot at '$backupPath'."
+        }
+
+        Invoke-ApplyRegistrySpecs -Specs $registrySpecs
+    } finally {
+        Dismount-OfflineKidUserHives -LoadedSids $tempMounted
     }
 
     if (-not $SkipFirewall) {
@@ -1068,7 +1231,12 @@ if ($effectiveMode -eq 'Apply') {
 
     Write-Output "TetherGuard Windows hardening ($effectiveMode) completed."
 } elseif ($effectiveMode -eq 'Revert') {
-    Invoke-RevertRegistrySpecs -BackupPath $backupPath -Specs $registrySpecs
+    $tempMounted = Mount-OfflineKidUserHives -KidSids $resolvedKidSids
+    try {
+        Invoke-RevertRegistrySpecs -BackupPath $backupPath -Specs $registrySpecs
+    } finally {
+        Dismount-OfflineKidUserHives -LoadedSids $tempMounted
+    }
 
     if (-not $SkipFirewall) {
         Invoke-RevertFirewallRules

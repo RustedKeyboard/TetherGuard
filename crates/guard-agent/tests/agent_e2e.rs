@@ -394,6 +394,7 @@ fn enforcement_loop_safety_invariants_install_blocker_trust_mode_rollback_and_cl
                 owner_sid: Some(admin_acct.sid.clone()),
                 exe_path: r"C:\Program Files\Brave\brave.exe".to_string(),
                 is_removable_drive: false,
+                ..Default::default()
             },
             RunningProcess {
                 pid: 1002,
@@ -401,6 +402,7 @@ fn enforcement_loop_safety_invariants_install_blocker_trust_mode_rollback_and_cl
                 owner_sid: Some(admin_acct.sid.clone()),
                 exe_path: r"C:\Users\ParentAdmin\Downloads\setup.exe".to_string(),
                 is_removable_drive: false,
+                ..Default::default()
             },
             // Self-protection binaries — MUST NEVER be terminated even inside kid session!
             RunningProcess {
@@ -409,6 +411,7 @@ fn enforcement_loop_safety_invariants_install_blocker_trust_mode_rollback_and_cl
                 owner_sid: Some(kid1_acct.sid.clone()),
                 exe_path: r"C:\ProgramData\TetherGuard\guard-agent.exe".to_string(),
                 is_removable_drive: false,
+                ..Default::default()
             },
             RunningProcess {
                 pid: 2001,
@@ -416,6 +419,7 @@ fn enforcement_loop_safety_invariants_install_blocker_trust_mode_rollback_and_cl
                 owner_sid: Some(kid1_acct.sid.clone()),
                 exe_path: r"C:\ProgramData\TetherGuard\guard-helper.exe".to_string(),
                 is_removable_drive: false,
+                ..Default::default()
             },
             // Kid 1 violations: unapproved browser, off-window Roblox (Mon 12:00), unsigned Downloads installer.
             RunningProcess {
@@ -424,6 +428,7 @@ fn enforcement_loop_safety_invariants_install_blocker_trust_mode_rollback_and_cl
                 owner_sid: Some(kid1_acct.sid.clone()),
                 exe_path: r"C:\Program Files\Brave\brave.exe".to_string(),
                 is_removable_drive: false,
+                ..Default::default()
             },
             RunningProcess {
                 pid: 2003,
@@ -431,6 +436,7 @@ fn enforcement_loop_safety_invariants_install_blocker_trust_mode_rollback_and_cl
                 owner_sid: Some(kid1_acct.sid.clone()),
                 exe_path: r"C:\Users\kid1\AppData\Local\Roblox\Versions\version-1\RobloxPlayerBeta.exe".to_string(),
                 is_removable_drive: false,
+                ..Default::default()
             },
             RunningProcess {
                 pid: 2004,
@@ -438,6 +444,7 @@ fn enforcement_loop_safety_invariants_install_blocker_trust_mode_rollback_and_cl
                 owner_sid: Some(kid1_acct.sid.clone()),
                 exe_path: r"C:\Users\kid1\Downloads\free_robux_setup.exe".to_string(),
                 is_removable_drive: false,
+                ..Default::default()
             },
             // Kid 2 (trust_mode: true): PowerShell (hard blocked!) + Steam game (soft-warned when budget=0).
             RunningProcess {
@@ -446,6 +453,7 @@ fn enforcement_loop_safety_invariants_install_blocker_trust_mode_rollback_and_cl
                 owner_sid: Some(kid2_acct.sid.clone()),
                 exe_path: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_string(),
                 is_removable_drive: false,
+                ..Default::default()
             },
             RunningProcess {
                 pid: 3002,
@@ -453,6 +461,7 @@ fn enforcement_loop_safety_invariants_install_blocker_trust_mode_rollback_and_cl
                 owner_sid: Some(kid2_acct.sid.clone()),
                 exe_path: r"C:\Program Files (x86)\Steam\steamapps\common\Portal\portal.exe".to_string(),
                 is_removable_drive: false,
+                ..Default::default()
             },
         ];
         st.file_hashes.insert(
@@ -561,6 +570,7 @@ fn enforcement_loop_safety_invariants_install_blocker_trust_mode_rollback_and_cl
             owner_sid: Some(kid1_acct.sid.clone()),
             exe_path: r"C:\Users\kid1\Downloads\free_robux_setup.exe".to_string(),
             is_removable_drive: false,
+            ..Default::default()
         });
 
     let report2 = engine
@@ -892,6 +902,7 @@ fn renamed_binaries_cannot_bypass_install_blocker_app_rules_or_keyword_scan() {
                 owner_sid: Some(kid1_acct.sid.clone()),
                 exe_path: r"C:\Users\kid1\Downloads\guard-helper.exe".to_string(),
                 is_removable_drive: false,
+                ..Default::default()
             },
             RunningProcess {
                 pid: 4002,
@@ -899,6 +910,7 @@ fn renamed_binaries_cannot_bypass_install_blocker_app_rules_or_keyword_scan() {
                 owner_sid: Some(kid1_acct.sid.clone()),
                 exe_path: r"C:\Users\kid1\Downloads\guard-agent.exe".to_string(),
                 is_removable_drive: false,
+                ..Default::default()
             },
             RunningProcess {
                 pid: 4003,
@@ -906,6 +918,7 @@ fn renamed_binaries_cannot_bypass_install_blocker_app_rules_or_keyword_scan() {
                 owner_sid: Some(kid1_acct.sid.clone()),
                 exe_path: r"C:\Users\kid1\Downloads\tether-agent.exe".to_string(),
                 is_removable_drive: false,
+                ..Default::default()
             },
             RunningProcess {
                 pid: 4004,
@@ -913,6 +926,7 @@ fn renamed_binaries_cannot_bypass_install_blocker_app_rules_or_keyword_scan() {
                 owner_sid: Some(kid1_acct.sid.clone()),
                 exe_path: r"E:\guard-helper.exe".to_string(),
                 is_removable_drive: true,
+                ..Default::default()
             },
             // Renamed executable on Desktop during Homework Mode -> MUST be blocked by app rules.
             RunningProcess {
@@ -921,6 +935,7 @@ fn renamed_binaries_cannot_bypass_install_blocker_app_rules_or_keyword_scan() {
                 owner_sid: Some(kid1_acct.sid.clone()),
                 exe_path: r"C:\Users\kid1\Desktop\guard-helper.exe".to_string(),
                 is_removable_drive: false,
+                ..Default::default()
             },
             // Renamed executable with VPN keyword in path -> MUST be scanned by RuleSource::Process.
             RunningProcess {
@@ -929,6 +944,7 @@ fn renamed_binaries_cannot_bypass_install_blocker_app_rules_or_keyword_scan() {
                 owner_sid: Some(kid1_acct.sid.clone()),
                 exe_path: r"C:\Users\kid1\Desktop\psiphon\guard-helper.exe".to_string(),
                 is_removable_drive: false,
+                ..Default::default()
             },
             // Legitimate self-protection binaries in Program Files / ProgramData -> MUST remain untouched.
             RunningProcess {
@@ -937,6 +953,7 @@ fn renamed_binaries_cannot_bypass_install_blocker_app_rules_or_keyword_scan() {
                 owner_sid: Some(kid1_acct.sid.clone()),
                 exe_path: r"C:\Program Files\TetherGuard\guard-agent.exe".to_string(),
                 is_removable_drive: false,
+                ..Default::default()
             },
             RunningProcess {
                 pid: 5002,
@@ -944,6 +961,7 @@ fn renamed_binaries_cannot_bypass_install_blocker_app_rules_or_keyword_scan() {
                 owner_sid: Some(kid1_acct.sid.clone()),
                 exe_path: r"C:\ProgramData\TetherGuard\guard-agent.exe".to_string(),
                 is_removable_drive: false,
+                ..Default::default()
             },
             // SYSTEM-owned tether-agent process inside kid's session_id -> MUST remain untouched.
             RunningProcess {
@@ -952,6 +970,7 @@ fn renamed_binaries_cannot_bypass_install_blocker_app_rules_or_keyword_scan() {
                 owner_sid: Some("S-1-5-18".to_string()),
                 exe_path: r"C:\ProgramData\Tether\agents\abc123\tether-agent.exe".to_string(),
                 is_removable_drive: false,
+                ..Default::default()
             },
         ];
     }
@@ -966,16 +985,38 @@ fn renamed_binaries_cannot_bypass_install_blocker_app_rules_or_keyword_scan() {
         .run_enforcement_tick(hw_dt, now_epoch, 5)
         .expect("run enforcement tick during homework mode");
 
-    for pid in [4001, 4002, 4003, 4004, 4005, 4006] {
+    // Install-blocker targets terminate immediately; Homework Mode targets receive graceful close first.
+    for pid in [4001, 4002, 4003, 4004] {
         assert!(
             report.terminated_pids.contains(&pid),
-            "Renamed binary PID {} MUST be terminated",
+            "Renamed installer binary PID {} MUST be terminated immediately",
+            pid
+        );
+    }
+    for pid in [4005, 4006] {
+        assert!(
+            report.graceful_closed_pids.contains(&pid),
+            "Homework Mode blocked PID {} MUST receive graceful close first",
+            pid
+        );
+    }
+
+    // After the 15s graceful_close_secs window expires, Homework Mode targets escalate to hard terminate.
+    let report_after_grace = engine
+        .run_enforcement_tick(hw_dt, now_epoch + 20, 5)
+        .expect("run enforcement tick after grace window");
+    for pid in [4005, 4006] {
+        assert!(
+            report_after_grace.terminated_pids.contains(&pid),
+            "Renamed Homework Mode binary PID {} MUST be terminated after grace period",
             pid
         );
     }
     for pid in [5001, 5002, 5003] {
         assert!(
-            !report.terminated_pids.contains(&pid),
+            !report.terminated_pids.contains(&pid)
+                && !report.graceful_closed_pids.contains(&pid)
+                && !report_after_grace.terminated_pids.contains(&pid),
             "Legitimate/SYSTEM PID {} MUST NOT be terminated",
             pid
         );
@@ -1003,4 +1044,533 @@ fn renamed_binaries_cannot_bypass_install_blocker_app_rules_or_keyword_scan() {
             && e.payload_json["rule_id"] == "evasion_vpn_proxy"),
         "Expected Process keyword Alert event for PID 4006"
     );
+}
+
+#[test]
+fn phase12_soft_landing_curfew_toasts_graceful_close_background_usage_pool_sync_and_snapshot_toast() {
+    let mut policy = load_example_policy();
+    // Ensure Roblox has `count_in_background: false` and 45m daily cap in kid_younger.
+    let younger = policy.profile_mut("kid_younger").unwrap();
+    for app in &mut younger.app_rules.budgeted {
+        if app.name == "Roblox" {
+            app.count_in_background = false;
+            app.daily_cap_minutes = Some(45);
+        }
+    }
+    let rules = load_example_rules();
+
+    let mut cfg = AgentConfig::default();
+    cfg.machine_id = "KIDS-PC-01".to_string();
+
+    let store = AgentStore::open_in_memory(test_master_key()).expect("in-memory sqlite");
+    let mock_platform = Arc::new(MockHostPlatform::new());
+    let dns_state = Arc::new(RwLock::new(
+        DnsRuntimeState::new(
+            policy.clone(),
+            Some(&rules),
+            cfg.self_protection_scope(),
+            DnsSinkholeMode::ZeroIp,
+        )
+        .unwrap(),
+    ));
+
+    let mut engine = EnforcementEngine::new(
+        cfg,
+        store,
+        Arc::clone(&mock_platform) as Arc<dyn HostPlatform>,
+        policy,
+        Some(rules),
+        dns_state,
+    )
+    .expect("build enforcement engine");
+
+    let kid1_acct = make_account("S-1-5-21-100-200-300-1005", "kid1", false);
+    let mon_date = LocalDate::new(2026, 12, 7).unwrap();
+    let date_str = mon_date.to_string();
+    {
+        let mut st = mock_platform.state.lock().unwrap();
+        st.local_accounts = vec![kid1_acct.clone()];
+        st.active_sessions = vec![ActiveSession {
+            session_id: 2,
+            account: kid1_acct.clone(),
+            is_console_active: true,
+            is_locked: false,
+        }];
+        st.processes = vec![
+            RunningProcess {
+                pid: 6001,
+                session_id: 2,
+                owner_sid: Some(kid1_acct.sid.clone()),
+                exe_path: r"C:\Users\kid1\AppData\Local\Roblox\Versions\v1\RobloxPlayerBeta.exe"
+                    .to_string(),
+                is_removable_drive: false,
+                ..Default::default()
+            },
+            RunningProcess {
+                pid: 6002,
+                session_id: 2,
+                owner_sid: Some(kid1_acct.sid.clone()),
+                exe_path: r"C:\Windows\System32\notepad.exe".to_string(),
+                is_removable_drive: false,
+                ..Default::default()
+            },
+        ];
+    }
+
+    // 1. count_in_background: false -> when foreground app is notepad.exe, Roblox usage MUST NOT accrue.
+    let peer = VerifiedIpcPeer {
+        pid: 7000,
+        session_id: 2,
+        user_sid: kid1_acct.sid.clone(),
+        group_sids: vec!["S-1-5-32-545".to_string()],
+    };
+    let active_time = LocalDateTime::new(mon_date, LocalTime::new(17, 15).unwrap());
+    let base_epoch = 1_765_127_700u64;
+    engine
+        .handle_helper_message(
+            peer.clone(),
+            HelperToAgent::ActivityReport {
+                active_window_title: "Homework - Notepad".to_string(),
+                active_process_name: "notepad.exe".to_string(),
+                idle_secs: 0,
+                audio_playing: false,
+            },
+            active_time,
+            base_epoch,
+        )
+        .unwrap();
+
+    engine
+        .run_enforcement_tick(active_time, base_epoch, 60)
+        .expect("tick with notepad foreground");
+    assert_eq!(
+        engine
+            .store()
+            .get_app_usage_minutes(&kid1_acct.sid, &date_str, "Roblox")
+            .unwrap(),
+        0,
+        "Background Roblox must not accrue app time when count_in_background is false"
+    );
+
+    // Switch foreground to RobloxPlayerBeta.exe -> 120s tick accrues 2 minutes + pending pool delta!
+    engine
+        .handle_helper_message(
+            peer.clone(),
+            HelperToAgent::ActivityReport {
+                active_window_title: "Roblox".to_string(),
+                active_process_name: "RobloxPlayerBeta.exe".to_string(),
+                idle_secs: 0,
+                audio_playing: true,
+            },
+            active_time,
+            base_epoch + 60,
+        )
+        .unwrap();
+    engine
+        .run_enforcement_tick(active_time, base_epoch + 60, 120)
+        .expect("tick with roblox foreground");
+    assert_eq!(
+        engine
+            .store()
+            .get_app_usage_minutes(&kid1_acct.sid, &date_str, "Roblox")
+            .unwrap(),
+        2,
+        "Foreground Roblox must accrue app usage"
+    );
+
+    // Verify drain_usage_delta_reports returns pending UsageDeltaReport with active + app deltas.
+    let deltas = engine
+        .drain_usage_delta_reports()
+        .expect("drain deltas");
+    assert_eq!(deltas.len(), 1);
+    match &deltas[0] {
+        guard_policy::GuardAgentEvent::UsageDeltaReport {
+            profile_id,
+            local_date,
+            delta_used_seconds,
+            app_usage_deltas,
+            ..
+        } => {
+            assert_eq!(profile_id, "kid_younger");
+            assert_eq!(local_date, &date_str);
+            assert_eq!(*delta_used_seconds, 180);
+            assert_eq!(app_usage_deltas.get("Roblox").copied(), Some(120));
+        }
+        other => panic!("Expected UsageDeltaReport, got {:?}", other),
+    }
+
+    // 2. Per-app cap soft landing: push BudgetPoolSync showing 45m (2700s) Roblox usage ->
+    //    first tick sends graceful_close (`request_graceful_close`), NOT terminate_process;
+    //    tick during grace window still waits; tick after 15s escalates to terminate_process.
+    let mut pooled_apps = std::collections::BTreeMap::new();
+    pooled_apps.insert("Roblox".to_string(), 45 * 60);
+    dispatch_server_command(
+        &mut engine,
+        GuardServerCommand::BudgetPoolSync {
+            profile_id: "kid_younger".to_string(),
+            local_date: date_str.clone(),
+            pooled_used_seconds: 45 * 60,
+            banked_minutes: 0,
+            chore_bonus_minutes: 0,
+            parent_bonus_minutes: 0,
+            lease_seconds: 600,
+            lease_expires_at_epoch: base_epoch + 700,
+            pooled_app_used_seconds: pooled_apps,
+        },
+        active_time,
+        base_epoch + 100,
+    )
+    .expect("apply budget pool sync");
+
+    let cap_tick1 = engine
+        .run_enforcement_tick(active_time, base_epoch + 105, 5)
+        .expect("cap tick 1");
+    assert!(cap_tick1.graceful_closed_pids.contains(&6001));
+    assert!(!cap_tick1.terminated_pids.contains(&6001));
+    assert!(mock_platform
+        .state
+        .lock()
+        .unwrap()
+        .graceful_closed_pids
+        .contains(&6001));
+
+    // Mid-grace-window tick (+10s < 15s): still not hard-terminated.
+    let cap_tick2 = engine
+        .run_enforcement_tick(active_time, base_epoch + 115, 5)
+        .expect("cap tick 2 inside grace");
+    assert!(!cap_tick2.terminated_pids.contains(&6001));
+
+    // Post-grace-window tick (+20s >= 15s): escalates to hard terminate!
+    let cap_tick3 = engine
+        .run_enforcement_tick(active_time, base_epoch + 125, 5)
+        .expect("cap tick 3 post grace");
+    assert!(cap_tick3.terminated_pids.contains(&6001));
+
+    // Remove terminated Roblox from mock processes, keep Notepad open.
+    mock_platform
+        .state
+        .lock()
+        .unwrap()
+        .processes
+        .retain(|p| p.pid != 6001);
+
+    // 3. Pre-curfew countdown toast: weekday bedtime for kid_younger is 20:00.
+    //    At 19:45 (15m before curfew), a pre-curfew countdown toast fires once (no duplicate on next tick).
+    let pre_curfew_dt = LocalDateTime::new(mon_date, LocalTime::new(19, 45).unwrap());
+    let curfew_warn_tick1 = engine
+        .run_enforcement_tick(pre_curfew_dt, base_epoch + 200, 5)
+        .expect("pre-curfew tick 1");
+    let toasts1 = curfew_warn_tick1
+        .toasts_by_session
+        .get(&2)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        toasts1.iter().any(|t| matches!(
+            t,
+            AgentToHelper::ToastNotification { title, body, .. }
+                if title == "Curfew Approaching" && body.contains("15 minute")
+        )),
+        "Expected pre-curfew countdown toast at 19:45, got {:?}",
+        toasts1
+    );
+    let curfew_warn_tick2 = engine
+        .run_enforcement_tick(pre_curfew_dt, base_epoch + 205, 5)
+        .expect("pre-curfew tick 2");
+    let toasts2 = curfew_warn_tick2
+        .toasts_by_session
+        .get(&2)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !toasts2.iter().any(|t| matches!(
+            t,
+            AgentToHelper::ToastNotification { title, .. } if title == "Curfew Approaching"
+        )),
+        "Pre-curfew toast must not fire duplicate notifications for the same threshold"
+    );
+
+    // 4. Daily budget exhaustion soft-landing: exhaust weekday_minutes (90m) ->
+    //    locks session 2 & enqueues BudgetExpired WITHOUT killing open Notepad (PID 6002)!
+    dispatch_server_command(
+        &mut engine,
+        GuardServerCommand::BudgetPoolSync {
+            profile_id: "kid_younger".to_string(),
+            local_date: date_str.clone(),
+            pooled_used_seconds: 90 * 60,
+            banked_minutes: 0,
+            chore_bonus_minutes: 0,
+            parent_bonus_minutes: 0,
+            lease_seconds: 0,
+            lease_expires_at_epoch: base_epoch + 900,
+            pooled_app_used_seconds: std::collections::BTreeMap::new(),
+        },
+        active_time,
+        base_epoch + 300,
+    )
+    .expect("exhaust daily budget via pool sync");
+
+    let exhausted_tick = engine
+        .run_enforcement_tick(active_time, base_epoch + 305, 5)
+        .expect("budget exhausted tick");
+    assert!(
+        exhausted_tick.locked_sessions.contains(&2),
+        "Soft-landing must lock session 2 on daily budget exhaustion"
+    );
+    assert!(
+        !exhausted_tick.terminated_pids.contains(&6002),
+        "Soft-landing must preserve open user apps (Notepad) when locking session"
+    );
+    assert!(engine
+        .store()
+        .peek_outbox(100)
+        .unwrap()
+        .iter()
+        .any(|e| e.event_kind == "BudgetExpired"));
+
+    // 5. Parent RequestSnapshot emits kid-visible transparency toast alongside SnapshotTrigger!
+    dispatch_server_command(
+        &mut engine,
+        GuardServerCommand::RequestSnapshot {
+            profile_id: "kid_younger".to_string(),
+            reason: "Safety check".to_string(),
+        },
+        active_time,
+        base_epoch + 310,
+    )
+    .expect("request snapshot");
+    let replies = engine
+        .handle_helper_message(peer, HelperToAgent::StatusRequest, active_time, base_epoch + 311)
+        .unwrap();
+    assert!(
+        replies.iter().any(|r| matches!(
+            r,
+            AgentToHelper::ToastNotification { title, .. } if title == "Parent Safety Check"
+        )),
+        "RequestSnapshot must deliver kid-visible transparency toast, got {:?}",
+        replies
+    );
+    assert!(
+        replies
+            .iter()
+            .any(|r| matches!(r, AgentToHelper::SnapshotTrigger { .. })),
+        "RequestSnapshot must also deliver SnapshotTrigger"
+    );
+}
+
+#[test]
+fn phase13_downloads_quarantine_vpn_safe_mode_gap_and_vm_wsl_detection() {
+    let mut policy = load_example_policy();
+    policy.defaults.tamper_detection.allowed_vpn_interfaces = vec!["Tailscale*".to_string()];
+    policy.defaults.tamper_detection.heartbeat_gap_alert_secs = 600;
+    policy.defaults.tamper_detection.block_unauthorized_vm_wsl = false;
+    let rules = load_example_rules();
+
+    let parent_signing_key = Ed25519SigningKey::generate().expect("generate ed25519 key");
+    let mut cfg = AgentConfig::default();
+    cfg.machine_id = "KIDS-PC-13".to_string();
+    cfg.tunnel.parent_signing_pubkey_hex =
+        Some(hex::encode(parent_signing_key.public_key_bytes()));
+
+    let store = AgentStore::open_in_memory(test_master_key()).expect("in-memory sqlite");
+    let mock_platform = Arc::new(MockHostPlatform::new());
+    let dns_state = Arc::new(RwLock::new(
+        DnsRuntimeState::new(
+            policy.clone(),
+            Some(&rules),
+            cfg.self_protection_scope(),
+            DnsSinkholeMode::ZeroIp,
+        )
+        .unwrap(),
+    ));
+
+    let mut engine = EnforcementEngine::new(
+        cfg,
+        store,
+        Arc::clone(&mock_platform) as Arc<dyn HostPlatform>,
+        policy,
+        Some(rules),
+        dns_state,
+    )
+    .expect("build enforcement engine");
+
+    let admin_acct = make_account("S-1-5-21-130-200-300-1001", "ParentAdmin", true);
+    let kid_acct = make_account("S-1-5-21-130-200-300-1005", "kid1", false);
+    let mon_date = LocalDate::new(2026, 12, 7).unwrap();
+    let tick_dt = LocalDateTime::new(mon_date, LocalTime::new(14, 0).unwrap());
+    let base_epoch = 1_765_200_000u64;
+
+    let dl_installer = r"C:\Users\kid1\Downloads\cool_mod_setup.exe".to_string();
+    let dl_hash = "1111111111111111111111111111111111111111111111111111111111111111".to_string();
+
+    // 1. Admin-only session with an active WireGuard VPN & WSL process MUST NOT fire VPN or VM/WSL alerts!
+    {
+        let mut st = mock_platform.state.lock().unwrap();
+        st.local_accounts = vec![admin_acct.clone(), kid_acct.clone()];
+        st.active_sessions = vec![ActiveSession {
+            session_id: 1,
+            account: admin_acct.clone(),
+            is_console_active: true,
+            is_locked: false,
+        }];
+        st.boot_info = guard_agent::HostBootInfo {
+            safe_mode: false,
+            safe_mode_detail: None,
+            uptime_secs: 1000,
+        };
+        st.network_interfaces = vec![
+            guard_agent::NetworkInterfaceInfo {
+                name: "Ethernet".to_string(),
+                description: "Realtek PCIe".to_string(),
+                is_up: true,
+                is_vpn_or_tunnel: false,
+            },
+            guard_agent::NetworkInterfaceInfo {
+                name: "wg0".to_string(),
+                description: "WireGuard Tunnel".to_string(),
+                is_up: true,
+                is_vpn_or_tunnel: true,
+            },
+        ];
+        st.processes = vec![RunningProcess {
+            pid: 9001,
+            session_id: 1,
+            owner_sid: Some(admin_acct.sid.clone()),
+            exe_path: r"C:\Windows\System32\wsl.exe".to_string(),
+            ..Default::default()
+        }];
+    }
+    engine
+        .run_enforcement_tick(tick_dt, base_epoch, 5)
+        .expect("admin tick");
+    let admin_outbox = engine.store().peek_outbox(50).unwrap();
+    assert!(
+        !admin_outbox
+            .iter()
+            .any(|e| e.event_kind == "VpnInterfaceDetected" || e.event_kind == "VmWslEvasion"),
+        "Admin-only session must NEVER trigger VPN or VM/WSL tamper alerts"
+    );
+
+    // 2. Normal powered-off overnight sleep (uptime resets from 1000 -> 120 across 12h gap) MUST NOT fire UnexplainedAgentGap!
+    mock_platform.state.lock().unwrap().boot_info.uptime_secs = 120;
+    engine
+        .run_enforcement_tick(tick_dt, base_epoch + 43_200, 5)
+        .expect("post-reboot tick");
+    assert!(
+        !engine
+            .store()
+            .peek_outbox(50)
+            .unwrap()
+            .iter()
+            .any(|e| e.event_kind == "UnexplainedAgentGap"),
+        "Normal reboot/power-off must not trigger UnexplainedAgentGap"
+    );
+
+    // 3. Switch to active kid session with:
+    //    - Safe Mode boot detected
+    //    - Unexplained 900s gap while uptime stayed running (120 -> 1020)
+    //    - Allowlisted Tailscale0 (ignored) + unauthorized NordLynx VPN (alerted!)
+    //    - WSL process in kid session (alerted, NOT killed because block_unauthorized_vm_wsl=false)
+    //    - Newly downloaded unsigned executable in kid Downloads (quarantined with SHA-256 + size + toast!)
+    {
+        let mut st = mock_platform.state.lock().unwrap();
+        st.active_sessions = vec![ActiveSession {
+            session_id: 2,
+            account: kid_acct.clone(),
+            is_console_active: true,
+            is_locked: false,
+        }];
+        st.boot_info = guard_agent::HostBootInfo {
+            safe_mode: true,
+            safe_mode_detail: Some("Windows Safe Mode with Networking".to_string()),
+            uptime_secs: 1020,
+        };
+        st.network_interfaces = vec![
+            guard_agent::NetworkInterfaceInfo {
+                name: "Tailscale".to_string(),
+                description: "Tailscale Tunnel".to_string(),
+                is_up: true,
+                is_vpn_or_tunnel: true,
+            },
+            guard_agent::NetworkInterfaceInfo {
+                name: "NordLynx".to_string(),
+                description: "NordLynx Tunnel".to_string(),
+                is_up: true,
+                is_vpn_or_tunnel: true,
+            },
+        ];
+        st.processes = vec![RunningProcess {
+            pid: 9101,
+            session_id: 2,
+            owner_sid: Some(kid_acct.sid.clone()),
+            exe_path: r"C:\Windows\System32\wsl.exe".to_string(),
+            ..Default::default()
+        }];
+        st.user_downloads.insert(
+            kid_acct.sid.clone(),
+            vec![guard_agent::DownloadedFileInfo {
+                path: dl_installer.clone(),
+                file_name: "cool_mod_setup.exe".to_string(),
+                size_bytes: 2_450_000,
+                modified_epoch: base_epoch + 44_000,
+            }],
+        );
+        st.file_hashes.insert(dl_installer.clone(), dl_hash.clone());
+        st.file_sizes.insert(dl_installer.clone(), 2_450_000);
+    }
+
+    let report = engine
+        .run_enforcement_tick(tick_dt, base_epoch + 44_100, 5)
+        .expect("kid tamper & quarantine tick");
+
+    // WSL was alert-only by default (not terminated).
+    assert!(!report.terminated_pids.contains(&9101));
+    // Kid received "Download Held for Parent Approval" toast.
+    assert!(report.toasts_by_session.get(&2).is_some_and(|toasts| {
+        toasts.iter().any(|t| matches!(
+            t,
+            AgentToHelper::ToastNotification { title, .. }
+                if title == "Download Held for Parent Approval"
+        ))
+    }));
+
+    let outbox = engine.store().peek_outbox(100).unwrap();
+    assert!(outbox.iter().any(|e| e.event_kind == "SafeModeBoot"));
+    assert!(outbox.iter().any(|e| e.event_kind == "UnexplainedAgentGap"));
+    assert!(
+        outbox.iter().any(|e| e.event_kind == "VpnInterfaceDetected"
+            && e.payload_json["interface_name"] == "NordLynx"),
+        "Unauthorized NordLynx VPN must trigger VpnInterfaceDetected"
+    );
+    assert!(
+        !outbox.iter().any(|e| e.event_kind == "VpnInterfaceDetected"
+            && e.payload_json["interface_name"] == "Tailscale"),
+        "Allowlisted Tailscale VPN must not alert"
+    );
+    assert!(outbox.iter().any(|e| e.event_kind == "VmWslEvasion"
+        && e.payload_json["process_name"] == "wsl.exe"
+        && e.payload_json["terminated"] == false));
+    assert!(outbox.iter().any(|e| e.event_kind == "InstallBlocked"
+        && e.payload_json["file_name"] == "cool_mod_setup.exe"
+        && e.payload_json["sha256"] == dl_hash
+        && e.payload_json["file_size_bytes"] == 2_450_000
+        && e.payload_json["quarantine_scope"] == "single_sha256"
+        && e.payload_json["source"] == "downloads_quarantine"));
+
+    // Running another tick MUST deduplicate the same quarantined download (still only 1 InstallBlocked).
+    let install_count_before = outbox
+        .iter()
+        .filter(|e| e.event_kind == "InstallBlocked")
+        .count();
+    engine
+        .run_enforcement_tick(tick_dt, base_epoch + 44_105, 5)
+        .expect("dedup tick");
+    let install_count_after = engine
+        .store()
+        .peek_outbox(100)
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_kind == "InstallBlocked")
+        .count();
+    assert_eq!(install_count_before, install_count_after);
 }

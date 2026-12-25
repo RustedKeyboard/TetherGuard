@@ -9,18 +9,18 @@ use crate::updater::{
     UpdateApplyResult,
 };
 use guard_policy::{
-    apply_chore_reward, bind_discovered_account, compute_end_of_day_rollover, evaluate_app_launch,
-    evaluate_budget, evaluate_curfew, evaluate_install, extract_basename, is_homework_mode_active,
-    normalize_sid, path_glob_matches, resolve_account, AccountResolution, AlertEscalationEngine,
-    AppLaunchContext, BindOutcome, BudgetState, DiscoveredAccount, EscalationConfig, EvaluatedAlert,
-    HardwareControlsConfig, InstallCheckContext, KidLiveStatus, KidProfile, LocalDate,
-    LocalDateTime, OfflineTotpConfig, OfflineTotpVerifier, PolicyAction, PolicyDocument,
-    ReportedAccount, RuleScanner, RuleSource, RulesDocument, SelfProtectionScope, Severity,
-    SeverityScores, SignedAgentUpdate, SignedAllowInstallsToken, UnassignedAccountMode,
-    ADMIN_GROUP_SID,
+    app_rule_matches, apply_chore_reward, bind_discovered_account, compute_end_of_day_rollover,
+    evaluate_app_launch, evaluate_budget, evaluate_curfew, evaluate_install, extract_basename,
+    is_homework_mode_active, normalize_sid, resolve_account, text_glob_matches, AccountResolution,
+    AlertEscalationEngine, AppLaunchContext, BindOutcome, BudgetState, BudgetedAppRule,
+    DiscoveredAccount, EscalationConfig, EvaluatedAlert, GuardAgentEvent, HardwareControlsConfig,
+    InstallCheckContext, KidLiveStatus, KidProfile, LocalDate, LocalDateTime, OfflineTotpConfig,
+    OfflineTotpVerifier, PolicyAction, PolicyDocument, ReportedAccount, RuleScanner, RuleSource,
+    RulesDocument, SelfProtectionScope, Severity, SeverityScores, SignedAgentUpdate,
+    SignedAllowInstallsToken, UnassignedAccountMode, ADMIN_GROUP_SID,
 };
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use uuid::Uuid;
@@ -38,6 +38,7 @@ pub struct SessionActivity {
 /// Summary of actions taken during a single `EnforcementEngine::run_enforcement_tick` cycle.
 #[derive(Clone, Debug, Default)]
 pub struct TickReport {
+    pub graceful_closed_pids: Vec<u32>,
     pub terminated_pids: Vec<u32>,
     pub locked_sessions: Vec<u32>,
     pub toasts_by_session: HashMap<u32, Vec<AgentToHelper>>,
@@ -65,6 +66,13 @@ pub struct EnforcementEngine {
     notified_unassigned_sids: HashSet<String>,
     totp_unlock_until: HashMap<String, u64>,
     rolled_over_dates: HashSet<(String, String)>,
+    emitted_curfew_warnings: HashSet<(String, String, u32)>,
+    pending_graceful_closes: HashMap<u32, u64>,
+    pool_lease_expires_at: HashMap<String, u64>,
+    seen_quarantined_downloads: HashSet<(String, String, String)>,
+    active_vpn_alerted: HashSet<String>,
+    safe_mode_alerted: bool,
+    vm_wsl_alert_cooldown: HashMap<(String, String), u64>,
     seen_transparency_sessions: HashSet<u32>,
     pending_toasts: HashMap<u32, Vec<AgentToHelper>>,
     pending_chunked_update: Option<PendingChunkedUpdate>,
@@ -156,6 +164,13 @@ impl EnforcementEngine {
             notified_unassigned_sids: HashSet::new(),
             totp_unlock_until: HashMap::new(),
             rolled_over_dates: HashSet::new(),
+            emitted_curfew_warnings: HashSet::new(),
+            pending_graceful_closes: HashMap::new(),
+            pool_lease_expires_at: HashMap::new(),
+            seen_quarantined_downloads: HashSet::new(),
+            active_vpn_alerted: HashSet::new(),
+            safe_mode_alerted: false,
+            vm_wsl_alert_cooldown: HashMap::new(),
             seen_transparency_sessions: HashSet::new(),
             pending_toasts: HashMap::new(),
             pending_chunked_update: None,
@@ -522,7 +537,13 @@ impl EnforcementEngine {
 
         // 3. Snapshot running processes once for this tick.
         let processes = self.platform.list_processes()?;
+        let live_pids: HashSet<u32> = processes.iter().map(|p| p.pid).collect();
+        self.pending_graceful_closes
+            .retain(|pid, _| live_pids.contains(pid));
         let date_str = now_dt.date.to_string();
+        let soft_landing = self.policy.defaults.soft_landing.clone();
+        let tamper_cfg = self.policy.defaults.tamper_detection.clone();
+        let mut active_kid_profile_for_host: Option<String> = None;
 
         for session in &active_sessions {
             let resolution = resolve_account(&self.policy, &session.account);
@@ -554,12 +575,54 @@ impl EnforcementEngine {
             let Some(profile) = self.policy.profile(&profile_id).cloned() else {
                 continue;
             };
+            if active_kid_profile_for_host.is_none() {
+                active_kid_profile_for_host = Some(profile.profile_id.clone());
+            }
 
             let norm_sid = normalize_sid(&session.account.sid);
             let unlocked = self.is_totp_unlocked(&norm_sid, now_epoch);
 
-            // 4. Evaluate curfew & hardware controls.
+            // 4. Evaluate curfew, pre-curfew soft-landing warnings & hardware controls.
             let curfew = evaluate_curfew(&profile, now_dt);
+            if curfew.allowed && !unlocked && !session.is_locked {
+                if let Some(mins_until) = curfew.minutes_until_curfew {
+                    let mut thresholds = soft_landing.curfew_warning_thresholds_mins.clone();
+                    thresholds.sort_unstable_by(|a, b| b.cmp(a));
+                    thresholds.dedup();
+                    for t in thresholds {
+                        if u32::from(mins_until) <= t
+                            && self
+                                .emitted_curfew_warnings
+                                .insert((norm_sid.clone(), date_str.clone(), t))
+                        {
+                            let sev = if t <= 1 {
+                                Severity::High
+                            } else {
+                                Severity::Medium
+                            };
+                            let toast = AgentToHelper::ToastNotification {
+                                title: "Curfew Approaching".to_string(),
+                                body: format!(
+                                    "Curfew begins in {} minute(s) — please save your work.",
+                                    mins_until
+                                ),
+                                severity: sev,
+                            };
+                            self.push_toast(session.session_id, toast, &mut report);
+                            let _ = self.store.enqueue_outbox(
+                                now_epoch,
+                                "CurfewWarning",
+                                &json!({
+                                    "profile_id": profile.profile_id,
+                                    "sid": session.account.sid,
+                                    "threshold_minutes": t,
+                                    "minutes_until_curfew": mins_until,
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
             if !curfew.allowed && !unlocked {
                 let hw = curfew.hardware_actions;
                 if hw.disable_mic || hw.disable_webcam || hw.mute_audio {
@@ -584,7 +647,7 @@ impl EnforcementEngine {
                 }
             }
 
-            // 5. Daily screen-time budget tracking & warning thresholds.
+            // 5. Daily screen-time budget tracking, cross-device pool delta recording & warning thresholds.
             let (mut budget_state, mut used_secs) =
                 self.ensure_daily_budget(&session.account.sid, &profile, now_dt.date)?;
 
@@ -592,6 +655,15 @@ impl EnforcementEngine {
             if !session.is_locked && is_active && elapsed_secs > 0 {
                 used_secs = used_secs.saturating_add(elapsed_secs);
                 budget_state.used_minutes = (used_secs / 60) as u32;
+                let report_id = Uuid::new_v4().to_string();
+                let _ = self.store.add_pending_pool_delta(
+                    &profile.profile_id,
+                    &session.account.sid,
+                    &date_str,
+                    elapsed_secs,
+                    None,
+                    &report_id,
+                );
             }
 
             let budget_eval = evaluate_budget(
@@ -631,6 +703,37 @@ impl EnforcementEngine {
                 used_secs,
             )?;
 
+            // Soft-landing on daily budget exhaustion: lock session to preserve open work
+            // instead of hard-killing every user application.
+            let mut locked_for_budget = false;
+            if budget_eval.exhausted
+                && !unlocked
+                && !profile.trust_mode
+                && soft_landing.lock_session_on_budget_exhausted
+            {
+                locked_for_budget = true;
+                if !session.is_locked && !report.locked_sessions.contains(&session.session_id) {
+                    let toast = AgentToHelper::ToastNotification {
+                        title: "Screen Time Finished".to_string(),
+                        body: "Daily screen-time budget reached. Locking session to preserve your work.".to_string(),
+                        severity: Severity::High,
+                    };
+                    self.push_toast(session.session_id, toast, &mut report);
+                    self.platform.lock_session(session.session_id)?;
+                    report.locked_sessions.push(session.session_id);
+                    let _ = self.store.enqueue_outbox(
+                        now_epoch,
+                        "BudgetExpired",
+                        &json!({
+                            "profile_id": profile.profile_id,
+                            "sid": session.account.sid,
+                            "session_id": session.session_id,
+                            "reason": "Daily screen-time budget exhausted (soft-landing session lock)",
+                        }),
+                    );
+                }
+            }
+
             // 6. Inspect all processes belonging to this user session / SID.
             let active_tokens = self
                 .store
@@ -664,15 +767,17 @@ impl EnforcementEngine {
 
                 // 6a. Anti-side-load install blocker (hard enforcement — never softened by trust_mode).
                 if !unlocked {
-                    let (install_decision, file_sha256) = self.evaluate_process_install(
-                        &profile,
-                        proc_info,
-                        &active_tokens,
-                        now_epoch,
-                    )?;
+                    let (install_decision, file_sha256, verified_publisher, file_size_bytes) = self
+                        .evaluate_process_install(
+                            &profile,
+                            proc_info,
+                            &active_tokens,
+                            now_epoch,
+                        )?;
                     if install_decision.action == PolicyAction::Block {
                         self.platform.terminate_process(proc_info.pid)?;
                         report.terminated_pids.push(proc_info.pid);
+                        let file_name = extract_basename(&proc_info.exe_path).to_string();
                         let toast = AgentToHelper::ToastNotification {
                             title: "Installer Blocked".to_string(),
                             body: install_decision.reason.clone(),
@@ -687,7 +792,12 @@ impl EnforcementEngine {
                                 "sid": session.account.sid,
                                 "pid": proc_info.pid,
                                 "exe_path": proc_info.exe_path,
+                                "file_name": file_name,
                                 "sha256": file_sha256,
+                                "verified_publisher": verified_publisher,
+                                "file_size_bytes": file_size_bytes,
+                                "quarantine_scope": "single_sha256",
+                                "source": "process_launch",
                                 "reason": install_decision.reason,
                                 "matched_rule": install_decision.matched_rule,
                             }),
@@ -696,13 +806,52 @@ impl EnforcementEngine {
                     }
                 }
 
+                // 6a-bis. VM / WSL / Tor evasion detection for non-admin kid sessions.
+                if tamper_cfg.enabled && tamper_cfg.detect_vm_and_wsl_processes && !unlocked {
+                    let base_lower = extract_basename(&proc_info.exe_path).to_ascii_lowercase();
+                    if is_vm_wsl_or_tor_process(&base_lower) {
+                        let cd_key = (norm_sid.clone(), base_lower.clone());
+                        let last = self.vm_wsl_alert_cooldown.get(&cd_key).copied().unwrap_or(0);
+                        let blocked_proc = tamper_cfg.block_unauthorized_vm_wsl;
+                        if blocked_proc {
+                            self.platform.terminate_process(proc_info.pid)?;
+                            report.terminated_pids.push(proc_info.pid);
+                        }
+                        if now_epoch.saturating_sub(last) >= 900 || last == 0 {
+                            self.vm_wsl_alert_cooldown.insert(cd_key, now_epoch);
+                            let _ = self.store.enqueue_outbox(
+                                now_epoch,
+                                "VmWslEvasion",
+                                &json!({
+                                    "severity": Severity::High,
+                                    "rule_id": "vm_wsl_tor_evasion",
+                                    "profile_id": profile.profile_id,
+                                    "sid": session.account.sid,
+                                    "pid": proc_info.pid,
+                                    "exe_path": proc_info.exe_path,
+                                    "process_name": base_lower,
+                                    "terminated": blocked_proc,
+                                    "summary": format!(
+                                        "Unauthorized VM/WSL/Tor process '{}' detected in kid session{}",
+                                        base_lower,
+                                        if blocked_proc { " (terminated)" } else { "" }
+                                    ),
+                                }),
+                            );
+                        }
+                        if blocked_proc {
+                            continue;
+                        }
+                    }
+                }
+
                 // 6b. Application allow/budget/curfew/unapproved-browser enforcement.
-                let matched_budgeted_name = find_matching_budgeted_app(&profile, &proc_info.exe_path);
-                let app_used_minutes_today = match matched_budgeted_name {
-                    Some(app_name) => self.store.get_app_usage_minutes(
+                let matched_budgeted_rule = find_matching_budgeted_app(&profile, proc_info);
+                let app_used_minutes_today = match matched_budgeted_rule {
+                    Some(rule) => self.store.get_app_usage_minutes(
                         &session.account.sid,
                         &date_str,
-                        app_name,
+                        &rule.name,
                     )?,
                     None => 0,
                 };
@@ -713,6 +862,8 @@ impl EnforcementEngine {
                     &self.self_protect,
                     AppLaunchContext {
                         exe_path: &proc_info.exe_path,
+                        cmdline: proc_info.cmdline.as_deref(),
+                        parent_exe_path: proc_info.parent_exe_path.as_deref(),
                         dt: now_dt,
                         daily_budget_remaining_mins: budget_eval.remaining_minutes,
                         app_used_minutes_today,
@@ -721,6 +872,46 @@ impl EnforcementEngine {
 
                 match decision.action {
                     PolicyAction::Block if !unlocked => {
+                        let rule_tag = decision.matched_rule.as_deref().unwrap_or("");
+                        // Soft-landing: when daily budget exhaustion locks the session, preserve open user apps.
+                        if locked_for_budget
+                            && (rule_tag == "daily_budget"
+                                || rule_tag.starts_with("daily_budget:"))
+                        {
+                            continue;
+                        }
+                        // Soft-landing: for per-app daily caps & Homework Mode, send graceful close first
+                        // and escalate to hard terminate only after `graceful_close_secs`.
+                        let supports_graceful = soft_landing.graceful_close_secs > 0
+                            && (rule_tag.starts_with("budgeted_cap:")
+                                || rule_tag == "homework_mode");
+                        if supports_graceful {
+                            if let Some(&deadline) = self.pending_graceful_closes.get(&proc_info.pid)
+                            {
+                                if now_epoch < deadline {
+                                    continue;
+                                }
+                                self.pending_graceful_closes.remove(&proc_info.pid);
+                            } else {
+                                let _ = self.platform.request_graceful_close(proc_info.pid);
+                                report.graceful_closed_pids.push(proc_info.pid);
+                                self.pending_graceful_closes.insert(
+                                    proc_info.pid,
+                                    now_epoch.saturating_add(soft_landing.graceful_close_secs),
+                                );
+                                let toast = AgentToHelper::ToastNotification {
+                                    title: "Closing Application".to_string(),
+                                    body: format!(
+                                        "{} Closing in {}s — please save your work.",
+                                        decision.reason, soft_landing.graceful_close_secs
+                                    ),
+                                    severity: Severity::Medium,
+                                };
+                                self.push_toast(session.session_id, toast, &mut report);
+                                continue;
+                            }
+                        }
+
                         self.platform.terminate_process(proc_info.pid)?;
                         report.terminated_pids.push(proc_info.pid);
                         let toast = AgentToHelper::ToastNotification {
@@ -764,19 +955,60 @@ impl EnforcementEngine {
                         );
                     }
                     PolicyAction::Allow | PolicyAction::Block | PolicyAction::WarnAndLog => {
-                        if let Some(app_name) = matched_budgeted_name {
-                            if !session.is_locked && is_active && elapsed_secs > 0 {
+                        if let Some(rule) = matched_budgeted_rule {
+                            let is_fg_or_bg_allowed = rule.count_in_background
+                                || is_process_foreground_for_session(
+                                    self.session_activity.get(&session.session_id),
+                                    &proc_info.exe_path,
+                                );
+                            if !session.is_locked
+                                && is_active
+                                && elapsed_secs > 0
+                                && is_fg_or_bg_allowed
+                            {
                                 self.store.add_app_usage_seconds(
                                     &session.account.sid,
                                     &date_str,
-                                    app_name,
+                                    &rule.name,
                                     elapsed_secs,
                                 )?;
+                                let report_id = Uuid::new_v4().to_string();
+                                let _ = self.store.add_pending_pool_delta(
+                                    &profile.profile_id,
+                                    &session.account.sid,
+                                    &date_str,
+                                    0,
+                                    Some((&rule.name, elapsed_secs)),
+                                    &report_id,
+                                );
                             }
                         }
                     }
                 }
             }
+            // 6c. Single-file Downloads quarantine watcher for non-admin kid sessions.
+            if !unlocked
+                && self.policy.defaults.install_blocker.enabled
+                && self.policy.defaults.install_blocker.watch_downloads_quarantine
+            {
+                self.scan_kid_downloads_quarantine(
+                    session,
+                    &profile,
+                    &norm_sid,
+                    &active_tokens,
+                    now_epoch,
+                    &mut report,
+                )?;
+            }
+        }
+
+        // 7. Host-level tamper & boot/sleep/VPN anomaly detection (VPN alerts only fire when a non-admin kid session is active).
+        if tamper_cfg.enabled {
+            self.check_tamper_and_boot_anomalies(
+                &tamper_cfg,
+                now_epoch,
+                active_kid_profile_for_host.as_deref(),
+            )?;
         }
 
         Ok(report)
@@ -981,6 +1213,105 @@ impl EnforcementEngine {
         Ok(false)
     }
 
+    /// Reconcile authoritative cross-device pooled budget state from `guard-server` into local SQLite.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_budget_pool_sync(
+        &mut self,
+        profile_id: &str,
+        local_date: &str,
+        pooled_used_seconds: u64,
+        banked_minutes: u32,
+        chore_bonus_minutes: u32,
+        parent_bonus_minutes: u32,
+        lease_expires_at_epoch: u64,
+        pooled_app_used_seconds: &BTreeMap<String, u64>,
+    ) -> Result<bool, AgentError> {
+        let Some(profile) = self.policy.profile(profile_id).cloned() else {
+            return Ok(false);
+        };
+        let Ok(parsed_date) = LocalDate::parse(local_date) else {
+            return Ok(false);
+        };
+        self.pool_lease_expires_at
+            .insert(profile_id.to_string(), lease_expires_at_epoch);
+
+        let mut target_sids: Vec<String> = Vec::new();
+        for acct in &profile.bound_accounts {
+            if !acct.machine_id.trim().is_empty()
+                && !acct.machine_id.eq_ignore_ascii_case(&self.config.machine_id)
+            {
+                continue;
+            }
+            if !target_sids.iter().any(|s| s == &acct.sid) {
+                target_sids.push(acct.sid.clone());
+            }
+        }
+        // Fallback if `BudgetPoolSync` arrived in-flight before `PolicyPush` echoed a newly auto-matched local account.
+        if target_sids.is_empty() {
+            if let Ok(local_accts) = self.platform.list_local_accounts() {
+                for acct in local_accts {
+                    match resolve_account(&self.policy, &acct) {
+                        AccountResolution::MatchedBound { profile_id: pid }
+                        | AccountResolution::AutoMatched {
+                            profile_id: pid, ..
+                        } if pid == profile_id =>
+                        {
+                            if !target_sids.iter().any(|s| s == &acct.sid) {
+                                target_sids.push(acct.sid);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        for sid in &target_sids {
+            let (mut state, local_used_secs) =
+                self.ensure_daily_budget(sid, &profile, parsed_date)?;
+            let reconciled_used_secs = local_used_secs.max(pooled_used_seconds);
+            state.used_minutes = (reconciled_used_secs / 60) as u32;
+            state.banked_minutes = banked_minutes;
+            state.chore_bonus_minutes = state.chore_bonus_minutes.max(chore_bonus_minutes);
+            state.parent_bonus_minutes = parent_bonus_minutes;
+            self.store
+                .save_budget_state(sid, local_date, &state, reconciled_used_secs)?;
+
+            for (app_name, &secs) in pooled_app_used_seconds {
+                self.store
+                    .ensure_min_app_usage_seconds(sid, local_date, app_name, secs)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Drain unsynced screen-time & per-app usage deltas as idempotent `GuardAgentEvent::UsageDeltaReport`s.
+    pub fn drain_usage_delta_reports(&self) -> Result<Vec<GuardAgentEvent>, AgentError> {
+        let machine_id = self.config.machine_id.clone();
+        let rows = self.store.take_pending_pool_deltas()?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(profile_id, os_user_id, local_date, delta_used_seconds, app_usage_deltas, report_id)| {
+                    GuardAgentEvent::UsageDeltaReport {
+                        machine_id: machine_id.clone(),
+                        profile_id,
+                        os_user_id,
+                        local_date,
+                        delta_used_seconds,
+                        app_usage_deltas,
+                        report_id,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    /// Return the current server pool lease expiration epoch for `profile_id` (if synced).
+    pub fn pool_lease_expires_at(&self, profile_id: &str) -> Option<u64> {
+        self.pool_lease_expires_at.get(profile_id).copied()
+    }
+
     /// Grant parent bonus screen-time minutes to all bound SIDs of `profile_id` for `date`.
     pub fn grant_parent_bonus_minutes(
         &mut self,
@@ -1122,6 +1453,15 @@ impl EnforcementEngine {
                 | AccountResolution::AutoMatched {
                     profile_id: pid, ..
                 } if pid == profile_id => {
+                    if self.policy.defaults.soft_landing.notify_on_parent_snapshot {
+                        self.pending_toasts.entry(sess.session_id).or_default().push(
+                            AgentToHelper::ToastNotification {
+                                title: "Parent Safety Check".to_string(),
+                                body: "A parent requested a one-time screen snapshot.".to_string(),
+                                severity: Severity::Low,
+                            },
+                        );
+                    }
                     self.pending_toasts.entry(sess.session_id).or_default().push(
                         AgentToHelper::SnapshotTrigger {
                             alert_id: format!("parent-snap-{}", Uuid::new_v4().simple()),
@@ -1496,6 +1836,90 @@ impl EnforcementEngine {
                     )?;
                 }
             }
+            HelperToAgent::BonusTimeRequest {
+                requested_minutes,
+                reason,
+            } => {
+                let Some(prof) = profile else {
+                    replies.push(AgentToHelper::RequestResult {
+                        ok: false,
+                        message: "No kid profile bound to this account.".to_string(),
+                    });
+                    return Ok(replies);
+                };
+                let mins = requested_minutes.clamp(1, 240);
+                let clean_reason = if reason.trim().is_empty() {
+                    "Kid requested extra screen time".to_string()
+                } else {
+                    reason.trim().to_string()
+                };
+                self.store.enqueue_outbox(
+                    now_epoch,
+                    "BonusRequested",
+                    &json!({
+                        "sid": peer.user_sid,
+                        "profile_id": prof.profile_id,
+                        "requested_minutes": mins,
+                        "reason": clean_reason,
+                    }),
+                )?;
+                replies.push(AgentToHelper::RequestResult {
+                    ok: true,
+                    message: format!("Requested +{} min from parent.", mins),
+                });
+            }
+            HelperToAgent::FlagToParent {
+                note,
+                jpeg_base64,
+                width,
+                height,
+            } => {
+                let alert_id = format!("kid-flag-{}", Uuid::new_v4().simple());
+                let clean_note = if note.trim().is_empty() {
+                    "Kid flagged something weird on screen".to_string()
+                } else {
+                    note.trim().to_string()
+                };
+                self.store.enqueue_outbox(
+                    now_epoch,
+                    "KidFlagged",
+                    &json!({
+                        "alert_id": alert_id,
+                        "rule_id": "kid_flagged",
+                        "severity": Severity::High,
+                        "sid": peer.user_sid,
+                        "session_id": peer.session_id,
+                        "profile_id": profile.as_ref().map(|p| &p.profile_id),
+                        "summary": clean_note,
+                        "note": clean_note,
+                    }),
+                )?;
+                if let Some(b64) = jpeg_base64
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= guard_policy::MAX_SNAPSHOT_BASE64_BYTES)
+                {
+                    self.store.enqueue_outbox(
+                        now_epoch,
+                        "AlertSnapshot",
+                        &json!({
+                            "alert_id": alert_id,
+                            "rule_id": "kid_flagged",
+                            "sid": peer.user_sid,
+                            "session_id": peer.session_id,
+                            "profile_id": profile.as_ref().map(|p| &p.profile_id),
+                            "width": width,
+                            "height": height,
+                            "mime_type": "image/jpeg",
+                            "jpeg_base64": b64,
+                        }),
+                    )?;
+                }
+                replies.push(AgentToHelper::RequestResult {
+                    ok: true,
+                    message: "Sent report to parent.".to_string(),
+                });
+            }
         }
 
         Ok(replies)
@@ -1563,26 +1987,59 @@ impl EnforcementEngine {
         Ok((state, used_secs))
     }
 
+    #[allow(clippy::type_complexity)]
     fn evaluate_process_install(
         &self,
         profile: &KidProfile,
         proc_info: &RunningProcess,
         active_tokens: &[SignedAllowInstallsToken],
         now_epoch: u64,
-    ) -> Result<(guard_policy::PolicyDecision, Option<String>), AgentError> {
+    ) -> Result<
+        (
+            guard_policy::PolicyDecision,
+            Option<String>,
+            Option<String>,
+            Option<u64>,
+        ),
+        AgentError,
+    > {
         let path = Path::new(&proc_info.exe_path);
         let file_sha256 = self.platform.compute_file_sha256(path)?;
         let verified_publisher = self.platform.verify_authenticode_publisher(path);
+        let file_size_bytes = self.platform.file_size_bytes(path);
 
+        let decision = self.evaluate_file_install(
+            profile,
+            &proc_info.exe_path,
+            file_sha256.as_deref(),
+            verified_publisher.as_deref(),
+            proc_info.is_removable_drive,
+            active_tokens,
+            now_epoch,
+        );
+        Ok((decision, file_sha256, verified_publisher, file_size_bytes))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_file_install(
+        &self,
+        profile: &KidProfile,
+        file_path: &str,
+        file_sha256: Option<&str>,
+        verified_publisher: Option<&str>,
+        from_removable_drive: bool,
+        active_tokens: &[SignedAllowInstallsToken],
+        now_epoch: u64,
+    ) -> guard_policy::PolicyDecision {
         let base_decision = evaluate_install(
             &self.policy,
             profile,
             &self.self_protect,
             InstallCheckContext {
-                file_path: &proc_info.exe_path,
-                file_sha256: file_sha256.as_deref(),
-                verified_publisher: verified_publisher.as_deref(),
-                from_removable_drive: proc_info.is_removable_drive,
+                file_path,
+                file_sha256,
+                verified_publisher,
+                from_removable_drive,
                 now_epoch,
                 machine_id: &self.config.machine_id,
                 allow_installs_token: None,
@@ -1594,7 +2051,7 @@ impl EnforcementEngine {
             || active_tokens.is_empty()
             || self.parent_signing_pubkey.is_none()
         {
-            return Ok((base_decision, file_sha256));
+            return base_decision;
         }
 
         // Check whether any cached parent-signed AllowInstallsToken authorizes this executable.
@@ -1604,10 +2061,10 @@ impl EnforcementEngine {
                 profile,
                 &self.self_protect,
                 InstallCheckContext {
-                    file_path: &proc_info.exe_path,
-                    file_sha256: file_sha256.as_deref(),
-                    verified_publisher: verified_publisher.as_deref(),
-                    from_removable_drive: proc_info.is_removable_drive,
+                    file_path,
+                    file_sha256,
+                    verified_publisher,
+                    from_removable_drive,
                     now_epoch,
                     machine_id: &self.config.machine_id,
                     allow_installs_token: Some(token),
@@ -1615,11 +2072,182 @@ impl EnforcementEngine {
                 },
             );
             if decision.action == PolicyAction::Allow {
-                return Ok((decision, file_sha256));
+                return decision;
             }
         }
 
-        Ok((base_decision, file_sha256))
+        base_decision
+    }
+
+    fn scan_kid_downloads_quarantine(
+        &mut self,
+        session: &ActiveSession,
+        profile: &KidProfile,
+        norm_sid: &str,
+        active_tokens: &[SignedAllowInstallsToken],
+        now_epoch: u64,
+        report: &mut TickReport,
+    ) -> Result<(), AgentError> {
+        let exts = &self.policy.defaults.install_blocker.quarantine_extensions;
+        let files = self
+            .platform
+            .list_user_downloads(&session.account.sid, &session.account.username, exts)?;
+        for file in files {
+            let path = Path::new(&file.path);
+            let file_sha256 = self.platform.compute_file_sha256(path)?;
+            let verified_publisher = self.platform.verify_authenticode_publisher(path);
+            let decision = self.evaluate_file_install(
+                profile,
+                &file.path,
+                file_sha256.as_deref(),
+                verified_publisher.as_deref(),
+                false,
+                active_tokens,
+                now_epoch,
+            );
+            if decision.action != PolicyAction::Block {
+                continue;
+            }
+            let dedup_key = (
+                norm_sid.to_string(),
+                file.path.to_ascii_lowercase(),
+                file_sha256.clone().unwrap_or_default(),
+            );
+            if !self.seen_quarantined_downloads.insert(dedup_key) {
+                continue;
+            }
+            let toast = AgentToHelper::ToastNotification {
+                title: "Download Held for Parent Approval".to_string(),
+                body: format!(
+                    "'{}' requires parent approval before running. A request was sent.",
+                    file.file_name
+                ),
+                severity: Severity::Medium,
+            };
+            self.push_toast(session.session_id, toast, report);
+            let _ = self.store.enqueue_outbox(
+                now_epoch,
+                "InstallBlocked",
+                &json!({
+                    "profile_id": profile.profile_id,
+                    "sid": session.account.sid,
+                    "exe_path": file.path,
+                    "file_name": file.file_name,
+                    "sha256": file_sha256,
+                    "verified_publisher": verified_publisher,
+                    "file_size_bytes": file.size_bytes,
+                    "quarantine_scope": "single_sha256",
+                    "source": "downloads_quarantine",
+                    "reason": decision.reason,
+                    "matched_rule": decision.matched_rule,
+                }),
+            );
+        }
+        Ok(())
+    }
+
+    fn check_tamper_and_boot_anomalies(
+        &mut self,
+        tamper_cfg: &guard_policy::TamperDetectionConfig,
+        now_epoch: u64,
+        active_kid_profile_id: Option<&str>,
+    ) -> Result<(), AgentError> {
+        if tamper_cfg.detect_boot_and_sleep_gaps {
+            let boot = self.platform.host_boot_info()?;
+            if boot.safe_mode && !self.safe_mode_alerted {
+                self.safe_mode_alerted = true;
+                let detail = boot
+                    .safe_mode_detail
+                    .clone()
+                    .unwrap_or_else(|| "OS booted into Safe Mode / rescue mode".to_string());
+                let _ = self.store.enqueue_outbox(
+                    now_epoch,
+                    "SafeModeBoot",
+                    &json!({
+                        "severity": Severity::Critical,
+                        "rule_id": "safe_mode_boot",
+                        "profile_id": active_kid_profile_id,
+                        "detail": detail,
+                        "uptime_secs": boot.uptime_secs,
+                        "summary": format!("Safe Mode / rescue boot detected: {}", detail),
+                    }),
+                );
+            }
+
+            if let Some((prev_epoch, prev_uptime)) = self.store.load_last_tick_state()? {
+                if now_epoch > prev_epoch {
+                    let wall_gap = now_epoch - prev_epoch;
+                    // Only alert when uptime advanced continuously across the gap (machine stayed running
+                    // while guard-agent was stopped/paused — avoids false alerts on normal powered-off sleep).
+                    if wall_gap >= tamper_cfg.heartbeat_gap_alert_secs
+                        && boot.uptime_secs > prev_uptime
+                    {
+                        let _ = self.store.enqueue_outbox(
+                            now_epoch,
+                            "UnexplainedAgentGap",
+                            &json!({
+                                "severity": Severity::High,
+                                "rule_id": "unexplained_agent_gap",
+                                "profile_id": active_kid_profile_id,
+                                "gap_secs": wall_gap,
+                                "previous_epoch": prev_epoch,
+                                "current_epoch": now_epoch,
+                                "previous_uptime_secs": prev_uptime,
+                                "current_uptime_secs": boot.uptime_secs,
+                                "summary": format!(
+                                    "Unexplained {}s agent enforcement gap while host remained running",
+                                    wall_gap
+                                ),
+                            }),
+                        );
+                    }
+                }
+            }
+            self.store.save_last_tick_state(now_epoch, boot.uptime_secs)?;
+        }
+
+        // VPN/TUN detection ONLY alerts while a non-admin kid session is active (never on Admin-only sessions).
+        if tamper_cfg.detect_vpn_interfaces {
+            if let Some(kid_profile_id) = active_kid_profile_id {
+                let interfaces = self.platform.list_network_interfaces()?;
+                let mut currently_up_vpns: HashSet<String> = HashSet::new();
+                for iface in interfaces {
+                    if !iface.is_up || !iface.is_vpn_or_tunnel {
+                        continue;
+                    }
+                    let allowed = tamper_cfg.allowed_vpn_interfaces.iter().any(|pat| {
+                        text_glob_matches(pat, &iface.name)
+                            || text_glob_matches(pat, &iface.description)
+                    });
+                    if allowed {
+                        continue;
+                    }
+                    let key = iface.name.to_ascii_lowercase();
+                    currently_up_vpns.insert(key.clone());
+                    if self.active_vpn_alerted.insert(key) {
+                        let _ = self.store.enqueue_outbox(
+                            now_epoch,
+                            "VpnInterfaceDetected",
+                            &json!({
+                                "severity": Severity::High,
+                                "rule_id": "vpn_interface_detected",
+                                "profile_id": kid_profile_id,
+                                "interface_name": iface.name,
+                                "interface_description": iface.description,
+                                "summary": format!(
+                                    "Unauthorized VPN/TUN network interface '{}' active during kid session",
+                                    iface.name
+                                ),
+                            }),
+                        );
+                    }
+                }
+                self.active_vpn_alerted
+                    .retain(|k| currently_up_vpns.contains(k));
+            }
+        }
+
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1773,13 +2401,38 @@ fn process_belongs_to_session(
     proc_info.session_id == session.session_id && proc_info.session_id != 0
 }
 
-fn find_matching_budgeted_app<'a>(profile: &'a KidProfile, exe_path: &str) -> Option<&'a str> {
+fn find_matching_budgeted_app<'a>(
+    profile: &'a KidProfile,
+    proc_info: &RunningProcess,
+) -> Option<&'a BudgetedAppRule> {
     for rule in &profile.app_rules.budgeted {
-        if path_glob_matches(&rule.path_glob, exe_path) {
-            return Some(rule.name.as_str());
+        if app_rule_matches(
+            &rule.path_glob,
+            rule.cmdline_glob.as_deref(),
+            rule.parent_path_glob.as_deref(),
+            &proc_info.exe_path,
+            proc_info.cmdline.as_deref(),
+            proc_info.parent_exe_path.as_deref(),
+        ) {
+            return Some(rule);
         }
     }
     None
+}
+
+fn is_process_foreground_for_session(
+    activity: Option<&SessionActivity>,
+    exe_path: &str,
+) -> bool {
+    let Some(act) = activity else {
+        return true;
+    };
+    let active_base = extract_basename(&act.active_process_name);
+    if active_base.is_empty() {
+        return true;
+    }
+    let proc_base = extract_basename(exe_path);
+    proc_base.eq_ignore_ascii_case(active_base)
 }
 
 fn default_escalation_config() -> EscalationConfig {
@@ -1795,6 +2448,24 @@ fn default_escalation_config() -> EscalationConfig {
             critical: 100,
         },
     }
+}
+
+fn is_vm_wsl_or_tor_process(basename_lower: &str) -> bool {
+    const EXACT_NAMES: &[&str] = &[
+        "wsl.exe",
+        "wslhost.exe",
+        "vmmem",
+        "vmmemwsl",
+        "vmware-vmx.exe",
+        "vmware-vmx",
+        "virtualboxvm.exe",
+        "virtualboxvm",
+        "vboxheadless.exe",
+        "vboxheadless",
+        "tor.exe",
+        "tor",
+    ];
+    EXACT_NAMES.contains(&basename_lower) || basename_lower.starts_with("qemu-system-")
 }
 
 fn format_utc_iso8601(epoch_secs: u64) -> String {

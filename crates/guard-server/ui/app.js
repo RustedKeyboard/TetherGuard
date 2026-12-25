@@ -367,6 +367,99 @@
     setNavBadge("nav-unassigned-badge", data.unassigned_accounts_count || 0);
 
     renderKidsGrid(data);
+    loadWeeklyDigest().catch(() => {});
+  }
+
+  async function loadWeeklyDigest() {
+    const grid = $("weekly-digest-grid");
+    if (!grid) return;
+    const res = await apiFetch("/api/v1/digest/weekly?days=7");
+    const d = res && res.digest;
+    if (!d) return;
+    const rangeEl = $("weekly-digest-range");
+    if (rangeEl) {
+      rangeEl.textContent =
+        d.start_date +
+        " to " +
+        d.end_date +
+        " — Household Total: " +
+        Math.floor(d.household_total_screen_minutes / 60) +
+        "h " +
+        (d.household_total_screen_minutes % 60) +
+        "m";
+    }
+    grid.textContent = "";
+    if (!d.kids || d.kids.length === 0) {
+      grid.appendChild(el("div", { className: "muted" }, "No kid profiles to summarize yet."));
+      return;
+    }
+    d.kids.forEach((k) => {
+      const card = el("div", { className: "kid-card" });
+      const head = el("div", { className: "row-between" });
+      head.appendChild(el("strong", null, k.display_name));
+      head.appendChild(
+        el(
+          "span",
+          { className: "badge" + (k.trust_mode ? " sev-low" : "") },
+          k.trust_mode ? "Trust Mode" : k.daily_average_minutes + "m/day avg"
+        )
+      );
+      card.appendChild(head);
+
+      const totalHrs = Math.floor(k.total_screen_minutes / 60);
+      const totalRem = k.total_screen_minutes % 60;
+      const bankSign = k.time_bank_delta >= 0 ? "+" : "";
+      card.appendChild(
+        el(
+          "div",
+          { className: "muted" },
+          "7-Day Screen Time: " +
+            totalHrs +
+            "h " +
+            totalRem +
+            "m · Time Bank: " +
+            k.end_bank_minutes +
+            "m (" +
+            bankSign +
+            k.time_bank_delta +
+            "m)"
+        )
+      );
+
+      const appsText =
+        k.top_apps && k.top_apps.length > 0
+          ? k.top_apps
+              .slice(0, 3)
+              .map((a) => a.app_name + " (" + a.minutes + "m)")
+              .join(", ")
+          : "None recorded";
+      card.appendChild(el("div", { className: "muted" }, "Top Apps: " + appsText));
+
+      const domsText =
+        k.top_blocked_domains && k.top_blocked_domains.length > 0
+          ? k.top_blocked_domains
+              .slice(0, 3)
+              .map((x) => x.domain + " (" + x.count + "x)")
+              .join(", ")
+          : "None";
+      card.appendChild(el("div", { className: "muted" }, "Top Blocked: " + domsText));
+      grid.appendChild(card);
+    });
+  }
+
+  async function dispatchWeeklyDigestNow() {
+    try {
+      const res = await apiFetch("/api/v1/digest/weekly/dispatch", {
+        method: "POST",
+        body: JSON.stringify({ days: 7 }),
+      });
+      if (res && res.dispatched) {
+        showToast("Weekly Family Digest generated & dispatched");
+        await loadWeeklyDigest();
+      }
+    } catch (err) {
+      showToast(err.message || "Failed to dispatch weekly digest", true);
+    }
   }
 
   function renderKidsGrid(data) {
@@ -649,7 +742,19 @@
         row.appendChild(minsInput);
         details.appendChild(row);
       } else if (item.event_kind === "InstallBlocked") {
+        if (item.file_name) {
+          const sizeLabel =
+            typeof item.file_size_bytes === "number" && item.file_size_bytes > 0
+              ? " (" + (item.file_size_bytes >= 1048576
+                  ? (item.file_size_bytes / 1048576).toFixed(1) + " MB"
+                  : Math.max(1, Math.round(item.file_size_bytes / 1024)) + " KB") + ")"
+              : "";
+          details.appendChild(el("div", null, "File: " + item.file_name + sizeLabel));
+        }
         details.appendChild(el("div", { className: "mono-inline" }, "Path: " + (item.exe_path || "Unknown")));
+        details.appendChild(
+          el("div", { className: "muted" }, "Publisher: " + (item.verified_publisher || "Unsigned / Unverified"))
+        );
         details.appendChild(el("div", { className: "mono-inline muted" }, "SHA-256: " + (item.sha256 || "Unavailable")));
         if (item.reason) details.appendChild(el("div", { className: "muted" }, "Reason: " + item.reason));
         const permLabel = el("label", { className: "checkbox-row compact" });
@@ -670,7 +775,9 @@
       const actionRow = el("div", { className: "kid-actions" });
       const approveLabel =
         item.event_kind === "InstallBlocked"
-          ? "Approve (30m Allow)"
+          ? item.sha256
+            ? "Approve This File (SHA-256)"
+            : "Approve (30m Allow)"
           : item.event_kind === "UsbBlocked"
           ? "Approve & Whitelist USB"
           : item.event_kind === "DnsBlocked"
@@ -916,18 +1023,50 @@
   }
 
   async function loadPolicyAndRules() {
-    const [pData, rData] = await Promise.all([
+    const [pData, rData, presetData] = await Promise.all([
       apiFetch("/api/v1/policy"),
       apiFetch("/api/v1/rules"),
+      apiFetch("/api/v1/presets").catch(() => ({ presets: [] })),
     ]);
     state.policy = pData.policy;
     state.rulesToml = rData.rules_toml;
+    state.agePresets = (presetData && presetData.presets) || [];
     $("policy-editor").value = JSON.stringify(pData.policy, null, 2);
     $("rules-editor").value = rData.rules_toml;
+    populatePresetSelector();
     $("rules-count-badge").textContent = String(rData.rule_count || 0) + " rules";
 
     populateProfileSelector();
     renderVisualPolicyForSelectedProfile();
+  }
+
+  function populatePresetSelector() {
+    const sel = $("policy-preset-select");
+    if (!sel) return;
+    sel.textContent = "";
+    const presets = state.agePresets || [];
+    presets.forEach((pr) => {
+      sel.appendChild(el("option", { value: pr.id }, pr.label));
+    });
+  }
+
+  async function applySelectedAgePreset() {
+    const sel = $("policy-preset-select");
+    if (!sel || !sel.value || !state.selectedProfileId) return;
+    try {
+      const res = await apiFetch("/api/v1/presets/apply", {
+        method: "POST",
+        body: JSON.stringify({
+          preset_id: sel.value,
+          profile_id: state.selectedProfileId,
+        }),
+      });
+      showToast("Applied preset '" + res.preset_id + "' to " + res.profile_id + " (" + res.revision_id + ")");
+      await loadPolicyAndRules();
+      await loadOverview();
+    } catch (err) {
+      showToast(err.message || "Failed to apply age preset", true);
+    }
   }
 
   function populateProfileSelector() {
@@ -1750,6 +1889,12 @@
       state.selectedProfileId = ev.target.value;
       renderVisualPolicyForSelectedProfile();
     });
+    if ($("btn-apply-preset")) {
+      $("btn-apply-preset").addEventListener("click", applySelectedAgePreset);
+    }
+    if ($("btn-dispatch-digest")) {
+      $("btn-dispatch-digest").addEventListener("click", dispatchWeeklyDigestNow);
+    }
 
     [
       "vp-weekday-mins", "vp-weekend-mins", "vp-bank-enabled", "vp-bank-pct", "vp-bank-max",

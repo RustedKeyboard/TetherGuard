@@ -1,9 +1,10 @@
 use guard_policy::{
-    apply_chore_reward, bind_discovered_account, compute_end_of_day_rollover, evaluate_app_launch,
-    evaluate_budget, evaluate_curfew, evaluate_dns_query, evaluate_install, evaluate_usb_device,
-    is_holiday, is_homework_mode_active, resolve_account, AccountResolution, AlertEscalationEngine,
-    AllowInstallsClaims, AppLaunchContext, BindOutcome, BudgetState, CurfewSource,
-    DiscoveredAccount, DnsDecision, InstallCheckContext, LocalDate, LocalDateTime, LocalTime,
+    app_rule_matches, apply_chore_reward, bind_discovered_account, compute_end_of_day_rollover,
+    evaluate_app_launch, evaluate_budget, evaluate_curfew, evaluate_dns_query, evaluate_install,
+    evaluate_usb_device, is_holiday, is_homework_mode_active, resolve_account, AccountResolution,
+    AgentToHelper, AlertEscalationEngine, AllowInstallsClaims, AppLaunchContext, BindOutcome,
+    BudgetState, BudgetedAppRule, CurfewSource, DiscoveredAccount, DnsDecision, GuardAgentEvent,
+    GuardServerCommand, HelperToAgent, InstallCheckContext, LocalDate, LocalDateTime, LocalTime,
     OfflineTotpConfig, OfflineTotpVerifier, PolicyAction, PolicyDocument, PolicyError, RuleScanner,
     RuleSource, RulesDocument, SelfProtectionScope, Severity, SignedAllowInstallsToken,
     UnassignedAccountMode, UsbDecision, ADMIN_GROUP_SID,
@@ -227,6 +228,8 @@ fn app_launch_install_blocker_usb_and_dns_enforce_policy_and_trust_mode() {
         &self_protect,
         AppLaunchContext {
             exe_path: "C:\\ProgramData\\TetherGuard\\guard-agent.exe",
+            cmdline: None,
+            parent_exe_path: None,
             dt: midnight,
             daily_budget_remaining_mins: 0,
             app_used_minutes_today: 999,
@@ -241,6 +244,8 @@ fn app_launch_install_blocker_usb_and_dns_enforce_policy_and_trust_mode() {
         &self_protect,
         AppLaunchContext {
             exe_path: "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+            cmdline: None,
+            parent_exe_path: None,
             dt: afternoon_1500,
             daily_budget_remaining_mins: 100,
             app_used_minutes_today: 0,
@@ -256,6 +261,8 @@ fn app_launch_install_blocker_usb_and_dns_enforce_policy_and_trust_mode() {
         &self_protect,
         AppLaunchContext {
             exe_path: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+            cmdline: None,
+            parent_exe_path: None,
             dt: afternoon_1500,
             daily_budget_remaining_mins: 100,
             app_used_minutes_today: 0,
@@ -270,6 +277,8 @@ fn app_launch_install_blocker_usb_and_dns_enforce_policy_and_trust_mode() {
         &self_protect,
         AppLaunchContext {
             exe_path: "C:\\Users\\kid1\\AppData\\Local\\Roblox\\Versions\\v1\\RobloxPlayerBeta.exe",
+            cmdline: None,
+            parent_exe_path: None,
             dt: afternoon_1500,
             daily_budget_remaining_mins: 60,
             app_used_minutes_today: 0,
@@ -283,6 +292,8 @@ fn app_launch_install_blocker_usb_and_dns_enforce_policy_and_trust_mode() {
         &self_protect,
         AppLaunchContext {
             exe_path: "C:\\Users\\kid1\\AppData\\Local\\Roblox\\Versions\\v1\\RobloxPlayerBeta.exe",
+            cmdline: None,
+            parent_exe_path: None,
             dt: afternoon_1715,
             daily_budget_remaining_mins: 30,
             app_used_minutes_today: 10,
@@ -297,6 +308,8 @@ fn app_launch_install_blocker_usb_and_dns_enforce_policy_and_trust_mode() {
         &self_protect,
         AppLaunchContext {
             exe_path: "C:\\Users\\kid2\\AppData\\Local\\Discord\\app-1.0\\Discord.exe",
+            cmdline: None,
+            parent_exe_path: None,
             dt: LocalDateTime::new(normal_weekday, LocalTime::parse("18:00").unwrap()),
             daily_budget_remaining_mins: 0,
             app_used_minutes_today: 95,
@@ -501,4 +514,260 @@ fn offline_totp_parent_unlock_end_to_end() {
     // Next 30s window succeeds.
     let next_code = verifier.generate_at(epoch + 30).unwrap();
     assert!(verifier.verify_at(&next_code, epoch + 30).unwrap());
+}
+
+#[test]
+fn phase12_cmdline_and_parent_glob_matching_soft_landing_defaults_and_proto_roundtrip() {
+    // 1. Existing policy.example.json deserializes with default SoftLandingConfig.
+    let mut policy = load_example_policy();
+    assert!(policy.defaults.soft_landing.lock_session_on_budget_exhausted);
+    assert_eq!(
+        policy.defaults.soft_landing.curfew_warning_thresholds_mins,
+        vec![15, 5, 1]
+    );
+    assert_eq!(policy.defaults.soft_landing.graceful_close_secs, 15);
+    assert!(policy.defaults.soft_landing.notify_on_parent_snapshot);
+
+    // 2. cmdline_glob distinguishes Minecraft (`javaw.exe` + `*minecraft*`) from generic Java IDE.
+    let mc_rule = BudgetedAppRule {
+        name: "Minecraft Java".to_string(),
+        path_glob: "javaw.exe".to_string(),
+        cmdline_glob: Some("*minecraft*".to_string()),
+        parent_path_glob: None,
+        daily_cap_minutes: Some(30),
+        allowed_window: None,
+        count_in_background: false,
+    };
+    assert!(app_rule_matches(
+        &mc_rule.path_glob,
+        mc_rule.cmdline_glob.as_deref(),
+        mc_rule.parent_path_glob.as_deref(),
+        r"C:\Program Files\Java\bin\javaw.exe",
+        Some(r"javaw.exe -Xmx2G -Dminecraft.launcher.brand=minecraft-launcher net.minecraft.client.main.Main"),
+        Some(r"C:\Program Files\Minecraft Launcher\MinecraftLauncher.exe"),
+    ));
+    assert!(!app_rule_matches(
+        &mc_rule.path_glob,
+        mc_rule.cmdline_glob.as_deref(),
+        mc_rule.parent_path_glob.as_deref(),
+        r"C:\Program Files\Java\bin\javaw.exe",
+        Some(r"javaw.exe -jar C:\School\BlueJ\bluej.jar"),
+        Some(r"C:\School\BlueJ\bluej.exe"),
+    ));
+
+    // 3. parent_path_glob matches child processes launched by Steam while ignoring standalone launches.
+    let steam_child_rule = BudgetedAppRule {
+        name: "Steam Games".to_string(),
+        path_glob: "*.exe".to_string(),
+        cmdline_glob: None,
+        parent_path_glob: Some("*\\Steam\\steam.exe".to_string()),
+        daily_cap_minutes: Some(45),
+        allowed_window: None,
+        count_in_background: false,
+    };
+    policy.profiles[0].app_rules.budgeted.push(mc_rule);
+    policy.profiles[0].app_rules.budgeted.push(steam_child_rule);
+
+    let self_protect = SelfProtectionScope::default();
+    let younger = policy.profile("kid_younger").unwrap();
+    let dt = LocalDateTime::new(
+        LocalDate::new(2026, 12, 8).unwrap(),
+        LocalTime::new(14, 0).unwrap(),
+    );
+
+    // Steam child exceeding 45m cap -> blocked with budgeted_cap:Steam Games.
+    let steam_over_cap = evaluate_app_launch(
+        &policy,
+        younger,
+        &self_protect,
+        AppLaunchContext {
+            exe_path: r"C:\Games\IndieGame\game.exe",
+            cmdline: Some("game.exe"),
+            parent_exe_path: Some(r"C:\Program Files (x86)\Steam\steam.exe"),
+            dt,
+            daily_budget_remaining_mins: 60,
+            app_used_minutes_today: 45,
+        },
+    );
+    assert_eq!(steam_over_cap.action, PolicyAction::Block);
+    assert_eq!(
+        steam_over_cap.matched_rule.as_deref(),
+        Some("budgeted_cap:Steam Games")
+    );
+
+    // Same exe launched directly (not by Steam) is NOT matched by the Steam parent rule.
+    let standalone_ok = evaluate_app_launch(
+        &policy,
+        younger,
+        &self_protect,
+        AppLaunchContext {
+            exe_path: r"C:\Games\IndieGame\game.exe",
+            cmdline: Some("game.exe"),
+            parent_exe_path: Some(r"C:\Windows\explorer.exe"),
+            dt,
+            daily_budget_remaining_mins: 60,
+            app_used_minutes_today: 45,
+        },
+    );
+    assert_eq!(standalone_ok.action, PolicyAction::Allow);
+
+    // 4. Round-trip serialization for new Phase 12 tunnel & IPC protocol variants.
+    let mut app_deltas = std::collections::BTreeMap::new();
+    app_deltas.insert("Roblox".to_string(), 120u64);
+    let delta_ev = GuardAgentEvent::UsageDeltaReport {
+        report_id: "rep-123".to_string(),
+        machine_id: "KIDS-PC-01".to_string(),
+        profile_id: "kid_younger".to_string(),
+        os_user_id: "S-1-5-21-1-2-3-1005".to_string(),
+        local_date: "2026-12-08".to_string(),
+        delta_used_seconds: 180,
+        app_usage_deltas: app_deltas.clone(),
+    };
+    let roundtrip_ev: GuardAgentEvent =
+        serde_json::from_str(&serde_json::to_string(&delta_ev).unwrap()).unwrap();
+    assert!(matches!(
+        roundtrip_ev,
+        GuardAgentEvent::UsageDeltaReport {
+            delta_used_seconds: 180,
+            ..
+        }
+    ));
+
+    let sync_cmd = GuardServerCommand::BudgetPoolSync {
+        profile_id: "kid_younger".to_string(),
+        local_date: "2026-12-08".to_string(),
+        pooled_used_seconds: 600,
+        banked_minutes: 15,
+        chore_bonus_minutes: 20,
+        parent_bonus_minutes: 30,
+        lease_seconds: 600,
+        lease_expires_at_epoch: 1_765_100_600,
+        pooled_app_used_seconds: app_deltas,
+    };
+    let roundtrip_cmd: GuardServerCommand =
+        serde_json::from_str(&serde_json::to_string(&sync_cmd).unwrap()).unwrap();
+    assert!(matches!(
+        roundtrip_cmd,
+        GuardServerCommand::BudgetPoolSync {
+            pooled_used_seconds: 600,
+            parent_bonus_minutes: 30,
+            ..
+        }
+    ));
+
+    let bonus_ipc = HelperToAgent::BonusTimeRequest {
+        requested_minutes: 30,
+        reason: "Finishing math project".to_string(),
+    };
+    assert_eq!(
+        serde_json::from_str::<HelperToAgent>(&serde_json::to_string(&bonus_ipc).unwrap()).unwrap(),
+        bonus_ipc
+    );
+
+    let flag_ipc = HelperToAgent::FlagToParent {
+        note: "Pop-up looked suspicious".to_string(),
+        jpeg_base64: Some("abc123".to_string()),
+        width: 800,
+        height: 600,
+    };
+    assert_eq!(
+        serde_json::from_str::<HelperToAgent>(&serde_json::to_string(&flag_ipc).unwrap()).unwrap(),
+        flag_ipc
+    );
+
+    let res_ipc = AgentToHelper::RequestResult {
+        ok: true,
+        message: "Sent to parent".to_string(),
+    };
+    assert_eq!(
+        serde_json::from_str::<AgentToHelper>(&serde_json::to_string(&res_ipc).unwrap()).unwrap(),
+        res_ipc
+    );
+}
+
+#[test]
+fn phase13_tamper_detection_and_quarantine_defaults_and_text_glob_matching() {
+    let policy = load_example_policy();
+    // Existing policy.example.json deserializes cleanly with default TamperDetectionConfig & quarantine fields.
+    assert!(policy.defaults.tamper_detection.enabled);
+    assert!(policy.defaults.tamper_detection.detect_vpn_interfaces);
+    assert!(policy.defaults.tamper_detection.allowed_vpn_interfaces.is_empty());
+    assert!(policy.defaults.tamper_detection.detect_boot_and_sleep_gaps);
+    assert_eq!(policy.defaults.tamper_detection.heartbeat_gap_alert_secs, 900);
+    assert!(policy.defaults.tamper_detection.detect_vm_and_wsl_processes);
+    assert!(!policy.defaults.tamper_detection.block_unauthorized_vm_wsl);
+
+    assert!(policy.defaults.install_blocker.watch_downloads_quarantine);
+    assert!(policy
+        .defaults
+        .install_blocker
+        .quarantine_extensions
+        .iter()
+        .any(|e| e == ".exe"));
+    assert!(policy
+        .defaults
+        .install_blocker
+        .quarantine_extensions
+        .iter()
+        .any(|e| e == ".msi"));
+    assert!(policy
+        .defaults
+        .install_blocker
+        .quarantine_extensions
+        .iter()
+        .any(|e| e == ".appimage"));
+
+    // Case-insensitive wildcard matching for VPN interface allowlists.
+    assert!(guard_policy::text_glob_matches("Tailscale*", "tailscale0"));
+    assert!(guard_policy::text_glob_matches("*wireguard*", "WireGuard Tunnel"));
+    assert!(!guard_policy::text_glob_matches("Tailscale*", "NordLynx"));
+}
+
+#[test]
+fn phase14_age_tiered_presets_validate_and_preserve_bound_accounts_into_trust_mode() {
+    let presets = guard_policy::list_age_presets();
+    assert_eq!(presets.len(), 4);
+    assert_eq!(presets[0].id, "ages_6_9");
+    assert!(!presets[0].trust_mode);
+    assert_eq!(presets[3].id, "ages_16_plus_trust");
+    assert!(presets[3].trust_mode);
+
+    // Every preset builds a profile that passes full PolicyDocument validation.
+    let base_policy = load_example_policy();
+    for preset in &presets {
+        let mut doc = base_policy.clone();
+        let prof = guard_policy::build_profile_from_preset(
+            &preset.id,
+            &format!("kid_{}", preset.id),
+            &preset.label,
+            vec!["kid_test".to_string()],
+        )
+        .expect("build profile from preset");
+        doc.profiles.push(prof);
+        doc.validate()
+            .unwrap_or_else(|e| panic!("Preset '{}' failed PolicyDocument::validate(): {}", preset.id, e));
+    }
+
+    // Applying ages_16_plus_trust to an existing bound profile preserves bound_accounts & auto_match_usernames.
+    let mut doc = load_example_policy();
+    let original_bounds = doc.profile("kid_younger").unwrap().bound_accounts.clone();
+    let original_autos = doc.profile("kid_younger").unwrap().auto_match_usernames.clone();
+    assert!(!original_bounds.is_empty());
+
+    guard_policy::apply_preset_to_profile(
+        doc.profile_mut("kid_younger").unwrap(),
+        "ages_16_plus_trust",
+    )
+    .expect("apply trust preset");
+    doc.validate().expect("policy remains valid");
+
+    let updated = doc.profile("kid_younger").unwrap();
+    assert!(updated.trust_mode);
+    assert_eq!(updated.budgets.weekday_minutes, 180);
+    assert_eq!(updated.bound_accounts, original_bounds);
+    assert_eq!(updated.auto_match_usernames, original_autos);
+    assert!(doc.defaults.exempt_admin_accounts);
+
+    // Unknown preset returns a clean validation error.
+    assert!(guard_policy::build_profile_from_preset("ages_unknown", "k", "K", vec![]).is_err());
 }

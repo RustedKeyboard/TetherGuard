@@ -4,9 +4,13 @@
 //! so `cargo test --workspace` compiles and passes identically on Windows and Linux.
 
 use crate::error::AgentError;
-use crate::platform::{compute_file_sha256_streaming, ActiveSession, HostPlatform, RunningProcess};
+use crate::platform::{
+    compute_file_sha256_streaming, is_vpn_or_tunnel_interface_name, scan_downloads_dir,
+    ActiveSession, DownloadedFileInfo, HostBootInfo, HostPlatform, NetworkInterfaceInfo,
+    RunningProcess,
+};
 use guard_policy::{normalize_sid, DiscoveredAccount, HardwareCurfewActions, ADMIN_GROUP_SID};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, OsStr};
 use std::net::IpAddr;
 use std::os::windows::ffi::OsStrExt;
@@ -15,8 +19,8 @@ use std::path::Path;
 use std::process::Command;
 use std::ptr::{null, null_mut};
 
-use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, MAX_PATH};
+use windows_sys::core::{BOOL, GUID};
+use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, HWND, LPARAM, MAX_PATH};
 use windows_sys::Win32::NetworkManagement::NetManagement::{
     NetApiBufferFree, NetUserEnum, NetUserGetLocalGroups, FILTER_NORMAL_ACCOUNT,
     LG_INCLUDE_INDIRECT, LOCALGROUP_USERS_INFO_0, MAX_PREFERRED_LENGTH, NERR_Success,
@@ -45,6 +49,9 @@ use windows_sys::Win32::System::RemoteDesktop::{
 use windows_sys::Win32::System::Threading::{
     OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, TerminateProcess, CREATE_NO_WINDOW,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetSystemMetrics, GetWindowThreadProcessId, PostMessageW, SM_CLEANBOOT, WM_CLOSE,
 };
 
 const WTS_USER_NAME: i32 = 5;
@@ -446,6 +453,7 @@ impl HostPlatform for NativeHostPlatform {
         let mut sys = sysinfo::System::new().map_err(|e| AgentError::Platform(e.to_string()))?;
         sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
         let mut seen = HashSet::new();
+        let mut exe_by_pid: HashMap<u32, String> = HashMap::new();
         let mut out = Vec::new();
         for (pid, proc_info) in sys.processes() {
             let raw_pid = pid.as_u32();
@@ -457,19 +465,45 @@ impl HostPlatform for NativeHostPlatform {
             let Some(exe_path) = exe_path else {
                 continue;
             };
+            exe_by_pid.insert(raw_pid, exe_path.clone());
             let mut session_id: u32 = 0;
             unsafe {
                 let _ = ProcessIdToSessionId(raw_pid, &mut session_id);
             }
             let owner_sid = query_process_identity(raw_pid).map(|(_, sid, _)| sid);
             let is_removable_drive = is_path_on_removable_drive(&exe_path);
+            let parent_pid = proc_info.parent().map(|p| p.as_u32());
+            let cmdline = {
+                let parts: Vec<String> = proc_info
+                    .cmd()
+                    .iter()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(parts.join(" "))
+                }
+            };
             out.push(RunningProcess {
                 pid: raw_pid,
                 session_id,
                 owner_sid,
                 exe_path,
                 is_removable_drive,
+                parent_pid,
+                parent_exe_path: None,
+                cmdline,
             });
+        }
+        for proc_entry in &mut out {
+            if let Some(ppid) = proc_entry.parent_pid {
+                proc_entry.parent_exe_path = exe_by_pid
+                    .get(&ppid)
+                    .cloned()
+                    .or_else(|| query_process_image_path(ppid));
+            }
         }
         Ok(out)
     }
@@ -561,6 +595,47 @@ impl HostPlatform for NativeHostPlatform {
             }
             publisher
         }
+    }
+
+    fn request_graceful_close(&self, pid: u32) -> Result<bool, AgentError> {
+        if pid == std::process::id() {
+            return Err(AgentError::Platform(
+                "Refusing to close self guard-agent process".to_string(),
+            ));
+        }
+        struct CloseCtx {
+            target_pid: u32,
+            posted: usize,
+        }
+        unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &mut *(lparam as *mut CloseCtx);
+            let mut win_pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut win_pid);
+            if win_pid == ctx.target_pid {
+                if PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 {
+                    ctx.posted += 1;
+                }
+            }
+            1
+        }
+        let mut ctx = CloseCtx {
+            target_pid: pid,
+            posted: 0,
+        };
+        unsafe {
+            EnumWindows(Some(enum_cb), &mut ctx as *mut CloseCtx as LPARAM);
+        }
+        if ctx.posted > 0 {
+            return Ok(true);
+        }
+        // Fallback for Session 0 LocalSystem service -> user-session GUI/console apps.
+        let status = Command::new("taskkill.exe")
+            .args(["/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        Ok(status)
     }
 
     fn terminate_process(&self, pid: u32) -> Result<(), AgentError> {
@@ -733,5 +808,62 @@ impl HostPlatform for NativeHostPlatform {
             return Ok(());
         }
         self.set_system_dns(fallback_addrs)
+    }
+
+    fn list_network_interfaces(&self) -> Result<Vec<NetworkInterfaceInfo>, AgentError> {
+        let mut out = Vec::new();
+        if let Ok(networks) = sysinfo::Networks::new_with_refreshed_list() {
+            for (raw_name, data) in &networks {
+                let name = raw_name.to_string_lossy().into_owned();
+                let is_up = !data.ip_networks().is_empty()
+                    || data.total_received() > 0
+                    || data.total_transmitted() > 0;
+                let is_vpn = is_vpn_or_tunnel_interface_name(&name, &name);
+                out.push(NetworkInterfaceInfo {
+                    description: name.clone(),
+                    name,
+                    is_up,
+                    is_vpn_or_tunnel: is_vpn,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    fn host_boot_info(&self) -> Result<HostBootInfo, AgentError> {
+        let clean_boot = unsafe { GetSystemMetrics(SM_CLEANBOOT) };
+        let (safe_mode, safe_mode_detail) = match clean_boot {
+            1 => (true, Some("Windows Safe Mode (Fail-safe boot)".to_string())),
+            2 => (
+                true,
+                Some("Windows Safe Mode with Networking".to_string()),
+            ),
+            _ => (false, None),
+        };
+        Ok(HostBootInfo {
+            safe_mode,
+            safe_mode_detail,
+            uptime_secs: sysinfo::System::uptime().unwrap_or(0),
+        })
+    }
+
+    fn list_user_downloads(
+        &self,
+        _user_sid: &str,
+        username: &str,
+        extensions: &[String],
+    ) -> Result<Vec<DownloadedFileInfo>, AgentError> {
+        let leaf = username
+            .rsplit('\\')
+            .next()
+            .unwrap_or(username)
+            .trim();
+        if leaf.is_empty() || leaf.contains("..") {
+            return Ok(Vec::new());
+        }
+        let dir = std::path::PathBuf::from(r"C:\Users")
+            .join(leaf)
+            .join("Downloads");
+        Ok(scan_downloads_dir(&dir, extensions))
     }
 }

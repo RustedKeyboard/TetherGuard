@@ -3,7 +3,7 @@ use crate::error::ServerError;
 use crate::event_bus::ServerEvent;
 use crate::state::AppState;
 use crate::tunnel_server::{
-    broadcast_policy_update, issue_and_push_allow_installs_token, send_bonus_minutes,
+    broadcast_policy_update, credit_and_sync_pool_bonus, issue_and_push_allow_installs_token,
     send_hardware_controls, send_homework_toggle, send_lock_session, send_request_snapshot,
     send_toggle_holiday_mode, send_toggle_trust_mode,
 };
@@ -198,8 +198,14 @@ pub async fn execute_kid_action(
                     "minutes must be between 1 and 480".to_string(),
                 ));
             }
-            let delivered =
-                send_bonus_minutes(state, profile_id, minutes, machine_id.as_deref()).await;
+            let delivered = credit_and_sync_pool_bonus(
+                state,
+                profile_id,
+                minutes,
+                false,
+                machine_id.as_deref(),
+            )
+            .await;
             state.set_remote_lock(profile_id, false);
             state.record_audit(
                 &actor.id,
@@ -545,8 +551,14 @@ pub async fn resolve_approval_item(
                 })
                 .unwrap_or(30)
                 .clamp(1, 480);
-            let delivered =
-                send_bonus_minutes(state, &profile_id, mins, Some(&ev.machine_id)).await;
+            let delivered = credit_and_sync_pool_bonus(
+                state,
+                &profile_id,
+                mins,
+                false,
+                Some(&ev.machine_id),
+            )
+            .await;
             result_detail = json!({
                 "action": "grant_bonus",
                 "profile_id": profile_id,
@@ -583,8 +595,14 @@ pub async fn resolve_approval_item(
                 })
                 .unwrap_or(20)
                 .clamp(1, 480);
-            let delivered =
-                send_bonus_minutes(state, &profile_id, reward_mins, Some(&ev.machine_id)).await;
+            let delivered = credit_and_sync_pool_bonus(
+                state,
+                &profile_id,
+                reward_mins,
+                true,
+                Some(&ev.machine_id),
+            )
+            .await;
             result_detail = json!({
                 "action": "approve_chore",
                 "profile_id": profile_id,
@@ -670,9 +688,16 @@ pub async fn resolve_approval_item(
                 sha256.clone(),
             )
             .await?;
-            state.set_install_mode_until(&profile_id, now.saturating_add(duration * 60));
+            let approval_scope = if sha256.is_some() {
+                "single_sha256"
+            } else {
+                // Only open a broad timed install window when no SHA-256 hash was captured.
+                state.set_install_mode_until(&profile_id, now.saturating_add(duration * 60));
+                "timed_window"
+            };
             result_detail = json!({
                 "action": "approve_executable",
+                "approval_scope": approval_scope,
                 "profile_id": profile_id,
                 "exe_path": exe_path,
                 "sha256": sha256,

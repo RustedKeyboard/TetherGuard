@@ -281,6 +281,40 @@ pub fn dispatch_server_command(
                 }]),
             }
         }
+        GuardServerCommand::BudgetPoolSync {
+            profile_id,
+            local_date,
+            pooled_used_seconds,
+            banked_minutes,
+            chore_bonus_minutes,
+            parent_bonus_minutes,
+            lease_seconds: _,
+            lease_expires_at_epoch,
+            pooled_app_used_seconds,
+        } => {
+            let ok = engine.apply_budget_pool_sync(
+                &profile_id,
+                &local_date,
+                pooled_used_seconds,
+                banked_minutes,
+                chore_bonus_minutes,
+                parent_bonus_minutes,
+                lease_expires_at_epoch,
+                &pooled_app_used_seconds,
+            )?;
+            Ok(vec![GuardAgentEvent::CommandAck {
+                command: "budget_pool_sync".to_string(),
+                ok,
+                detail: if ok {
+                    format!(
+                        "Reconciled pooled budget for '{}' ({}s used)",
+                        profile_id, pooled_used_seconds
+                    )
+                } else {
+                    format!("Unknown profile '{}' or invalid date", profile_id)
+                },
+            }])
+        }
     }
 }
 
@@ -481,7 +515,7 @@ where
             tokio::select! {
                 _ = hb_task_cancel.cancelled() => break,
                 _ = ticker.tick() => {
-                    let (hb, pending, maybe_inv) = {
+                    let (hb, pending, delta_reports, maybe_inv) = {
                         let mut guard = hb_engine.lock().await;
                         let machine_id = guard.config().machine_id.clone();
                         let now_epoch = now_unix_epoch();
@@ -498,6 +532,7 @@ where
                             kid_statuses,
                         };
                         let pending = guard.store().peek_outbox(50).unwrap_or_default();
+                        let delta_reports = guard.drain_usage_delta_reports().unwrap_or_default();
                         let current_inv = guard.collect_account_inventory().unwrap_or_default();
                         let inv_ev = if current_inv != hb_last_inventory && !current_inv.is_empty() {
                             hb_last_inventory = current_inv.clone();
@@ -510,11 +545,18 @@ where
                         } else {
                             None
                         };
-                        (hb, pending, inv_ev)
+                        (hb, pending, delta_reports, inv_ev)
                     };
                     if let Ok(frame) = WireFrame::control(&hb) {
                         if hb_tx.send(frame).await.is_err() {
                             break;
+                        }
+                    }
+                    for delta_ev in delta_reports {
+                        if let Ok(frame) = WireFrame::control(&delta_ev) {
+                            if hb_tx.send(frame).await.is_err() {
+                                break;
+                            }
                         }
                     }
                     if let Some(inv_ev) = maybe_inv {

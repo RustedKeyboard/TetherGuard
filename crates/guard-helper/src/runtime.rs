@@ -205,6 +205,56 @@ impl HelperRuntime {
                             )
                             .await?;
                         }
+                        Some(UiAction::RequestBonusTime { minutes, reason }) => {
+                            write_helper_msg(
+                                &mut write_half,
+                                &HelperToAgent::BonusTimeRequest {
+                                    requested_minutes: minutes,
+                                    reason,
+                                },
+                            )
+                            .await?;
+                        }
+                        Some(UiAction::FlagSomethingWeird { note }) => {
+                            let capturer = Arc::clone(&self.capturer);
+                            let max_width = self.config.snapshot_max_width;
+                            let quality = self.config.snapshot_jpeg_quality;
+                            let max_bytes = self.config.snapshot_max_bytes;
+                            let (jpeg_base64, width, height) = match tokio::task::spawn_blocking(
+                                move || {
+                                    capturer.capture_primary_jpeg(max_width, quality, max_bytes)
+                                },
+                            )
+                            .await
+                            {
+                                Ok(Ok(snap)) => (
+                                    Some(
+                                        base64::engine::general_purpose::STANDARD
+                                            .encode(&snap.jpeg_bytes),
+                                    ),
+                                    snap.width,
+                                    snap.height,
+                                ),
+                                Ok(Err(e)) => {
+                                    tracing::warn!(error = %e, "FlagSomethingWeird snapshot capture failed; sending note only");
+                                    (None, 0, 0)
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "FlagSomethingWeird snapshot task failed; sending note only");
+                                    (None, 0, 0)
+                                }
+                            };
+                            write_helper_msg(
+                                &mut write_half,
+                                &HelperToAgent::FlagToParent {
+                                    note,
+                                    jpeg_base64,
+                                    width,
+                                    height,
+                                },
+                            )
+                            .await?;
+                        }
                         Some(UiAction::RefreshStatus) => {
                             write_helper_msg(&mut write_half, &HelperToAgent::StatusRequest).await?;
                         }
@@ -324,6 +374,10 @@ impl HelperRuntime {
                         Ok(None)
                     }
                 }
+            }
+            AgentToHelper::RequestResult { ok, message } => {
+                self.ui.show_request_result(ok, &message);
+                Ok(None)
             }
             AgentToHelper::Error { message } => {
                 tracing::warn!(%message, "Received error from guard-agent");

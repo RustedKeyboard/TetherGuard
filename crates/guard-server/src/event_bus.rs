@@ -59,9 +59,14 @@ impl DomainEventKind {
             "ChoreSubmitted" | "ChoreCompleted" => Some(Self::ChoreSubmitted),
             "InstallBlocked" => Some(Self::InstallBlocked),
             "UsbBlocked" => Some(Self::UsbBlocked),
-            "TamperDetected" | "ClockDriftTamper" | "TamperAttempt" | "RollbackOccurred" => {
-                Some(Self::TamperDetected)
-            }
+            "TamperDetected"
+            | "ClockDriftTamper"
+            | "TamperAttempt"
+            | "RollbackOccurred"
+            | "VpnInterfaceDetected"
+            | "SafeModeBoot"
+            | "UnexplainedAgentGap"
+            | "VmWslEvasion" => Some(Self::TamperDetected),
             "ClientOffline" => Some(Self::ClientOffline),
             "KidFlagged" => Some(Self::KidFlagged),
             "UnassignedAccountDetected" | "UnassignedAccountDiscovered" => {

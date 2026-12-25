@@ -1,90 +1,376 @@
-#!/bin/bash
-# tetherguard macos-lockdown.sh
-# Handles pf anchor creation, networksetup DNS locking, launchd plists, and mobileconfig generation.
+#!/usr/bin/env bash
+# TetherGuard macOS Lockdown Script
+# Handles PF DNS lockdown anchor, LaunchDaemon plist, and Apple .mobileconfig browser policy profile
+# generation (Chrome, Edge, Firefox). Supports --dry-run, --revert, --verify, and --allowed-extensions.
 
-set -e
+set -euo pipefail
 
 DRY_RUN=0
 REVERT=0
+VERIFY=0
+BLOCK_ALL_DOWNLOADS=0
+ALLOWED_EXTENSIONS=""
+UPSTREAM_DNS_IPS="94.140.14.15,94.140.15.16,1.1.1.3,1.0.0.3"
+PROFILE_PATH="/Library/Application Support/TetherGuard/TetherGuard-BrowserLockdown.mobileconfig"
+AGENT_USER="_tetherguard"
 
-for arg in "$@"; do
-    case $arg in
+usage() {
+    cat <<EOF
+Usage: $0 [--dry-run] [--revert] [--verify] [--block-all-downloads] [--allowed-extensions id1,id2] [--upstream-dns-ips ip1,ip2] [--profile-output path]
+EOF
+    exit 1
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
         --dry-run)
             DRY_RUN=1
+            shift
             ;;
         --revert)
             REVERT=1
+            shift
+            ;;
+        --verify)
+            VERIFY=1
+            shift
+            ;;
+        --block-all-downloads)
+            BLOCK_ALL_DOWNLOADS=1
+            shift
+            ;;
+        --allowed-extensions)
+            [ $# -ge 2 ] || usage
+            ALLOWED_EXTENSIONS="$2"
+            shift 2
+            ;;
+        --upstream-dns-ips)
+            [ $# -ge 2 ] || usage
+            UPSTREAM_DNS_IPS="$2"
+            shift 2
+            ;;
+        --profile-output)
+            [ $# -ge 2 ] || usage
+            PROFILE_PATH="$2"
+            shift 2
+            ;;
+        *)
+            usage
             ;;
     esac
 done
 
 echo "TetherGuard macOS Lockdown Script"
 
-if [ "$EUID" -ne 0 ]; then
-    echo "Please run as root (sudo)."
+if [ "$DRY_RUN" -eq 0 ] && [ "$VERIFY" -eq 0 ] && [ "$EUID" -ne 0 ]; then
+    echo "Please run as root (sudo), or pass --dry-run / --verify."
     exit 1
 fi
 
-AGENT_USER="_tetherguard"
+build_mobileconfig_xml() {
+    local dl_restriction=1
+    if [ "$BLOCK_ALL_DOWNLOADS" -eq 1 ]; then
+        dl_restriction=3
+    fi
 
-if [ $REVERT -eq 1 ]; then
+    local ext_allow_xml=""
+    local ff_ext_xml="                        <key>*</key>
+                        <dict>
+                            <key>installation_mode</key>
+                            <string>blocked</string>
+                        </dict>"
+
+    if [ -n "$ALLOWED_EXTENSIONS" ]; then
+        ext_allow_xml="                        <key>ExtensionInstallAllowlist</key>
+                        <array>"
+        IFS=',' read -r -a ext_arr <<< "$ALLOWED_EXTENSIONS"
+        for ext in "${ext_arr[@]}"; do
+            ext="${ext#"${ext%%[![:space:]]*}"}"
+            ext="${ext%"${ext##*[![:space:]]}"}"
+            [ -z "$ext" ] && continue
+            ext_allow_xml="${ext_allow_xml}
+                            <string>${ext}</string>"
+            ff_ext_xml="${ff_ext_xml}
+                        <key>${ext}</key>
+                        <dict>
+                            <key>installation_mode</key>
+                            <string>allowed</string>
+                        </dict>"
+        done
+        ext_allow_xml="${ext_allow_xml}
+                        </array>"
+    fi
+
+    cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>PayloadContent</key>
+    <array>
+        <dict>
+            <key>PayloadType</key>
+            <string>com.apple.ManagedClient.preferences</string>
+            <key>PayloadVersion</key>
+            <integer>1</integer>
+            <key>PayloadIdentifier</key>
+            <string>com.tetherguard.browser.chrome</string>
+            <key>PayloadUUID</key>
+            <string>7F42B6E1-0A1D-4C2E-9F1A-000000000001</string>
+            <key>PayloadDisplayName</key>
+            <string>TetherGuard Chrome Lockdown</string>
+            <key>PayloadContent</key>
+            <dict>
+                <key>com.google.Chrome</key>
+                <dict>
+                    <key>Forced</key>
+                    <array>
+                        <dict>
+                            <key>mcx_preference_settings</key>
+                            <dict>
+                                <key>DnsOverHttpsMode</key>
+                                <string>off</string>
+                                <key>BuiltInDnsClientEnabled</key>
+                                <false/>
+                                <key>QuicAllowed</key>
+                                <false/>
+                                <key>IncognitoModeAvailability</key>
+                                <integer>1</integer>
+                                <key>BrowserGuestModeEnabled</key>
+                                <false/>
+                                <key>BrowserAddPersonEnabled</key>
+                                <false/>
+                                <key>ForceGoogleSafeSearch</key>
+                                <true/>
+                                <key>ForceYouTubeRestrict</key>
+                                <integer>2</integer>
+                                <key>DownloadRestrictions</key>
+                                <integer>${dl_restriction}</integer>
+                                <key>DeveloperToolsAvailability</key>
+                                <integer>2</integer>
+                                <key>ProxyMode</key>
+                                <string>direct</string>
+                                <key>ExtensionInstallBlocklist</key>
+                                <array>
+                                    <string>*</string>
+                                </array>
+${ext_allow_xml}
+                            </dict>
+                        </dict>
+                    </array>
+                </dict>
+            </dict>
+        </dict>
+        <dict>
+            <key>PayloadType</key>
+            <string>com.apple.ManagedClient.preferences</string>
+            <key>PayloadVersion</key>
+            <integer>1</integer>
+            <key>PayloadIdentifier</key>
+            <string>com.tetherguard.browser.edge</string>
+            <key>PayloadUUID</key>
+            <string>7F42B6E1-0A1D-4C2E-9F1A-000000000002</string>
+            <key>PayloadDisplayName</key>
+            <string>TetherGuard Edge Lockdown</string>
+            <key>PayloadContent</key>
+            <dict>
+                <key>com.microsoft.Edge</key>
+                <dict>
+                    <key>Forced</key>
+                    <array>
+                        <dict>
+                            <key>mcx_preference_settings</key>
+                            <dict>
+                                <key>DnsOverHttpsMode</key>
+                                <string>off</string>
+                                <key>BuiltInDnsClientEnabled</key>
+                                <false/>
+                                <key>QuicAllowed</key>
+                                <false/>
+                                <key>InPrivateModeAvailability</key>
+                                <integer>1</integer>
+                                <key>BrowserGuestModeEnabled</key>
+                                <false/>
+                                <key>BrowserAddPersonEnabled</key>
+                                <false/>
+                                <key>ForceGoogleSafeSearch</key>
+                                <true/>
+                                <key>ForceYouTubeRestrict</key>
+                                <integer>2</integer>
+                                <key>DownloadRestrictions</key>
+                                <integer>${dl_restriction}</integer>
+                                <key>DeveloperToolsAvailability</key>
+                                <integer>2</integer>
+                                <key>ProxyMode</key>
+                                <string>direct</string>
+                                <key>ExtensionInstallBlocklist</key>
+                                <array>
+                                    <string>*</string>
+                                </array>
+${ext_allow_xml}
+                            </dict>
+                        </dict>
+                    </array>
+                </dict>
+            </dict>
+        </dict>
+        <dict>
+            <key>PayloadType</key>
+            <string>com.apple.ManagedClient.preferences</string>
+            <key>PayloadVersion</key>
+            <integer>1</integer>
+            <key>PayloadIdentifier</key>
+            <string>com.tetherguard.browser.firefox</string>
+            <key>PayloadUUID</key>
+            <string>7F42B6E1-0A1D-4C2E-9F1A-000000000003</string>
+            <key>PayloadDisplayName</key>
+            <string>TetherGuard Firefox Lockdown</string>
+            <key>PayloadContent</key>
+            <dict>
+                <key>org.mozilla.firefox</key>
+                <dict>
+                    <key>Forced</key>
+                    <array>
+                        <dict>
+                            <key>mcx_preference_settings</key>
+                            <dict>
+                                <key>EnterprisePoliciesEnabled</key>
+                                <true/>
+                                <key>DNSOverHTTPS</key>
+                                <dict>
+                                    <key>Enabled</key>
+                                    <false/>
+                                    <key>Locked</key>
+                                    <true/>
+                                </dict>
+                                <key>DisablePrivateBrowsing</key>
+                                <true/>
+                                <key>BlockAboutConfig</key>
+                                <true/>
+                                <key>ExtensionSettings</key>
+                                <dict>
+${ff_ext_xml}
+                                </dict>
+                            </dict>
+                        </dict>
+                    </array>
+                </dict>
+            </dict>
+        </dict>
+    </array>
+    <key>PayloadDisplayName</key>
+    <string>TetherGuard Browser Lockdown</string>
+    <key>PayloadIdentifier</key>
+    <string>com.tetherguard.browser.lockdown</string>
+    <key>PayloadOrganization</key>
+    <string>TetherGuard</string>
+    <key>PayloadRemovalDisallowed</key>
+    <false/>
+    <key>PayloadScope</key>
+    <string>User</string>
+    <key>PayloadType</key>
+    <string>Configuration</string>
+    <key>PayloadUUID</key>
+    <string>7F42B6E1-0A1D-4C2E-9F1A-000000000000</string>
+    <key>PayloadVersion</key>
+    <integer>1</integer>
+</dict>
+</plist>
+EOF
+}
+
+if [ "$VERIFY" -eq 1 ]; then
+    failures=0
+    for f in /etc/pf.anchors/com.tetherguard /Library/LaunchDaemons/com.tetherguard.agent.plist "$PROFILE_PATH"; do
+        if [ -f "$f" ]; then
+            echo "[PASS] $f"
+        else
+            echo "[FAIL] Missing $f"
+            failures=$((failures + 1))
+        fi
+    done
+    if [ "$failures" -gt 0 ]; then
+        echo "Verification failed with ${failures} issue(s)."
+        exit 1
+    fi
+    echo "All macOS lockdown compliance checks passed."
+    exit 0
+fi
+
+if [ "$REVERT" -eq 1 ]; then
     echo "Reverting macOS lockdown..."
-    if [ $DRY_RUN -eq 1 ]; then
-        echo "[DRY RUN] Would remove PF anchor and disable pfctl."
-        echo "[DRY RUN] Would remove LaunchDaemon plist."
-        echo "[DRY RUN] Would remove DoH block mobileconfig."
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[DRY RUN] Would remove PF anchor /etc/pf.anchors/com.tetherguard and reload pfctl."
+        echo "[DRY RUN] Would remove /Library/LaunchDaemons/com.tetherguard.agent.plist."
+        echo "[DRY RUN] Would remove ${PROFILE_PATH}."
     else
         rm -f /etc/pf.anchors/com.tetherguard
         sed -i '' '/com.tetherguard/d' /etc/pf.conf || true
-        pfctl -f /etc/pf.conf
-        pfctl -d || true
-        
+        pfctl -f /etc/pf.conf || true
+
         launchctl bootout system /Library/LaunchDaemons/com.tetherguard.agent.plist 2>/dev/null || true
         rm -f /Library/LaunchDaemons/com.tetherguard.agent.plist
-        
-        # Remove mobileconfig (would normally use profiles command, but it's deprecated. Keeping simple removal)
-        echo "Lockdown reverted."
+        rm -f "$PROFILE_PATH"
+
+        echo "Lockdown reverted. If you installed the .mobileconfig in System Settings > Profiles, remove it there."
     fi
     exit 0
 fi
 
 echo "Applying macOS lockdown..."
 
-if [ $DRY_RUN -eq 1 ]; then
-    echo "[DRY RUN] Would create user $AGENT_USER."
-    echo "[DRY RUN] Would write PF anchor /etc/pf.anchors/com.tetherguard"
+if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY RUN] Would ensure service user ${AGENT_USER}."
+    echo "[DRY RUN] Would write PF anchor /etc/pf.anchors/com.tetherguard (exempting lo0, [${UPSTREAM_DNS_IPS}], and user ${AGENT_USER})."
     echo "[DRY RUN] Would add anchor to /etc/pf.conf and reload pfctl."
-    echo "[DRY RUN] Would create /Library/LaunchDaemons/com.tetherguard.agent.plist"
-else
-    # Create agent user if not exists
-    if ! id -u "$AGENT_USER" >/dev/null 2>&1; then
-        # Find next available UID > 500
-        MAXID=$(dscl . -list /Users UniqueID | awk '{print $2}' | sort -n | tail -1)
-        NEXTID=$((MAXID + 1))
-        dscl . -create /Users/$AGENT_USER
-        dscl . -create /Users/$AGENT_USER UserShell /usr/bin/false
-        dscl . -create /Users/$AGENT_USER UniqueID $NEXTID
-        dscl . -create /Users/$AGENT_USER PrimaryGroupID 20
-        dscl . -create /Users/$AGENT_USER RealName "TetherGuard Agent"
-    fi
-    
-    # PF Firewall Rules
-    cat <<EOF > /etc/pf.anchors/com.tetherguard
-# Block outbound DNS (port 53, 853) for all users except TetherGuard
+    echo "[DRY RUN] Would create /Library/LaunchDaemons/com.tetherguard.agent.plist."
+    echo "[DRY RUN] Would generate Apple Configuration Profile at ${PROFILE_PATH}."
+    build_mobileconfig_xml >/dev/null
+    exit 0
+fi
+
+# Create agent user if not exists
+if ! id -u "$AGENT_USER" >/dev/null 2>&1; then
+    MAXID=$(dscl . -list /Users UniqueID | awk '{print $2}' | sort -n | tail -1)
+    NEXTID=$((MAXID + 1))
+    dscl . -create "/Users/$AGENT_USER"
+    dscl . -create "/Users/$AGENT_USER" UserShell /usr/bin/false
+    dscl . -create "/Users/$AGENT_USER" UniqueID "$NEXTID"
+    dscl . -create "/Users/$AGENT_USER" PrimaryGroupID 20
+    dscl . -create "/Users/$AGENT_USER" RealName "TetherGuard Agent"
+fi
+
+# PF Firewall Rules (strictly exempting loopback, configured upstream DNS IPs, and guard-agent)
+UPSTREAM_PF_RULES=""
+IFS=',' read -r -a ip_arr <<< "$UPSTREAM_DNS_IPS"
+for ip in "${ip_arr[@]}"; do
+    ip="${ip#"${ip%%[![:space:]]*}"}"
+    ip="${ip%"${ip##*[![:space:]]}"}"
+    [ -z "$ip" ] && continue
+    UPSTREAM_PF_RULES="${UPSTREAM_PF_RULES}pass out quick proto {tcp, udp} to ${ip} port {53, 443, 853}
+"
+done
+
+cat <<EOF > /etc/pf.anchors/com.tetherguard
+# Allow loopback (embedded guard-agent DNS proxy on 127.0.0.1:53)
+pass quick on lo0 all
+# Allow configured upstream family DNS & failsafe resolvers
+${UPSTREAM_PF_RULES}# Allow guard-agent service user and root daemon DNS
+pass out quick proto {tcp, udp} to any port {53, 853} user $AGENT_USER
+# Block direct external DNS / DoT / DoQ bypasses for all other processes
 block drop out proto {tcp, udp} to any port {53, 853}
-pass out proto {tcp, udp} to any port {53, 853} user $AGENT_USER
 EOF
 
-    if ! grep -q "com.tetherguard" /etc/pf.conf; then
-        echo "anchor \"com.tetherguard\"" >> /etc/pf.conf
-        echo "load anchor \"com.tetherguard\" from \"/etc/pf.anchors/com.tetherguard\"" >> /etc/pf.conf
-    fi
-    
-    pfctl -e || true
-    pfctl -f /etc/pf.conf
-    
-    # LaunchDaemon
-    cat <<EOF > /Library/LaunchDaemons/com.tetherguard.agent.plist
+if ! grep -q "com.tetherguard" /etc/pf.conf; then
+    echo 'anchor "com.tetherguard"' >> /etc/pf.conf
+    echo 'load anchor "com.tetherguard" from "/etc/pf.anchors/com.tetherguard"' >> /etc/pf.conf
+fi
+
+pfctl -e || true
+pfctl -f /etc/pf.conf
+
+# LaunchDaemon
+cat <<EOF > /Library/LaunchDaemons/com.tetherguard.agent.plist
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -105,8 +391,12 @@ EOF
 </dict>
 </plist>
 EOF
-    
-    launchctl bootstrap system /Library/LaunchDaemons/com.tetherguard.agent.plist || true
-    
-    echo "Lockdown applied successfully."
-fi
+
+launchctl bootstrap system /Library/LaunchDaemons/com.tetherguard.agent.plist || true
+
+# Generate Apple Configuration Profile (.mobileconfig) for Chrome, Edge, and Firefox
+mkdir -p "$(dirname "$PROFILE_PATH")"
+build_mobileconfig_xml > "$PROFILE_PATH"
+
+echo "Lockdown applied successfully."
+echo "Install '${PROFILE_PATH}' in System Settings > Privacy & Security > Profiles for each kid account (or via MDM)."

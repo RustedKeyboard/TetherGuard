@@ -321,6 +321,47 @@ pub fn path_glob_matches(pattern: &str, candidate: &str) -> bool {
     false
 }
 
+/// Match a process against an application rule's `path_glob` plus optional `cmdline_glob` and
+/// `parent_path_glob` filters.
+pub fn app_rule_matches(
+    path_glob: &str,
+    cmdline_glob: Option<&str>,
+    parent_path_glob: Option<&str>,
+    exe_path: &str,
+    cmdline: Option<&str>,
+    parent_exe_path: Option<&str>,
+) -> bool {
+    if !path_glob_matches(path_glob, exe_path) {
+        return false;
+    }
+    if let Some(cmd_pat) = cmdline_glob.map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(actual_cmd) = cmdline.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if !wildcard_match(&cmd_pat.to_lowercase(), &actual_cmd.to_lowercase()) {
+            return false;
+        }
+    }
+    if let Some(parent_pat) = parent_path_glob.map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(actual_parent) = parent_exe_path.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if !path_glob_matches(parent_pat, actual_parent) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Case-insensitive wildcard (`*` and `?`) glob matcher for interface/process/text patterns.
+pub fn text_glob_matches(pattern: &str, text: &str) -> bool {
+    let p = pattern.trim().to_lowercase();
+    if p.is_empty() {
+        return false;
+    }
+    wildcard_match(&p, &text.trim().to_lowercase())
+}
+
 fn wildcard_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
@@ -514,6 +555,8 @@ impl PolicyDecision {
 #[derive(Clone, Copy, Debug)]
 pub struct AppLaunchContext<'a> {
     pub exe_path: &'a str,
+    pub cmdline: Option<&'a str>,
+    pub parent_exe_path: Option<&'a str>,
     pub dt: LocalDateTime,
     pub daily_budget_remaining_mins: u32,
     pub app_used_minutes_today: u32,
@@ -557,7 +600,14 @@ pub fn evaluate_app_launch(
 
     // Hard safety control: explicitly blocked apps are always blocked regardless of trust_mode.
     for rule in &profile.app_rules.blocked {
-        if path_glob_matches(&rule.path_glob, ctx.exe_path) {
+        if app_rule_matches(
+            &rule.path_glob,
+            rule.cmdline_glob.as_deref(),
+            rule.parent_path_glob.as_deref(),
+            ctx.exe_path,
+            ctx.cmdline,
+            ctx.parent_exe_path,
+        ) {
             return PolicyDecision::block(
                 format!("Application '{}' is explicitly blocked", rule.name),
                 Some(format!("blocked:{}", rule.name)),
@@ -599,7 +649,14 @@ pub fn evaluate_app_launch(
 
     // Always-allowed applications bypass daily budget exhaustion.
     for rule in &profile.app_rules.always_allowed {
-        if path_glob_matches(&rule.path_glob, ctx.exe_path) {
+        if app_rule_matches(
+            &rule.path_glob,
+            rule.cmdline_glob.as_deref(),
+            rule.parent_path_glob.as_deref(),
+            ctx.exe_path,
+            ctx.cmdline,
+            ctx.parent_exe_path,
+        ) {
             return PolicyDecision::allow(
                 format!("Application '{}' is always allowed", rule.name),
                 Some(format!("always_allowed:{}", rule.name)),
@@ -609,7 +666,14 @@ pub fn evaluate_app_launch(
 
     // Budgeted applications: check per-app allowed window, per-app daily cap, and overall daily budget.
     for rule in &profile.app_rules.budgeted {
-        if path_glob_matches(&rule.path_glob, ctx.exe_path) {
+        if app_rule_matches(
+            &rule.path_glob,
+            rule.cmdline_glob.as_deref(),
+            rule.parent_path_glob.as_deref(),
+            ctx.exe_path,
+            ctx.cmdline,
+            ctx.parent_exe_path,
+        ) {
             if let Some(win) = &rule.allowed_window {
                 if let (Ok(start), Ok(end)) =
                     (LocalTime::parse(&win.start), LocalTime::parse(&win.end))

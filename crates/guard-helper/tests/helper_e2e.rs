@@ -467,3 +467,128 @@ async fn helper_agent_e2e_admin_session_exempt_no_banner_no_uia_no_snapshots() {
         "Admin session activity must not emit alerts into outbox"
     );
 }
+
+#[tokio::test]
+async fn phase12_helper_kid_request_bonus_and_flag_something_weird_e2e() {
+    let kid_sid = "S-1-5-21-100-200-300-1005";
+    let shared_engine = Arc::new(Mutex::new(build_test_engine(kid_sid)));
+    let now_epoch = 1_766_500_020u64;
+    let now_dt = LocalDateTime::new(
+        LocalDate::new(2026, 12, 7).unwrap(),
+        LocalTime::new(14, 0).unwrap(),
+    );
+
+    let (helper_stream, agent_stream) = tokio::io::duplex(256 * 1024);
+    let peer = VerifiedIpcPeer {
+        pid: 7788,
+        session_id: 2,
+        user_sid: kid_sid.to_string(),
+        group_sids: vec!["S-1-5-32-545".to_string()],
+    };
+
+    let eng_for_server = Arc::clone(&shared_engine);
+    let handler = Arc::new(move |p: VerifiedIpcPeer, msg: HelperToAgent| {
+        let eng = Arc::clone(&eng_for_server);
+        async move {
+            let mut g = eng.lock().await;
+            g.handle_helper_message(p, msg, now_dt, now_epoch).unwrap()
+        }
+    });
+    let server_task = tokio::spawn(async move {
+        serve_ipc_stream(agent_stream, peer, handler)
+            .await
+            .expect("ipc server clean exit");
+    });
+
+    let capturer = Arc::new(MockSnapshotCapturer::new());
+    let ui = Arc::new(MockHelperUi::new());
+    let mut cfg = HelperConfig::default();
+    cfg.activity_poll_secs = 60;
+    cfg.status_poll_secs = 60;
+    cfg.enable_tray_ui = false;
+
+    let mut runtime = HelperRuntime::new(
+        cfg,
+        Arc::new(MockDesktopObserver::new(ActivitySample::default())),
+        Arc::new(MockUiaProbe::new(None)),
+        Arc::clone(&capturer) as Arc<dyn SnapshotCapturer>,
+        Arc::clone(&ui) as Arc<dyn HelperUi>,
+    )
+    .expect("create helper runtime");
+
+    let (action_tx, mut action_rx) = mpsc::unbounded_channel();
+    let shutdown = CancellationToken::new();
+    let rt_shutdown = shutdown.clone();
+    let helper_task = tokio::spawn(async move {
+        runtime
+            .run_connected_session(helper_stream, &mut action_rx, rt_shutdown)
+            .await
+            .expect("helper clean exit")
+    });
+
+    // Wait for initial StatusUpdate.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while ui.snapshot().statuses.is_empty() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 1. Kid requests +30 min bonus time.
+    action_tx
+        .send(UiAction::RequestBonusTime {
+            minutes: 30,
+            reason: "Finishing school essay".to_string(),
+        })
+        .unwrap();
+
+    // 2. Kid clicks "Flag Something Weird" -> captures snapshot + enqueues KidFlagged & AlertSnapshot.
+    action_tx
+        .send(UiAction::FlagSomethingWeird {
+            note: "Strange link in chat".to_string(),
+        })
+        .unwrap();
+
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if ui.snapshot().request_results.len() >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "Timed out waiting for RequestResult callbacks: {:?}",
+            ui.snapshot().request_results
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let _ = action_tx.send(UiAction::Quit);
+    shutdown.cancel();
+    let _ = helper_task.await.expect("helper join");
+    server_task.await.expect("server join");
+
+    let ui_state = ui.snapshot();
+    assert_eq!(ui_state.request_results.len(), 2);
+    assert!(ui_state.request_results[0].0);
+    assert!(ui_state.request_results[1].0);
+    assert_eq!(capturer.capture_count(), 1);
+
+    let outbox = shared_engine
+        .lock()
+        .await
+        .store()
+        .peek_outbox(50)
+        .unwrap();
+    assert!(outbox.iter().any(|e| {
+        e.event_kind == "BonusRequested"
+            && e.payload_json["profile_id"] == "kid_younger"
+            && e.payload_json["requested_minutes"] == 30
+    }));
+    assert!(outbox.iter().any(|e| {
+        e.event_kind == "KidFlagged"
+            && e.payload_json["profile_id"] == "kid_younger"
+            && e.payload_json["note"] == "Strange link in chat"
+    }));
+    assert!(outbox
+        .iter()
+        .any(|e| e.event_kind == "AlertSnapshot" && e.payload_json["rule_id"] == "kid_flagged"));
+}

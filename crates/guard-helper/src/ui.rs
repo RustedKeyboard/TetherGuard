@@ -37,6 +37,13 @@ pub enum UiAction {
     CompleteChore {
         chore_id: String,
     },
+    RequestBonusTime {
+        minutes: u32,
+        reason: String,
+    },
+    FlagSomethingWeird {
+        note: String,
+    },
     RefreshStatus,
     Quit,
 }
@@ -48,6 +55,7 @@ pub trait HelperUi: Send + Sync {
     fn show_transparency_banner(&self, display_name: &str);
     fn show_unlock_result(&self, granted: bool, message: &str);
     fn show_chore_result(&self, granted: bool, reward_minutes: u32, message: &str);
+    fn show_request_result(&self, ok: bool, message: &str);
 }
 
 /// Format a concise status line suitable for the Windows tray tooltip (`<= 127` UTF-16 chars).
@@ -191,6 +199,38 @@ impl HelperUi for HeadlessHelperUi {
                 .status();
         }
     }
+
+    fn show_request_result(&self, ok: bool, message: &str) {
+        tracing::info!(ok, message, "Kid helper request result");
+        #[cfg(target_os = "linux")]
+        {
+            let title = if ok {
+                "TetherGuard Request Sent"
+            } else {
+                "TetherGuard Request Failed"
+            };
+            let _ = std::process::Command::new("notify-send")
+                .arg(title)
+                .arg(message)
+                .status();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let title = if ok {
+                "TetherGuard Request Sent"
+            } else {
+                "TetherGuard Request Failed"
+            };
+            let script = format!(
+                "display notification \"{}\" with title \"{}\"",
+                message.replace('"', "\\\""),
+                title
+            );
+            let _ = std::process::Command::new("osascript")
+                .args(["-e", &script])
+                .status();
+        }
+    }
 }
 
 /// Recorded UI event state for deterministic integration tests.
@@ -201,6 +241,7 @@ pub struct RecordedUiState {
     pub transparency_banners: Vec<String>,
     pub unlock_results: Vec<(bool, String)>,
     pub chore_results: Vec<(bool, u32, String)>,
+    pub request_results: Vec<(bool, String)>,
 }
 
 /// Deterministic mock UI recording all status updates, banners, toasts, and dialog outcomes.
@@ -249,6 +290,12 @@ impl HelperUi for MockHelperUi {
         if let Ok(mut g) = self.state.lock() {
             g.chore_results
                 .push((granted, reward_minutes, message.to_string()));
+        }
+    }
+
+    fn show_request_result(&self, ok: bool, message: &str) {
+        if let Ok(mut g) = self.state.lock() {
+            g.request_results.push((ok, message.to_string()));
         }
     }
 }

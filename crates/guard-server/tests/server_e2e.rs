@@ -65,7 +65,10 @@ fn config_fixture_encrypted_storage_retention_and_audit_chain() {
     assert!(!parsed.adapters.discord.enabled);
     assert!(!parsed.adapters.home_assistant.enabled);
     assert!(!parsed.adapters.adguard_home.enabled);
+    assert!(parsed.adapters.adguard_home.sync_live_schedules);
     assert!(!parsed.adapters.push.enabled);
+    assert!(!parsed.adapters.router.enabled);
+    assert!(!parsed.adapters.ai_triage.enabled);
 
     // 2. Open encrypted ServerStore and store sensitive alert + encrypted JPEG snapshot.
     let dir = temp_test_dir("storage");
@@ -1644,6 +1647,7 @@ async fn phase8_embedded_ui_websocket_approvals_live_telemetry_and_snapshot_dism
             owner_sid: Some(kid_acct.sid.clone()),
             exe_path: "C:\\Games\\Minecraft.exe".to_string(),
             is_removable_drive: false,
+            ..Default::default()
         });
     }
     let engine = Arc::new(tokio::sync::Mutex::new(
@@ -4108,4 +4112,1331 @@ async fn server_persistence_settings_api_and_ui_end_to_end() {
 
     server.shutdown().await;
     let _ = std::fs::remove_dir_all(&srv_dir);
+}
+
+#[tokio::test]
+async fn phase12_cross_device_pooled_budgets_idempotent_sync_and_single_bonus_credit_e2e() {
+    let srv_dir = temp_test_dir("p12-pool-srv");
+    let agt_a_dir = temp_test_dir("p12-pool-agt-a");
+    let agt_b_dir = temp_test_dir("p12-pool-agt-b");
+
+    let server = start_server(test_server_config(&srv_dir), srv_dir.clone())
+        .await
+        .expect("start server");
+    let base = format!("http://{}", server.http_addr);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("http client");
+
+    // 1. Setup parent account.
+    let setup: Value = client
+        .post(format!("{}/api/v1/auth/setup", base))
+        .json(&json!({
+            "id": "parent_admin",
+            "display_name": "Parent",
+            "password": "StrongPassword123!",
+            "enable_mfa": false
+        }))
+        .send()
+        .await
+        .expect("setup")
+        .json()
+        .await
+        .expect("setup json");
+    let bearer = setup["token"].as_str().expect("bearer").to_string();
+
+    // 2. Enroll TWO separate kid PCs (`KIDS-PC-A` and `KIDS-PC-B`) for the same child (`kid_younger`).
+    let mut engines = Vec::new();
+    let mut tasks = Vec::new();
+    let shutdown = CancellationToken::new();
+    let today_str = guard_server::tunnel_server::current_local_date_str();
+    let today_date = guard_policy::LocalDate::parse(&today_str).expect("valid local date");
+    let tick_dt = guard_policy::LocalDateTime::new(
+        today_date,
+        guard_policy::LocalTime::new(14, 0).unwrap(),
+    );
+    let kid_sid_a = "S-1-5-21-500-600-700-1005";
+    let kid_sid_b = "S-1-5-21-800-900-100-1005";
+
+    for (machine_name, agt_dir, kid_sid, active_secs) in [
+        ("KIDS-PC-A", &agt_a_dir, kid_sid_a, 180u64),
+        ("KIDS-PC-B", &agt_b_dir, kid_sid_b, 240u64),
+    ] {
+        let enroll: Value = client
+            .post(format!("{}/api/v1/machines/enroll", base))
+            .bearer_auth(&bearer)
+            .json(&json!({
+                "device_name": machine_name,
+                "label": machine_name,
+                "server_addr": server.tunnel_addr.to_string()
+            }))
+            .send()
+            .await
+            .expect("enroll")
+            .json()
+            .await
+            .expect("enroll json");
+
+        let profile_uri = enroll["profile_uri"].as_str().expect("profile_uri");
+        let signing_pubkey_hex = enroll["signing_pubkey_hex"]
+            .as_str()
+            .expect("signing pubkey")
+            .to_string();
+        let profile_path = agt_dir.join("agent.tethercfg");
+        std::fs::write(&profile_path, profile_uri).expect("write .tethercfg");
+
+        let mut agt_cfg = AgentConfig::default();
+        agt_cfg.machine_id = machine_name.to_string();
+        agt_cfg.data_dir = agt_dir.clone();
+        agt_cfg.tunnel.profile_path = Some(profile_path);
+        agt_cfg.tunnel.parent_signing_pubkey_hex = Some(signing_pubkey_hex);
+
+        let agt_key = MasterKey::load_or_create_with_env(agt_dir, "TG_P12_TEST_NO_ENV")
+            .expect("agent master key");
+        let agt_store =
+            AgentStore::open(&agt_dir.join("agent.db"), agt_key).expect("open agent store");
+        let init_policy =
+            PolicyDocument::from_json_str(include_str!("../../../config/policy.example.json"))
+                .expect("example policy");
+        let init_rules =
+            RulesDocument::from_toml_str(include_str!("../../../config/rules.example.toml"))
+                .expect("example rules");
+        let dns_state = Arc::new(RwLock::new(
+            DnsRuntimeState::new(
+                init_policy.clone(),
+                Some(&init_rules),
+                agt_cfg.self_protection_scope(),
+                agt_cfg.dns_proxy.sinkhole_mode,
+            )
+            .expect("dns state"),
+        ));
+
+        let platform = Arc::new(MockHostPlatform::new());
+        let kid_acct = DiscoveredAccount {
+            sid: kid_sid.to_string(),
+            username: "kid1".to_string(),
+            machine_id: machine_name.to_string(),
+            is_admin: false,
+            group_sids: vec!["S-1-5-32-545".to_string()],
+        };
+        {
+            let mut st = platform.state.lock().unwrap();
+            st.local_accounts.push(kid_acct.clone());
+            st.active_sessions.push(ActiveSession {
+                session_id: 2,
+                account: kid_acct.clone(),
+                is_console_active: true,
+                is_locked: false,
+            });
+        }
+
+        let mut engine = EnforcementEngine::new(
+            agt_cfg.clone(),
+            agt_store,
+            platform,
+            init_policy,
+            Some(init_rules),
+            dns_state,
+        )
+        .expect("create engine");
+
+        // Run a local enforcement tick to bind `kid1` -> `kid_younger` and accrue `active_secs`!
+        engine
+            .run_enforcement_tick(tick_dt, now_unix_epoch(), active_secs)
+            .expect("accrue active usage");
+
+        let tunnel_cfg = load_tunnel_client_config(&agt_cfg)
+            .expect("load tunnel cfg")
+            .expect("tunnel cfg present");
+        let eng_arc = Arc::new(tokio::sync::Mutex::new(engine));
+        let task = tokio::spawn(run_tunnel_loop(
+            tunnel_cfg,
+            Arc::clone(&eng_arc),
+            Duration::from_millis(80),
+            shutdown.clone(),
+        ));
+        engines.push(eng_arc);
+        tasks.push(task);
+    }
+
+    // 3. Wait for both PCs to upload UsageDeltaReport (180s + 240s = 420s = 7m) and receive pooled BudgetPoolSync.
+    let mut pooled_ok = false;
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        let pool = server
+            .state
+            .store
+            .get_profile_daily_pool("kid_younger", &today_str)
+            .unwrap();
+        let a_secs = engines[0]
+            .lock()
+            .await
+            .store()
+            .load_budget_state(kid_sid_a, &today_str)
+            .unwrap()
+            .1;
+        let b_secs = engines[1]
+            .lock()
+            .await
+            .store()
+            .load_budget_state(kid_sid_b, &today_str)
+            .unwrap()
+            .1;
+        if pool.as_ref().is_some_and(|p| p.used_seconds == 420) && a_secs == 420 && b_secs == 420 {
+            pooled_ok = true;
+            break;
+        }
+    }
+    assert!(
+        pooled_ok,
+        "Expected server pool and both agents to converge on 420s (180s + 240s)"
+    );
+
+    // 4. Verify idempotent dedup: replaying a UsageDeltaReport with the same report_id does NOT double-count.
+    let (policy_now, _) = server.state.current_policy().unwrap();
+    let prof_now = policy_now.profile("kid_younger").unwrap();
+    let (_, applied_first) = server
+        .state
+        .store
+        .apply_usage_delta(
+            prof_now,
+            &today_str,
+            "dedup-test-report-001",
+            60,
+            &std::collections::BTreeMap::new(),
+            now_unix_epoch(),
+        )
+        .unwrap();
+    assert!(applied_first);
+    let (after_replay, applied_second) = server
+        .state
+        .store
+        .apply_usage_delta(
+            prof_now,
+            &today_str,
+            "dedup-test-report-001",
+            60,
+            &std::collections::BTreeMap::new(),
+            now_unix_epoch(),
+        )
+        .unwrap();
+    assert!(!applied_second, "Replayed report_id must be ignored");
+    assert_eq!(after_replay.used_seconds, 480);
+
+    // 5. Verify GET /api/v1/overview reports pooled used_minutes (480s = 8m).
+    let ov: Value = client
+        .get(format!("{}/api/v1/overview", base))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .expect("overview")
+        .json()
+        .await
+        .expect("overview json");
+    assert_eq!(
+        ov["kid_live_status"]["kid_younger"]["used_minutes"],
+        json!(8)
+    );
+
+    // 6. Parent grants +30m bonus -> credited ONCE to shared pool (NOT +60m!) and synced to both PCs.
+    let bonus_resp = client
+        .post(format!("{}/api/v1/kids/kid_younger/bonus", base))
+        .bearer_auth(&bearer)
+        .header("X-Requested-With", "TetherGuard")
+        .json(&json!({ "minutes": 30 }))
+        .send()
+        .await
+        .expect("post bonus");
+    assert_eq!(bonus_resp.status(), StatusCode::OK);
+
+    let mut bonus_synced = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let a_b = engines[0]
+            .lock()
+            .await
+            .store()
+            .load_budget_state(kid_sid_a, &today_str)
+            .unwrap()
+            .0
+            .parent_bonus_minutes;
+        let b_b = engines[1]
+            .lock()
+            .await
+            .store()
+            .load_budget_state(kid_sid_b, &today_str)
+            .unwrap()
+            .0
+            .parent_bonus_minutes;
+        if a_b == 30 && b_b == 30 {
+            bonus_synced = true;
+            break;
+        }
+    }
+    assert!(
+        bonus_synced,
+        "Both PCs must sync to parent_bonus_minutes == 30 (single credit, no multi-PC double-credit)"
+    );
+    let final_pool = server
+        .state
+        .store
+        .get_profile_daily_pool("kid_younger", &today_str)
+        .unwrap()
+        .expect("pool exists");
+    assert_eq!(final_pool.parent_bonus_minutes, 30);
+
+    shutdown.cancel();
+    for t in tasks {
+        let _ = t.await;
+    }
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&srv_dir);
+    let _ = std::fs::remove_dir_all(&agt_a_dir);
+    let _ = std::fs::remove_dir_all(&agt_b_dir);
+}
+
+#[tokio::test]
+async fn phase13_single_sha256_quarantine_approval_and_tamper_event_routing_e2e() {
+    let srv_dir = temp_test_dir("p13-srv");
+    let agt_dir = temp_test_dir("p13-agt");
+    let server = start_server(test_server_config(&srv_dir), srv_dir.clone())
+        .await
+        .expect("start server");
+    let base = format!("http://{}", server.http_addr);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("http client");
+
+    // 1. Setup parent account & enroll kid PC.
+    let setup: Value = client
+        .post(format!("{}/api/v1/auth/setup", base))
+        .json(&json!({
+            "id": "parent_admin",
+            "display_name": "Parent",
+            "password": "StrongPassword123!",
+            "enable_mfa": false
+        }))
+        .send()
+        .await
+        .expect("setup")
+        .json()
+        .await
+        .expect("setup json");
+    let bearer = setup["token"].as_str().expect("bearer").to_string();
+
+    let enroll: Value = client
+        .post(format!("{}/api/v1/machines/enroll", base))
+        .bearer_auth(&bearer)
+        .json(&json!({
+            "device_name": "KIDS-PC-P13",
+            "label": "Study PC",
+            "server_addr": server.tunnel_addr.to_string()
+        }))
+        .send()
+        .await
+        .expect("enroll")
+        .json()
+        .await
+        .expect("enroll json");
+
+    let profile_uri = enroll["profile_uri"].as_str().expect("profile_uri");
+    let signing_pubkey_hex = enroll["signing_pubkey_hex"]
+        .as_str()
+        .expect("signing pubkey")
+        .to_string();
+    let profile_path = agt_dir.join("agent.tethercfg");
+    std::fs::write(&profile_path, profile_uri).expect("write .tethercfg");
+
+    let mut agt_cfg = AgentConfig::default();
+    agt_cfg.machine_id = "KIDS-PC-P13".to_string();
+    agt_cfg.data_dir = agt_dir.clone();
+    agt_cfg.tunnel.profile_path = Some(profile_path);
+    agt_cfg.tunnel.parent_signing_pubkey_hex = Some(signing_pubkey_hex);
+
+    let agt_key = MasterKey::load_or_create_with_env(&agt_dir, "TG_P13_TEST_NO_ENV")
+        .expect("agent master key");
+    let agt_store =
+        AgentStore::open(&agt_dir.join("agent.db"), agt_key).expect("open agent store");
+    let init_policy =
+        PolicyDocument::from_json_str(include_str!("../../../config/policy.example.json"))
+            .expect("example policy");
+    let init_rules =
+        RulesDocument::from_toml_str(include_str!("../../../config/rules.example.toml"))
+            .expect("example rules");
+    let dns_state = Arc::new(RwLock::new(
+        DnsRuntimeState::new(
+            init_policy.clone(),
+            Some(&init_rules),
+            agt_cfg.self_protection_scope(),
+            agt_cfg.dns_proxy.sinkhole_mode,
+        )
+        .expect("dns state"),
+    ));
+
+    let kid_sid = "S-1-5-21-999-888-777-1005";
+    let kid_acct = DiscoveredAccount {
+        sid: kid_sid.to_string(),
+        username: "kid1".to_string(),
+        machine_id: "KIDS-PC-P13".to_string(),
+        is_admin: false,
+        group_sids: vec!["S-1-5-32-545".to_string()],
+    };
+    let approved_path = r"C:\Users\kid1\Downloads\scratch_installer.exe".to_string();
+    let approved_hash = "2222222222222222222222222222222222222222222222222222222222222222".to_string();
+    let other_path = r"C:\Users\kid1\Downloads\malware_fake.exe".to_string();
+    let other_hash = "3333333333333333333333333333333333333333333333333333333333333333".to_string();
+
+    let platform = Arc::new(MockHostPlatform::new());
+    {
+        let mut st = platform.state.lock().unwrap();
+        st.local_accounts.push(kid_acct.clone());
+        st.active_sessions.push(ActiveSession {
+            session_id: 2,
+            account: kid_acct.clone(),
+            is_console_active: true,
+            is_locked: false,
+        });
+        st.file_hashes
+            .insert(approved_path.clone(), approved_hash.clone());
+        st.file_hashes
+            .insert(other_path.clone(), other_hash.clone());
+        st.file_sizes.insert(approved_path.clone(), 4_194_304);
+    }
+
+    let engine = EnforcementEngine::new(
+        agt_cfg.clone(),
+        agt_store,
+        Arc::clone(&platform) as Arc<dyn guard_agent::HostPlatform>,
+        init_policy,
+        Some(init_rules),
+        dns_state,
+    )
+    .expect("create engine");
+
+    // Queue quarantined download + Phase 13 tamper events in the agent's offline outbox.
+    let now = now_unix_epoch();
+    engine
+        .store()
+        .enqueue_outbox(
+            now,
+            "InstallBlocked",
+            &json!({
+                "profile_id": "kid_younger",
+                "sid": kid_sid,
+                "exe_path": approved_path,
+                "file_name": "scratch_installer.exe",
+                "sha256": approved_hash,
+                "verified_publisher": "Scratch Foundation",
+                "file_size_bytes": 4_194_304u64,
+                "quarantine_scope": "single_sha256",
+                "source": "downloads_quarantine",
+                "reason": "Blocked unapproved download in Downloads",
+            }),
+        )
+        .unwrap();
+    engine
+        .store()
+        .enqueue_outbox(
+            now,
+            "VpnInterfaceDetected",
+            &json!({
+                "severity": "High",
+                "profile_id": "kid_younger",
+                "interface_name": "wg0",
+                "summary": "Unauthorized VPN interface wg0 active"
+            }),
+        )
+        .unwrap();
+    engine
+        .store()
+        .enqueue_outbox(
+            now,
+            "SafeModeBoot",
+            &json!({
+                "severity": "Critical",
+                "detail": "Windows Safe Mode",
+                "summary": "Safe Mode boot detected"
+            }),
+        )
+        .unwrap();
+
+    let tunnel_cfg = load_tunnel_client_config(&agt_cfg)
+        .expect("load tunnel cfg")
+        .expect("tunnel cfg present");
+    let eng_arc = Arc::new(tokio::sync::Mutex::new(engine));
+    let agt_shutdown = CancellationToken::new();
+    let agt_task = tokio::spawn(run_tunnel_loop(
+        tunnel_cfg,
+        Arc::clone(&eng_arc),
+        Duration::from_millis(80),
+        agt_shutdown.clone(),
+    ));
+
+    // 2. Wait for outbox events to arrive and appear in GET /api/v1/approvals & GET /api/v1/alerts.
+    let mut approval_id: Option<i64> = None;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let appr: Value = client
+            .get(format!("{}/api/v1/approvals", base))
+            .bearer_auth(&bearer)
+            .send()
+            .await
+            .expect("get approvals")
+            .json()
+            .await
+            .expect("approvals json");
+        if let Some(item) = appr["approvals"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|i| i["event_kind"] == "InstallBlocked"))
+        {
+            assert_eq!(item["file_name"], json!("scratch_installer.exe"));
+            assert_eq!(item["verified_publisher"], json!("Scratch Foundation"));
+            assert_eq!(item["file_size_bytes"], json!(4_194_304u64));
+            assert_eq!(item["sha256"], json!(approved_hash));
+            approval_id = item["id"].as_i64();
+            break;
+        }
+    }
+    let approval_id = approval_id.expect("InstallBlocked approval item appeared");
+
+    // Verify VPN & SafeMode events routed to canonical TamperDetected alerts.
+    let alerts: Value = client
+        .get(format!("{}/api/v1/alerts?limit=50", base))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .expect("get alerts")
+        .json()
+        .await
+        .expect("alerts json");
+    let tamper_count = alerts["alerts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["event_kind"] == "TamperDetected")
+        .count();
+    assert!(
+        tamper_count >= 2,
+        "Expected VpnInterfaceDetected and SafeModeBoot to route to TamperDetected, got {}",
+        tamper_count
+    );
+
+    // 3. One-tap Approve This File (SHA-256) -> scoped strictly to `approved_hash`, NO global install_mode!
+    let resolve: Value = client
+        .post(format!("{}/api/v1/approvals/{}/resolve", base, approval_id))
+        .bearer_auth(&bearer)
+        .header("X-Requested-With", "TetherGuard")
+        .json(&json!({
+            "decision": "approve",
+            "permanent_whitelist": false
+        }))
+        .send()
+        .await
+        .expect("resolve approval")
+        .json()
+        .await
+        .expect("resolve json");
+    assert_eq!(resolve["resolved"], Value::Bool(true));
+    assert_eq!(resolve["detail"]["approval_scope"], json!("single_sha256"));
+    assert!(
+        !server
+            .state
+            .is_install_mode_active("kid_younger", now_unix_epoch()),
+        "Single-file SHA-256 approval must NOT open a broad global install_mode window"
+    );
+
+    // Wait for agent to cache the signed single-SHA-256 token.
+    let mut cached = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let g = eng_arc.lock().await;
+        if !g
+            .store()
+            .load_active_install_tokens("kid_younger", now_unix_epoch())
+            .unwrap_or_default()
+            .is_empty()
+        {
+            cached = true;
+            break;
+        }
+    }
+    assert!(cached, "Agent failed to cache single-SHA-256 AllowInstallsToken");
+
+    // 4. Verify enforcement: `scratch_installer.exe` (matching SHA-256) is ALLOWED, while `malware_fake.exe` (different SHA-256) is BLOCKED!
+    {
+        let mut st = platform.state.lock().unwrap();
+        st.processes = vec![
+            RunningProcess {
+                pid: 8001,
+                session_id: 2,
+                owner_sid: Some(kid_sid.to_string()),
+                exe_path: approved_path.clone(),
+                ..Default::default()
+            },
+            RunningProcess {
+                pid: 8002,
+                session_id: 2,
+                owner_sid: Some(kid_sid.to_string()),
+                exe_path: other_path.clone(),
+                ..Default::default()
+            },
+        ];
+    }
+    let dt = guard_policy::LocalDateTime::new(
+        guard_policy::LocalDate::new(2026, 12, 7).unwrap(),
+        guard_policy::LocalTime::new(14, 0).unwrap(),
+    );
+    let tick_report = eng_arc
+        .lock()
+        .await
+        .run_enforcement_tick(dt, now_unix_epoch(), 5)
+        .expect("enforcement tick after SHA-256 approval");
+    assert!(
+        !tick_report.terminated_pids.contains(&8001),
+        "Approved single-SHA-256 file MUST be allowed to run"
+    );
+    assert!(
+        tick_report.terminated_pids.contains(&8002),
+        "Unapproved file with different SHA-256 MUST still be blocked"
+    );
+
+    agt_shutdown.cancel();
+    let _ = agt_task.await;
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&srv_dir);
+    let _ = std::fs::remove_dir_all(&agt_dir);
+}
+
+#[tokio::test]
+async fn phase14_weekly_family_digest_and_age_tiered_presets_e2e() {
+    let srv_dir = temp_test_dir("p14-srv");
+    let server = start_server(test_server_config(&srv_dir), srv_dir.clone())
+        .await
+        .expect("start server");
+    let base = format!("http://{}", server.http_addr);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("http client");
+
+    // 1. Setup parent account & verify embedded UI includes Weekly Digest and Age Preset controls.
+    let index_html = client
+        .get(format!("{}/", base))
+        .send()
+        .await
+        .expect("GET /")
+        .text()
+        .await
+        .expect("index text");
+    assert!(index_html.contains("id=\"weekly-digest-grid\""));
+    assert!(index_html.contains("id=\"btn-dispatch-digest\""));
+    assert!(index_html.contains("id=\"policy-preset-select\""));
+    assert!(index_html.contains("id=\"btn-apply-preset\""));
+
+    let setup: Value = client
+        .post(format!("{}/api/v1/auth/setup", base))
+        .json(&json!({
+            "id": "parent_admin",
+            "display_name": "Parent",
+            "password": "StrongPassword123!",
+            "enable_mfa": false
+        }))
+        .send()
+        .await
+        .expect("setup")
+        .json()
+        .await
+        .expect("setup json");
+    let bearer = setup["token"].as_str().expect("bearer").to_string();
+
+    // 2. GET /api/v1/presets returns all 4 age-tiered starter presets.
+    let presets_resp: Value = client
+        .get(format!("{}/api/v1/presets", base))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .expect("GET presets")
+        .json()
+        .await
+        .expect("presets json");
+    let presets = presets_resp["presets"].as_array().expect("presets array");
+    assert_eq!(presets.len(), 4);
+    assert_eq!(presets[0]["id"], json!("ages_6_9"));
+    assert_eq!(presets[3]["id"], json!("ages_16_plus_trust"));
+
+    // 3. Apply `ages_16_plus_trust` to existing `kid_younger` -> preserves bound_accounts & enables trust_mode.
+    let before_policy: Value = client
+        .get(format!("{}/api/v1/policy", base))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let orig_bounds = before_policy["policy"]["profiles"][0]["bound_accounts"].clone();
+
+    let apply_existing: Value = client
+        .post(format!("{}/api/v1/presets/apply", base))
+        .bearer_auth(&bearer)
+        .header("X-Requested-With", "TetherGuard")
+        .json(&json!({
+            "preset_id": "ages_16_plus_trust",
+            "profile_id": "kid_younger"
+        }))
+        .send()
+        .await
+        .expect("apply preset to existing")
+        .json()
+        .await
+        .expect("apply json");
+    assert_eq!(apply_existing["applied"], Value::Bool(true));
+    assert_eq!(apply_existing["created"], Value::Bool(false));
+    assert_eq!(apply_existing["profile"]["trust_mode"], Value::Bool(true));
+    assert_eq!(apply_existing["profile"]["bound_accounts"], orig_bounds);
+
+    // 4. Create a brand-new profile `kid_little` using `ages_6_9`.
+    let apply_new: Value = client
+        .post(format!("{}/api/v1/presets/apply", base))
+        .bearer_auth(&bearer)
+        .header("X-Requested-With", "TetherGuard")
+        .json(&json!({
+            "preset_id": "ages_6_9",
+            "profile_id": "kid_little",
+            "display_name": "Little Kid",
+            "auto_match_usernames": ["sam"],
+            "create_new": true
+        }))
+        .send()
+        .await
+        .expect("create profile from preset")
+        .json()
+        .await
+        .expect("create preset json");
+    assert_eq!(apply_new["applied"], Value::Bool(true));
+    assert_eq!(apply_new["created"], Value::Bool(true));
+    assert_eq!(apply_new["profile"]["budgets"]["weekday_minutes"], json!(60));
+    assert_eq!(apply_new["profile"]["trust_mode"], Value::Bool(false));
+
+    // 5. Seed multi-day pooled usage + app usage + blocked domains & alerts for `kid_little`!
+    let now = now_unix_epoch();
+    let day_minus_2 = guard_server::tunnel_server::format_utc_date(now - 2 * 86_400);
+    let day_today = guard_server::tunnel_server::format_utc_date(now);
+    let (policy_now, _) = server.state.current_policy().unwrap();
+    let prof_little = policy_now.profile("kid_little").unwrap();
+
+    let mut apps_day1 = std::collections::BTreeMap::new();
+    apps_day1.insert("Roblox".to_string(), 1800u64); // 30m
+    apps_day1.insert("Minecraft".to_string(), 900u64); // 15m
+    server
+        .state
+        .store
+        .apply_usage_delta(
+            prof_little,
+            &day_minus_2,
+            "p14-rep-day1",
+            2700, // 45m -> 15m unused rolls over at 50% = 7m bank for next day
+            &apps_day1,
+            now - 2 * 86_400,
+        )
+        .unwrap();
+
+    let mut apps_today = std::collections::BTreeMap::new();
+    apps_today.insert("Roblox".to_string(), 1200u64); // 20m (total 50m)
+    server
+        .state
+        .store
+        .apply_usage_delta(
+            prof_little,
+            &day_today,
+            "p14-rep-today",
+            1800, // 30m (total 75m across window)
+            &apps_today,
+            now,
+        )
+        .unwrap();
+
+    for i in 0..3 {
+        server
+            .state
+            .store
+            .insert_alert_event(
+                "KIDS-PC-14",
+                Some("kid_little"),
+                "DnsBlocked",
+                Severity::Low,
+                None,
+                None,
+                now - i * 60,
+                &json!({ "domain": "tiktok.com" }),
+            )
+            .unwrap();
+    }
+    server
+        .state
+        .store
+        .insert_alert_event(
+            "KIDS-PC-14",
+            Some("kid_little"),
+            "DnsBlocked",
+            Severity::Low,
+            None,
+            None,
+            now - 30,
+            &json!({ "domain": "discord.com" }),
+        )
+        .unwrap();
+    server
+        .state
+        .store
+        .insert_alert_event(
+            "KIDS-PC-14",
+            Some("kid_little"),
+            "InstallBlocked",
+            Severity::Medium,
+            None,
+            None,
+            now - 20,
+            &json!({ "file_name": "mod.exe" }),
+        )
+        .unwrap();
+    server
+        .state
+        .store
+        .insert_alert_event(
+            "KIDS-PC-14",
+            Some("kid_little"),
+            "TamperDetected",
+            Severity::High,
+            Some("vpn_interface_detected"),
+            None,
+            now - 10,
+            &json!({ "summary": "VPN active" }),
+        )
+        .unwrap();
+
+    // 6. Fetch GET /api/v1/digest/weekly?days=7 and verify exact calculations!
+    let digest_resp: Value = client
+        .get(format!("{}/api/v1/digest/weekly?days=7", base))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .expect("GET weekly digest")
+        .json()
+        .await
+        .expect("digest json");
+    let digest = &digest_resp["digest"];
+    assert_eq!(digest["window_days"], json!(7));
+    assert_eq!(digest["household_total_screen_minutes"], json!(75));
+
+    let kid_little_digest = digest["kids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["profile_id"] == "kid_little")
+        .expect("kid_little in digest");
+    assert_eq!(kid_little_digest["total_screen_minutes"], json!(75));
+    assert_eq!(kid_little_digest["active_days"], json!(2));
+    assert_eq!(kid_little_digest["top_apps"][0]["app_name"], json!("Roblox"));
+    assert_eq!(kid_little_digest["top_apps"][0]["minutes"], json!(50));
+    assert_eq!(kid_little_digest["top_apps"][1]["app_name"], json!("Minecraft"));
+    assert_eq!(kid_little_digest["top_apps"][1]["minutes"], json!(15));
+    assert_eq!(
+        kid_little_digest["top_blocked_domains"][0]["domain"],
+        json!("tiktok.com")
+    );
+    assert_eq!(kid_little_digest["top_blocked_domains"][0]["count"], json!(3));
+    assert_eq!(kid_little_digest["blocked_installs"], json!(1));
+    assert_eq!(kid_little_digest["tamper_events"], json!(1));
+    assert_eq!(kid_little_digest["alerts_by_severity"]["high"], json!(1));
+    assert_eq!(kid_little_digest["alerts_by_severity"]["medium"], json!(1));
+    assert_eq!(kid_little_digest["alerts_by_severity"]["low"], json!(4));
+
+    // 7. Dispatch weekly digest manually -> persists last_dispatched_epoch + audit entry.
+    let disp_resp: Value = client
+        .post(format!("{}/api/v1/digest/weekly/dispatch", base))
+        .bearer_auth(&bearer)
+        .header("X-Requested-With", "TetherGuard")
+        .json(&json!({ "days": 7 }))
+        .send()
+        .await
+        .expect("dispatch digest")
+        .json()
+        .await
+        .expect("dispatch json");
+    assert_eq!(disp_resp["dispatched"], Value::Bool(true));
+    assert!(server
+        .state
+        .store
+        .get_last_weekly_digest_epoch()
+        .unwrap()
+        .is_some());
+
+    // Audit hash chain remains intact and records preset + digest actions.
+    let audit: Value = client
+        .get(format!("{}/api/v1/audit?limit=50", base))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(audit["chain_valid"], Value::Bool(true));
+    let entries = audit["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|e| e["action"] == "apply_age_preset"));
+    assert!(entries
+        .iter()
+        .any(|e| e["action"] == "create_profile_from_preset"));
+    assert!(entries
+        .iter()
+        .any(|e| e["action"] == "dispatch_weekly_digest"));
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&srv_dir);
+}
+
+#[tokio::test]
+async fn phase15_optional_adapters_adguard_schedules_router_and_ollama_triage_e2e() {
+    use axum::extract::Path as AxumPath;
+    use axum::routing::get;
+    use guard_server::adapters::adguard_home::sync_adguard_home_with_states;
+    use guard_server::adapters::router::{compute_router_pause_states, sync_router_device_action};
+    use guard_server::adapters::ProfileEnforcementSnapshot;
+    use guard_server::config::{
+        AdGuardClientMapping, AdGuardHomeAdapterConfig, RouterAdapterConfig, RouterDeviceMapping,
+    };
+    use std::collections::BTreeMap;
+
+    // Shared mock HTTP recording state for AdGuard Home, UniFi, OPNsense, OpenWrt, and Ollama.
+    #[derive(Clone, Default)]
+    struct MockAdaptersState {
+        adguard_clients_added: Arc<Mutex<Vec<Value>>>,
+        adguard_rules_set: Arc<Mutex<Vec<String>>>,
+        unifi_calls: Arc<Mutex<Vec<(Option<String>, Value)>>>,
+        opnsense_calls: Arc<Mutex<Vec<(String, Option<String>)>>>,
+        openwrt_calls: Arc<Mutex<Vec<Value>>>,
+        ollama_calls: Arc<Mutex<Vec<Value>>>,
+    }
+
+    let mock_state = MockAdaptersState::default();
+    let mock_app = Router::new()
+        // AdGuard Home mock endpoints
+        .route(
+            "/control/clients",
+            get(|| async { axum::Json(json!({ "clients": [] })) }),
+        )
+        .route(
+            "/control/clients/add",
+            post(
+                |AxumState(st): AxumState<MockAdaptersState>, axum::Json(body): axum::Json<Value>| async move {
+                    st.adguard_clients_added.lock().unwrap().push(body);
+                    StatusCode::OK
+                },
+            ),
+        )
+        .route(
+            "/control/filtering/status",
+            get(|| async { axum::Json(json!({ "user_rules": ["@@||parent-manual.example^"] })) }),
+        )
+        .route(
+            "/control/filtering/set_rules",
+            post(
+                |AxumState(st): AxumState<MockAdaptersState>, axum::Json(body): axum::Json<Value>| async move {
+                    let rules: Vec<String> = body["rules"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect();
+                    *st.adguard_rules_set.lock().unwrap() = rules;
+                    StatusCode::OK
+                },
+            ),
+        )
+        // UniFi mock endpoint
+        .route(
+            "/api/s/{site}/cmd/stamgr",
+            post(
+                |AxumState(st): AxumState<MockAdaptersState>,
+                 headers: HeaderMap,
+                 axum::Json(body): axum::Json<Value>| async move {
+                    let key = headers
+                        .get("X-API-KEY")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    st.unifi_calls.lock().unwrap().push((key, body));
+                    (StatusCode::OK, axum::Json(json!({ "meta": { "rc": "ok" } })))
+                },
+            ),
+        )
+        // OPNsense mock endpoints
+        .route(
+            "/api/firewall/filter/toggleRule/{uuid}/{enabled}",
+            post(
+                |AxumState(st): AxumState<MockAdaptersState>,
+                 AxumPath((uuid, enabled)): AxumPath<(String, String)>,
+                 headers: HeaderMap| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    st.opnsense_calls
+                        .lock()
+                        .unwrap()
+                        .push((format!("toggle:{}:{}", uuid, enabled), auth));
+                    (StatusCode::OK, axum::Json(json!({ "result": "ok" })))
+                },
+            ),
+        )
+        .route(
+            "/api/firewall/filter/apply",
+            post(
+                |AxumState(st): AxumState<MockAdaptersState>, headers: HeaderMap| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    st.opnsense_calls
+                        .lock()
+                        .unwrap()
+                        .push(("apply".to_string(), auth));
+                    (StatusCode::OK, axum::Json(json!({ "status": "ok" })))
+                },
+            ),
+        )
+        // OpenWrt ubus mock endpoint
+        .route(
+            "/ubus",
+            post(
+                |AxumState(st): AxumState<MockAdaptersState>, axum::Json(body): axum::Json<Value>| async move {
+                    st.openwrt_calls.lock().unwrap().push(body);
+                    (StatusCode::OK, axum::Json(json!({ "jsonrpc": "2.0", "id": 1, "result": [0] })))
+                },
+            ),
+        )
+        // Ollama local AI triage mock endpoint
+        .route(
+            "/api/generate",
+            post(
+                |AxumState(st): AxumState<MockAdaptersState>, axum::Json(body): axum::Json<Value>| async move {
+                    st.ollama_calls.lock().unwrap().push(body);
+                    let response_json = json!({
+                        "likely_false_positive": false,
+                        "topic_category": "wellbeing_check",
+                        "confidence": "high",
+                        "parent_summary": "Parent check-in recommended regarding safety alert category."
+                    })
+                    .to_string();
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "model": "llama3.2:3b",
+                            "response": response_json,
+                            "done": true
+                        })),
+                    )
+                },
+            ),
+        )
+        .with_state(mock_state.clone());
+
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_base = format!("http://{}", mock_addr);
+    let mock_shutdown = CancellationToken::new();
+    let mock_token = mock_shutdown.clone();
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app)
+            .with_graceful_shutdown(async move { mock_token.cancelled().await })
+            .await;
+    });
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let policy =
+        PolicyDocument::from_json_str(include_str!("../../../config/policy.example.json"))
+            .expect("load policy example");
+
+    // 1. AdGuard Home live curfew sync via HTTP mock (preserving user-authored rules).
+    let ag_cfg = AdGuardHomeAdapterConfig {
+        enabled: true,
+        base_url: mock_base.clone(),
+        sync_live_schedules: true,
+        client_mappings: vec![AdGuardClientMapping {
+            profile_id: "kid_younger".to_string(),
+            client_name: "Younger-Switch".to_string(),
+            ids: vec!["192.168.1.55".to_string()],
+        }],
+        ..AdGuardHomeAdapterConfig::default()
+    };
+    let mut live_states = BTreeMap::new();
+    live_states.insert(
+        "kid_younger".to_string(),
+        ProfileEnforcementSnapshot {
+            curfew_active: true,
+            homework_active: false,
+            budget_exhausted: false,
+            remote_locked: false,
+        },
+    );
+    let ag_report = sync_adguard_home_with_states(
+        &http,
+        &ag_cfg,
+        Some("admin"),
+        Some("secret"),
+        &policy,
+        &live_states,
+    )
+    .await
+    .expect("AdGuard live schedule sync");
+    assert_eq!(ag_report.clients_synced, 1);
+    assert_eq!(mock_state.adguard_clients_added.lock().unwrap().len(), 1);
+    let set_rules = mock_state.adguard_rules_set.lock().unwrap().clone();
+    assert!(
+        set_rules.iter().any(|r| r == "@@||parent-manual.example^"),
+        "existing user rules must be preserved: {:?}",
+        set_rules
+    );
+    assert!(
+        set_rules.iter().any(|r| r == "||*^$client='Younger-Switch'"),
+        "curfew wildcard block must be pushed for Younger-Switch: {:?}",
+        set_rules
+    );
+
+    // 2. Router adapters: UniFi (pause + resume), OPNsense (toggleRule + apply), OpenWrt (ubus uci.set + commit).
+    let unifi_cfg = RouterAdapterConfig {
+        enabled: true,
+        provider: "unifi".to_string(),
+        base_url: mock_base.clone(),
+        site: "default".to_string(),
+        device_mappings: vec![RouterDeviceMapping {
+            profile_id: "kid_younger".to_string(),
+            label: "Nintendo Switch".to_string(),
+            mac_addresses: vec!["AA:BB:CC:11:22:33".to_string()],
+            rule_uuid: None,
+            vlan_or_alias: None,
+        }],
+        ..RouterAdapterConfig::default()
+    };
+    let pause_actions = compute_router_pause_states(&policy, &live_states, &unifi_cfg);
+    assert_eq!(pause_actions.len(), 1);
+    assert!(pause_actions[0].should_pause);
+    let sent_pause = sync_router_device_action(
+        &http,
+        &unifi_cfg,
+        Some("unifi-secret-key"),
+        None,
+        &pause_actions[0],
+    )
+    .await
+    .expect("UniFi pause");
+    assert_eq!(sent_pause, 1);
+
+    let resume_actions = compute_router_pause_states(&policy, &BTreeMap::new(), &unifi_cfg);
+    assert!(!resume_actions[0].should_pause);
+    let sent_resume = sync_router_device_action(
+        &http,
+        &unifi_cfg,
+        Some("unifi-secret-key"),
+        None,
+        &resume_actions[0],
+    )
+    .await
+    .expect("UniFi resume");
+    assert_eq!(sent_resume, 1);
+
+    {
+        let calls = mock_state.unifi_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0.as_deref(), Some("unifi-secret-key"));
+        assert_eq!(calls[0].1["cmd"], json!("block-sta"));
+        assert_eq!(calls[0].1["mac"], json!("aa:bb:cc:11:22:33"));
+        assert_eq!(calls[1].1["cmd"], json!("unblock-sta"));
+    }
+
+    let opnsense_cfg = RouterAdapterConfig {
+        enabled: true,
+        provider: "opnsense".to_string(),
+        base_url: mock_base.clone(),
+        device_mappings: vec![RouterDeviceMapping {
+            profile_id: "kid_younger".to_string(),
+            label: "Kids Console VLAN".to_string(),
+            mac_addresses: vec![],
+            rule_uuid: Some("11111111-2222-3333-4444-555555555555".to_string()),
+            vlan_or_alias: None,
+        }],
+        ..RouterAdapterConfig::default()
+    };
+    let opn_actions = compute_router_pause_states(&policy, &live_states, &opnsense_cfg);
+    sync_router_device_action(
+        &http,
+        &opnsense_cfg,
+        Some("opn-key"),
+        Some("opn-secret"),
+        &opn_actions[0],
+    )
+    .await
+    .expect("OPNsense pause");
+    {
+        let calls = mock_state.opnsense_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "toggle:11111111-2222-3333-4444-555555555555:1");
+        assert!(calls[0].1.as_deref().unwrap_or("").starts_with("Basic "));
+        assert_eq!(calls[1].0, "apply");
+    }
+
+    let openwrt_cfg = RouterAdapterConfig {
+        enabled: true,
+        provider: "openwrt".to_string(),
+        base_url: mock_base.clone(),
+        device_mappings: vec![RouterDeviceMapping {
+            profile_id: "kid_younger".to_string(),
+            label: "Kids TV".to_string(),
+            mac_addresses: vec![],
+            rule_uuid: Some("cfg_kids_tv_block".to_string()),
+            vlan_or_alias: None,
+        }],
+        ..RouterAdapterConfig::default()
+    };
+    let owrt_actions = compute_router_pause_states(&policy, &live_states, &openwrt_cfg);
+    sync_router_device_action(
+        &http,
+        &openwrt_cfg,
+        Some("ubus-session-123"),
+        None,
+        &owrt_actions[0],
+    )
+    .await
+    .expect("OpenWrt pause");
+    {
+        let calls = mock_state.openwrt_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["params"][1], json!("uci"));
+        assert_eq!(calls[0]["params"][2], json!("set"));
+        assert_eq!(calls[0]["params"][3]["section"], json!("cfg_kids_tv_block"));
+        assert_eq!(calls[0]["params"][3]["values"]["enabled"], json!("1"));
+        assert_eq!(calls[1]["params"][2], json!("commit"));
+    }
+
+    // 3. Zero-external-dependency default guard-server overview check (all adapters disabled).
+    let disabled_dir = temp_test_dir("p15-disabled");
+    let disabled_cfg = test_server_config(&disabled_dir);
+    let disabled_server = start_server(disabled_cfg, disabled_dir.clone())
+        .await
+        .expect("start disabled server");
+    let disabled_base = format!("http://{}", disabled_server.http_addr);
+    let reg: Value = http
+        .post(format!("{}/api/v1/auth/setup", disabled_base))
+        .header("X-Requested-With", "TetherGuard")
+        .json(&json!({
+            "id": "parent_admin",
+            "display_name": "Parent",
+            "password": "Phase15!Password",
+            "enable_mfa": false
+        }))
+        .send()
+        .await
+        .expect("setup")
+        .json()
+        .await
+        .expect("setup json");
+    let disabled_token = reg["token"].as_str().unwrap().to_string();
+    let overview_disabled: Value = http
+        .get(format!("{}/api/v1/overview", disabled_base))
+        .bearer_auth(&disabled_token)
+        .send()
+        .await
+        .expect("overview")
+        .json()
+        .await
+        .expect("overview json");
+    assert_eq!(
+        overview_disabled["adapters"]["router_enabled"],
+        Value::Bool(false)
+    );
+    assert_eq!(
+        overview_disabled["adapters"]["ai_triage_enabled"],
+        Value::Bool(false)
+    );
+    disabled_server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&disabled_dir);
+
+    // 4. Local AI Alert Triage via Ollama HTTP end-to-end inside a running guard-server.
+    let triage_dir = temp_test_dir("p15-triage");
+    let mut triage_cfg = test_server_config(&triage_dir);
+    triage_cfg.adapters.ai_triage.enabled = true;
+    triage_cfg.adapters.ai_triage.endpoint = mock_base.clone();
+    triage_cfg.adapters.ai_triage.model = "llama3.2:3b".to_string();
+    triage_cfg.adapters.ai_triage.min_severity = Severity::High;
+
+    let triage_server = start_server(triage_cfg, triage_dir.clone())
+        .await
+        .expect("start triage server");
+    let now = now_unix_epoch();
+
+    // Low-severity alert must NOT trigger Ollama triage.
+    triage_server.state.event_bus.publish(ServerEvent::AlertRaised {
+        id: 101,
+        machine_id: "KIDS-PC-15".to_string(),
+        profile_id: Some("kid_younger".to_string()),
+        event_kind: "AlertTriggered".to_string(),
+        severity: Severity::Low,
+        rule_id: Some("mild_keyword".to_string()),
+        alert_id: None,
+        summary: "Low severity test".to_string(),
+        created_at: now,
+    });
+
+    // High-severity escalated alert MUST trigger Ollama triage and store topic-only AiTriageSummary.
+    let raw_secret_snippet = "RAW_PRIVATE_CHAT_TRANSCRIPT_NEVER_PERSIST_999";
+    triage_server.state.event_bus.publish(ServerEvent::AlertRaised {
+        id: 202,
+        machine_id: "KIDS-PC-15".to_string(),
+        profile_id: Some("kid_younger".to_string()),
+        event_kind: "AlertTriggered".to_string(),
+        severity: Severity::High,
+        rule_id: Some("safety_wellbeing".to_string()),
+        alert_id: None,
+        summary: format!("Escalated safety alert: {}", raw_secret_snippet),
+        created_at: now,
+    });
+
+    let mut found_triage = None;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let events = triage_server
+            .state
+            .store
+            .list_alert_events(50)
+            .expect("list alerts");
+        if let Some(ev) = events.into_iter().find(|e| e.event_kind == "AiTriageSummary") {
+            found_triage = Some(ev);
+            break;
+        }
+    }
+    let triage_ev = found_triage.expect("AiTriageSummary event must be persisted by Ollama adapter");
+    assert_eq!(triage_ev.machine_id, "KIDS-PC-15");
+    assert_eq!(triage_ev.profile_id.as_deref(), Some("kid_younger"));
+    assert_eq!(triage_ev.payload_json["source_alert_id"], json!(202));
+    assert_eq!(triage_ev.payload_json["topic_category"], json!("wellbeing_check"));
+    assert_eq!(triage_ev.payload_json["confidence"], json!("high"));
+    assert_eq!(triage_ev.payload_json["likely_false_positive"], json!(false));
+    let payload_str = triage_ev.payload_json.to_string();
+    assert!(
+        !payload_str.contains(raw_secret_snippet),
+        "AiTriageSummary must NEVER persist raw snippets: {}",
+        payload_str
+    );
+    assert_eq!(
+        mock_state.ollama_calls.lock().unwrap().len(),
+        1,
+        "Only High+ alert should invoke Ollama /api/generate"
+    );
+
+    triage_server.shutdown().await;
+    mock_shutdown.cancel();
+    let _ = mock_task.await;
+    let _ = std::fs::remove_dir_all(&triage_dir);
 }

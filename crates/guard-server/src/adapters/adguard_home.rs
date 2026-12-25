@@ -1,3 +1,4 @@
+use crate::adapters::{collect_profile_enforcement_snapshots, ProfileEnforcementSnapshot};
 use crate::config::AdGuardHomeAdapterConfig;
 use crate::error::ServerError;
 use crate::event_bus::ServerEvent;
@@ -5,7 +6,7 @@ use crate::state::AppState;
 use guard_policy::PolicyDocument;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -75,6 +76,16 @@ pub fn compute_adguard_sync_plan(
     policy: &PolicyDocument,
     cfg: &AdGuardHomeAdapterConfig,
 ) -> AdGuardSyncPlan {
+    compute_adguard_sync_plan_with_states(policy, cfg, &BTreeMap::new())
+}
+
+/// Compute the full per-kid AdGuard Home synchronization plan incorporating live per-profile
+/// curfew, Homework Mode, and pooled budget exhaustion states (when `cfg.sync_live_schedules` is true).
+pub fn compute_adguard_sync_plan_with_states(
+    policy: &PolicyDocument,
+    cfg: &AdGuardHomeAdapterConfig,
+    live_states: &BTreeMap<String, ProfileEnforcementSnapshot>,
+) -> AdGuardSyncPlan {
     let global_blocked_services = compute_blocked_services(policy);
     let mut clients = Vec::new();
     let mut rule_lines = BTreeSet::new();
@@ -88,37 +99,98 @@ pub fn compute_adguard_sync_plan(
             let Some(profile) = policy.profile(&mapping.profile_id) else {
                 continue;
             };
+            let live = if cfg.sync_live_schedules {
+                live_states
+                    .get(&profile.profile_id)
+                    .copied()
+                    .unwrap_or_default()
+            } else {
+                ProfileEnforcementSnapshot::default()
+            };
             let mut blocked_services = BTreeSet::new();
             let mut blocked_domains = BTreeSet::new();
             let mut allowed_domains = BTreeSet::new();
+            let mut block_all_for_client = false;
 
-            for (svc_id, enabled) in &profile.dns.enabled_services {
-                if !*enabled {
+            let pause_client = !profile.trust_mode
+                && (live.curfew_active || live.budget_exhausted || live.remote_locked);
+            let homework_restrict = !profile.trust_mode && !pause_client && live.homework_active;
+
+            if pause_client {
+                // Curfew or depleted daily budget -> block all services and wildcard-block client DNS
+                // (retaining explicit custom_allow exceptions).
+                block_all_for_client = true;
+                for svc_id in profile.dns.enabled_services.keys() {
                     blocked_services.insert(svc_id.clone());
-                    if let Some(bundle_domains) = policy.service_bundles.get(svc_id) {
-                        for dom in bundle_domains {
-                            if let Some(norm) = normalize_domain(dom) {
-                                blocked_domains.insert(norm);
+                }
+                for dom in &profile.dns.custom_allow {
+                    if let Some(norm) = normalize_domain(dom) {
+                        allowed_domains.insert(norm);
+                    }
+                }
+            } else if homework_restrict {
+                // Homework Mode -> allow ONLY homework_mode allowed_service_bundles, allowed_domains, and custom_allow.
+                block_all_for_client = true;
+                for svc_id in profile.dns.enabled_services.keys() {
+                    let allowed_in_hw = profile
+                        .homework_mode
+                        .allowed_service_bundles
+                        .iter()
+                        .any(|b| b.eq_ignore_ascii_case(svc_id));
+                    if allowed_in_hw {
+                        if let Some(bundle_domains) = policy.service_bundles.get(svc_id) {
+                            for dom in bundle_domains {
+                                if let Some(norm) = normalize_domain(dom) {
+                                    allowed_domains.insert(norm);
+                                }
+                            }
+                        }
+                    } else {
+                        blocked_services.insert(svc_id.clone());
+                    }
+                }
+                for dom in &profile.homework_mode.allowed_domains {
+                    if let Some(norm) = normalize_domain(dom) {
+                        allowed_domains.insert(norm);
+                    }
+                }
+                for dom in &profile.dns.custom_allow {
+                    if let Some(norm) = normalize_domain(dom) {
+                        allowed_domains.insert(norm);
+                    }
+                }
+            } else {
+                for (svc_id, enabled) in &profile.dns.enabled_services {
+                    if !*enabled {
+                        blocked_services.insert(svc_id.clone());
+                        if let Some(bundle_domains) = policy.service_bundles.get(svc_id) {
+                            for dom in bundle_domains {
+                                if let Some(norm) = normalize_domain(dom) {
+                                    blocked_domains.insert(norm);
+                                }
                             }
                         }
                     }
                 }
-            }
-            for dom in &profile.dns.custom_block {
-                if let Some(norm) = normalize_domain(dom) {
-                    blocked_domains.insert(norm);
+                for dom in &profile.dns.custom_block {
+                    if let Some(norm) = normalize_domain(dom) {
+                        blocked_domains.insert(norm);
+                    }
                 }
-            }
-            for dom in &profile.dns.custom_allow {
-                if let Some(norm) = normalize_domain(dom) {
-                    allowed_domains.insert(norm);
+                for dom in &profile.dns.custom_allow {
+                    if let Some(norm) = normalize_domain(dom) {
+                        allowed_domains.insert(norm);
+                    }
                 }
-            }
-            for allow in &allowed_domains {
-                blocked_domains.remove(allow);
+                for allow in &allowed_domains {
+                    blocked_domains.remove(allow);
+                }
             }
 
             let escaped_client = client_name.replace('\'', "");
+            if block_all_for_client {
+                rule_lines.insert(format!("||*^$client='{}'", escaped_client));
+            }
             for dom in &blocked_domains {
                 rule_lines.insert(format!("||{}^$client='{}'", dom, escaped_client));
             }
@@ -258,8 +330,21 @@ pub async fn sync_adguard_home(
     password: Option<&str>,
     policy: &PolicyDocument,
 ) -> Result<AdGuardSyncReport, ServerError> {
+    sync_adguard_home_with_states(client, cfg, username, password, policy, &BTreeMap::new()).await
+}
+
+/// Mirror per-kid service blocks, custom domain filtering rules, and live curfew/Homework/budget
+/// states to an external AdGuard Home instance for non-desktop LAN devices.
+pub async fn sync_adguard_home_with_states(
+    client: &reqwest::Client,
+    cfg: &AdGuardHomeAdapterConfig,
+    username: Option<&str>,
+    password: Option<&str>,
+    policy: &PolicyDocument,
+    live_states: &BTreeMap<String, ProfileEnforcementSnapshot>,
+) -> Result<AdGuardSyncReport, ServerError> {
     let base = cfg.base_url.trim().trim_end_matches('/');
-    let plan = compute_adguard_sync_plan(policy, cfg);
+    let plan = compute_adguard_sync_plan_with_states(policy, cfg, live_states);
 
     // 1. Sync per-kid clients when mappings are configured, otherwise sync global blocked_services.
     let mut clients_synced = 0usize;
@@ -436,28 +521,35 @@ pub async fn run_adguard_home_adapter(
             _ = shutdown.cancelled() => break,
             _ = interval.tick() => {
                 if let Ok((policy, _)) = state.current_policy() {
-                    if let Err(e) = sync_adguard_home(
+                    let states = collect_profile_enforcement_snapshots(&state, &policy).await;
+                    if let Err(e) = sync_adguard_home_with_states(
                         &client,
                         &cfg,
                         user.as_deref(),
                         pass.as_deref(),
                         &policy,
+                        &states,
                     ).await {
                         tracing::warn!(error = %e, "Periodic AdGuard Home sync failed");
                     }
                 }
             }
             recv = rx.recv() => {
-                if let Ok(ServerEvent::PolicyUpdated { .. }) = recv {
+                if matches!(
+                    recv,
+                    Ok(ServerEvent::PolicyUpdated { .. }) | Ok(ServerEvent::KidTelemetryUpdated { .. })
+                ) {
                     if let Ok((policy, _)) = state.current_policy() {
-                        if let Err(e) = sync_adguard_home(
+                        let states = collect_profile_enforcement_snapshots(&state, &policy).await;
+                        if let Err(e) = sync_adguard_home_with_states(
                             &client,
                             &cfg,
                             user.as_deref(),
                             pass.as_deref(),
                             &policy,
+                            &states,
                         ).await {
-                            tracing::warn!(error = %e, "Policy-triggered AdGuard Home sync failed");
+                            tracing::warn!(error = %e, "Event-triggered AdGuard Home sync failed");
                         }
                     }
                 }
@@ -531,5 +623,73 @@ mod tests {
         );
         // Second merge is idempotent.
         assert_eq!(merge_managed_user_rules(&merged, &managed), merged);
+    }
+
+    #[test]
+    fn adguard_live_schedule_sync_handles_curfew_budget_exhaustion_and_homework_mode() {
+        let policy =
+            PolicyDocument::from_json_str(include_str!("../../../../config/policy.example.json"))
+                .expect("example policy");
+        let cfg = AdGuardHomeAdapterConfig {
+            enabled: true,
+            sync_live_schedules: true,
+            client_mappings: vec![
+                AdGuardClientMapping {
+                    profile_id: "kid_younger".to_string(),
+                    client_name: "Younger-Switch".to_string(),
+                    ids: vec!["192.168.1.50".to_string()],
+                },
+                AdGuardClientMapping {
+                    profile_id: "kid_older".to_string(),
+                    client_name: "Older-Console".to_string(),
+                    ids: vec!["192.168.1.51".to_string()],
+                },
+            ],
+            ..AdGuardHomeAdapterConfig::default()
+        };
+
+        // 1. Homework Mode on kid_younger -> wildcard block + educational allowlist exceptions.
+        let mut hw_states = BTreeMap::new();
+        hw_states.insert(
+            "kid_younger".to_string(),
+            ProfileEnforcementSnapshot {
+                homework_active: true,
+                ..Default::default()
+            },
+        );
+        let hw_plan = compute_adguard_sync_plan_with_states(&policy, &cfg, &hw_states);
+        assert!(hw_plan
+            .managed_custom_rules
+            .contains(&"||*^$client='Younger-Switch'".to_string()));
+        assert!(hw_plan
+            .managed_custom_rules
+            .contains(&"@@||wikipedia.org^$client='Younger-Switch'".to_string()));
+        assert!(hw_plan.clients[0]
+            .blocked_services
+            .contains(&"roblox".to_string()));
+
+        // 2. Curfew on both kids -> kid_younger paused (`||*^`), kid_older (trust_mode: true) NOT hard-paused!
+        let mut curfew_states = BTreeMap::new();
+        curfew_states.insert(
+            "kid_younger".to_string(),
+            ProfileEnforcementSnapshot {
+                curfew_active: true,
+                ..Default::default()
+            },
+        );
+        curfew_states.insert(
+            "kid_older".to_string(),
+            ProfileEnforcementSnapshot {
+                curfew_active: true,
+                ..Default::default()
+            },
+        );
+        let curfew_plan = compute_adguard_sync_plan_with_states(&policy, &cfg, &curfew_states);
+        assert!(curfew_plan
+            .managed_custom_rules
+            .contains(&"||*^$client='Younger-Switch'".to_string()));
+        assert!(!curfew_plan
+            .managed_custom_rules
+            .contains(&"||*^$client='Older-Console'".to_string()));
     }
 }

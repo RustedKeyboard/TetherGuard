@@ -1,3 +1,4 @@
+use base64::Engine as _;
 use clap::Parser;
 use guard_agent::{
     agent_persistence_status, current_local_datetime, detach_console_if_windows,
@@ -10,12 +11,12 @@ use guard_agent::{
 use guard_helper::{
     format_tray_tooltip, send_oneshot_request, HeadlessHelperUi, HelperConfig, HelperRuntime,
     HelperStatusSnapshot, HelperUi, NativeDesktopObserver, NativeNamedPipeConnector,
-    NativeSnapshotCapturer, NativeUiaProbe, UiAction,
+    NativeSnapshotCapturer, NativeUiaProbe, SnapshotCapturer, UiAction,
 };
 use guard_policy::{
     AgentToHelper, HelperToAgent, InstallBlockerConfig, InstallWhitelist, PolicyDefaults,
-    PolicyDocument, RulesDocument, UiaProbeConfig, UnassignedAccountMode,
-    DEFAULT_HELPER_PIPE_NAME, POLICY_SCHEMA_VERSION,
+    PolicyDocument, RulesDocument, SoftLandingConfig, TamperDetectionConfig, UiaProbeConfig,
+    UnassignedAccountMode, DEFAULT_HELPER_PIPE_NAME, POLICY_SCHEMA_VERSION,
 };
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -101,6 +102,18 @@ struct Cli {
     #[arg(long)]
     chore: Option<String>,
 
+    /// One-shot helper command: request bonus screen-time minutes from a parent.
+    #[arg(long)]
+    request_bonus: Option<u32>,
+
+    /// Optional reason text attached to `--request-bonus`.
+    #[arg(long)]
+    bonus_reason: Option<String>,
+
+    /// One-shot helper command: flag something weird to a parent (attaches a best-effort desktop snapshot).
+    #[arg(long)]
+    flag: Option<String>,
+
     /// Run directly in the foreground (CLI / diagnostics / local testing).
     #[arg(long)]
     run_foreground: bool,
@@ -135,7 +148,13 @@ fn main() {
 
     // User-session helper mode or one-shot helper CLI commands do not require reading
     // LocalSystem `agent.toml` or `C:\ProgramData\TetherGuard`.
-    if cli.helper || cli.status || cli.unlock_code.is_some() || cli.chore.is_some() {
+    if cli.helper
+        || cli.status
+        || cli.unlock_code.is_some()
+        || cli.chore.is_some()
+        || cli.request_bonus.is_some()
+        || cli.flag.is_some()
+    {
         run_helper_mode(&cli);
         return;
     }
@@ -692,7 +711,23 @@ fn default_empty_policy() -> PolicyDocument {
                 deny_path_globs: vec![],
                 deny_removable_drive_execution: true,
                 global_whitelist: InstallWhitelist::default(),
+                watch_downloads_quarantine: true,
+                quarantine_extensions: vec![
+                    ".exe".to_string(),
+                    ".msi".to_string(),
+                    ".msix".to_string(),
+                    ".bat".to_string(),
+                    ".cmd".to_string(),
+                    ".ps1".to_string(),
+                    ".vbs".to_string(),
+                    ".dmg".to_string(),
+                    ".pkg".to_string(),
+                    ".appimage".to_string(),
+                    ".sh".to_string(),
+                ],
             },
+            soft_landing: SoftLandingConfig::default(),
+            tamper_detection: TamperDetectionConfig::default(),
         },
         service_bundles: Default::default(),
         profiles: vec![],
@@ -807,6 +842,70 @@ fn run_helper_mode(cli: &Cli) {
                 }
                 Err(e) => {
                     eprintln!("Chore request failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        if let Some(minutes) = cli.request_bonus {
+            let reason = cli
+                .bonus_reason
+                .clone()
+                .unwrap_or_else(|| "Requested via guard-agent CLI".to_string());
+            let req = HelperToAgent::BonusTimeRequest {
+                requested_minutes: minutes,
+                reason,
+            };
+            match send_oneshot_request(connector.as_ref(), req).await {
+                Ok(AgentToHelper::RequestResult { ok, message }) => {
+                    println!("{}", message);
+                    std::process::exit(if ok { 0 } else { 1 });
+                }
+                Ok(other) => {
+                    eprintln!("Unexpected response: {:?}", other);
+                    std::process::exit(1);
+                }
+                Err(e) => {
+                    eprintln!("Bonus time request failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        if let Some(ref note) = cli.flag {
+            let max_width = config.snapshot_max_width;
+            let quality = config.snapshot_jpeg_quality;
+            let max_bytes = config.snapshot_max_bytes;
+            let (jpeg_base64, width, height) = match tokio::task::spawn_blocking(move || {
+                let capturer = NativeSnapshotCapturer::new();
+                capturer.capture_primary_jpeg(max_width, quality, max_bytes)
+            })
+            .await
+            {
+                Ok(Ok(snap)) => (
+                    Some(base64::engine::general_purpose::STANDARD.encode(&snap.jpeg_bytes)),
+                    snap.width,
+                    snap.height,
+                ),
+                _ => (None, 0, 0),
+            };
+            let req = HelperToAgent::FlagToParent {
+                note: note.clone(),
+                jpeg_base64,
+                width,
+                height,
+            };
+            match send_oneshot_request(connector.as_ref(), req).await {
+                Ok(AgentToHelper::RequestResult { ok, message }) => {
+                    println!("{}", message);
+                    std::process::exit(if ok { 0 } else { 1 });
+                }
+                Ok(other) => {
+                    eprintln!("Unexpected response: {:?}", other);
+                    std::process::exit(1);
+                }
+                Err(e) => {
+                    eprintln!("Flag request failed: {}", e);
                     std::process::exit(1);
                 }
             }

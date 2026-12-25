@@ -159,6 +159,17 @@
           </div>
           <div id="kids-grid" class="kids-grid"></div>
         </div>
+
+        <div class="card stack">
+          <div class="row-between">
+            <div>
+              <h3>Weekly Family Digest (7-Day Rollup)</h3>
+              <div id="weekly-digest-range" class="muted">Pooled screen time, time-bank trends, top apps, and most-blocked domains</div>
+            </div>
+            <button id="btn-dispatch-digest" type="button" class="btn btn-secondary btn-sm">Send Digest Now</button>
+          </div>
+          <div id="weekly-digest-grid" class="kids-grid"></div>
+        </div>
       </section>
 
       <!-- ================================================================ -->
@@ -237,7 +248,11 @@
               <h3>Visual Policy Editor</h3>
               <select id="policy-profile-select" aria-label="Select kid profile to edit"></select>
             </div>
-            <button id="btn-save-visual-policy" type="button" class="btn btn-primary">Validate &amp; Push Policy</button>
+            <div class="inline-cluster">
+              <select id="policy-preset-select" aria-label="Select age-tiered starter preset"></select>
+              <button id="btn-apply-preset" type="button" class="btn btn-secondary">Apply Age Preset</button>
+              <button id="btn-save-visual-policy" type="button" class="btn btn-primary">Validate &amp; Push Policy</button>
+            </div>
           </div>
 
           <div id="visual-policy-body" class="policy-grid">

@@ -3,6 +3,7 @@ use crate::schema::{HardwareControlsConfig, PolicyDocument};
 use crate::sid_binding::DiscoveredAccount;
 use crate::whitelist::SignedAllowInstallsToken;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use tether_core::{verify_ed25519_signature_hex, Ed25519SigningKey};
 
@@ -335,6 +336,20 @@ pub enum GuardServerCommand {
         #[serde(default)]
         eof: bool,
     },
+    /// Authoritative server-pooled daily budget state & short-lived time lease for a kid profile
+    /// across all devices bound to that profile.
+    BudgetPoolSync {
+        profile_id: String,
+        local_date: String,
+        pooled_used_seconds: u64,
+        banked_minutes: u32,
+        chore_bonus_minutes: u32,
+        parent_bonus_minutes: u32,
+        lease_seconds: u64,
+        lease_expires_at_epoch: u64,
+        #[serde(default)]
+        pooled_app_used_seconds: BTreeMap<String, u64>,
+    },
 }
 
 /// Live per-kid session telemetry reported by `guard-agent` inside `GuardAgentEvent::Heartbeat`.
@@ -395,6 +410,19 @@ pub enum GuardAgentEvent {
         command: String,
         ok: bool,
         detail: String,
+    },
+    /// Idempotent screen-time & per-app usage delta uploaded by `guard-agent` for cross-device
+    /// pooled daily budget accounting on `guard-server`.
+    UsageDeltaReport {
+        machine_id: String,
+        profile_id: String,
+        #[serde(alias = "windows_sid")]
+        os_user_id: String,
+        local_date: String,
+        delta_used_seconds: u64,
+        #[serde(default)]
+        app_usage_deltas: BTreeMap<String, u64>,
+        report_id: String,
     },
 }
 

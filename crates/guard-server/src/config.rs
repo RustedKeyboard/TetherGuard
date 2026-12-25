@@ -349,6 +349,10 @@ pub struct AdaptersConfig {
     pub adguard_home: AdGuardHomeAdapterConfig,
     #[serde(default)]
     pub push: PushAdapterConfig,
+    #[serde(default)]
+    pub router: RouterAdapterConfig,
+    #[serde(default)]
+    pub ai_triage: AiTriageAdapterConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -440,6 +444,8 @@ pub struct AdGuardHomeAdapterConfig {
     pub password_env: String,
     #[serde(default = "default_agh_interval")]
     pub sync_interval_secs: u64,
+    #[serde(default = "default_true")]
+    pub sync_live_schedules: bool,
     #[serde(default)]
     pub client_mappings: Vec<AdGuardClientMapping>,
 }
@@ -452,7 +458,92 @@ impl Default for AdGuardHomeAdapterConfig {
             username_env: default_agh_user_env(),
             password_env: default_agh_pass_env(),
             sync_interval_secs: default_agh_interval(),
+            sync_live_schedules: true,
             client_mappings: Vec::new(),
+        }
+    }
+}
+
+/// Maps a TetherGuard kid profile to LAN devices/rules controlled by an optional router adapter.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RouterDeviceMapping {
+    pub profile_id: String,
+    pub label: String,
+    #[serde(default)]
+    pub mac_addresses: Vec<String>,
+    #[serde(default)]
+    pub rule_uuid: Option<String>,
+    #[serde(default)]
+    pub vlan_or_alias: Option<String>,
+}
+
+/// Strictly opt-in router/firewall adapter (UniFi, OPNsense, or OpenWrt) for pausing consoles/TVs
+/// on curfew, pooled budget exhaustion, or remote lock.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RouterAdapterConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_router_provider")]
+    pub provider: String,
+    #[serde(default = "default_router_url")]
+    pub base_url: String,
+    #[serde(default = "default_router_site")]
+    pub site: String,
+    #[serde(default = "default_router_api_key_env")]
+    pub api_key_env: String,
+    #[serde(default = "default_router_api_secret_env")]
+    pub api_secret_env: String,
+    #[serde(default = "default_router_interval")]
+    pub sync_interval_secs: u64,
+    #[serde(default)]
+    pub accept_invalid_certs: bool,
+    #[serde(default)]
+    pub device_mappings: Vec<RouterDeviceMapping>,
+}
+
+impl Default for RouterAdapterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: default_router_provider(),
+            base_url: default_router_url(),
+            site: default_router_site(),
+            api_key_env: default_router_api_key_env(),
+            api_secret_env: default_router_api_secret_env(),
+            sync_interval_secs: default_router_interval(),
+            accept_invalid_certs: false,
+            device_mappings: Vec::new(),
+        }
+    }
+}
+
+/// Strictly opt-in local AI alert triage adapter (Ollama HTTP) that produces topic-only summaries
+/// for escalated alerts without storing raw transcripts.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiTriageAdapterConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_ai_provider")]
+    pub provider: String,
+    #[serde(default = "default_ai_endpoint")]
+    pub endpoint: String,
+    #[serde(default = "default_ai_model")]
+    pub model: String,
+    #[serde(default = "default_ai_min_severity")]
+    pub min_severity: Severity,
+    #[serde(default = "default_ai_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl Default for AiTriageAdapterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: default_ai_provider(),
+            endpoint: default_ai_endpoint(),
+            model: default_ai_model(),
+            min_severity: default_ai_min_severity(),
+            timeout_secs: default_ai_timeout_secs(),
         }
     }
 }
@@ -629,4 +720,37 @@ fn default_push_provider() -> String {
 }
 fn default_push_token_env() -> String {
     "TETHERGUARD_PUSH_TOKEN".to_string()
+}
+fn default_router_provider() -> String {
+    "unifi".to_string()
+}
+fn default_router_url() -> String {
+    "https://192.168.1.1".to_string()
+}
+fn default_router_site() -> String {
+    "default".to_string()
+}
+fn default_router_api_key_env() -> String {
+    "TETHERGUARD_ROUTER_API_KEY".to_string()
+}
+fn default_router_api_secret_env() -> String {
+    "TETHERGUARD_ROUTER_API_SECRET".to_string()
+}
+fn default_router_interval() -> u64 {
+    60
+}
+fn default_ai_provider() -> String {
+    "ollama".to_string()
+}
+fn default_ai_endpoint() -> String {
+    "http://127.0.0.1:11434".to_string()
+}
+fn default_ai_model() -> String {
+    "llama3.2:3b".to_string()
+}
+fn default_ai_min_severity() -> Severity {
+    Severity::High
+}
+fn default_ai_timeout_secs() -> u64 {
+    20
 }

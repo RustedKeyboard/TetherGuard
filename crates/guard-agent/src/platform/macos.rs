@@ -1,6 +1,11 @@
 use crate::error::AgentError;
-use crate::platform::{compute_file_sha256_streaming, ActiveSession, HostPlatform, RunningProcess};
+use crate::platform::{
+    compute_file_sha256_streaming, is_vpn_or_tunnel_interface_name, scan_downloads_dir,
+    ActiveSession, DownloadedFileInfo, HostBootInfo, HostPlatform, NetworkInterfaceInfo,
+    RunningProcess,
+};
 use guard_policy::{DiscoveredAccount, HardwareCurfewActions};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 use std::process::Command;
@@ -107,25 +112,41 @@ impl HostPlatform for NativeHostPlatform {
 
     fn list_processes(&self) -> Result<Vec<RunningProcess>, AgentError> {
         let mut processes = Vec::new();
-        if let Ok(out) = Command::new("ps").args(["-eo", "pid,uid,comm"]).output() {
+        let mut exe_by_pid: HashMap<u32, String> = HashMap::new();
+        if let Ok(out) = Command::new("ps")
+            .args(["-eo", "pid=,ppid=,uid=,args="])
+            .output()
+        {
             let s = String::from_utf8_lossy(&out.stdout);
-            for line in s.lines().skip(1) {
+            for line in s.lines() {
                 let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 3 {
-                    if let (Ok(pid), Ok(uid)) =
-                        (parts[0].parse::<u32>(), parts[1].parse::<u32>())
-                    {
-                        let path = parts[2..].join(" ");
-                        let is_removable = path.starts_with("/Volumes/");
+                if parts.len() >= 4 {
+                    if let (Ok(pid), Ok(ppid), Ok(uid)) = (
+                        parts[0].parse::<u32>(),
+                        parts[1].parse::<u32>(),
+                        parts[2].parse::<u32>(),
+                    ) {
+                        let exe_path = parts[3].to_string();
+                        let cmdline = parts[3..].join(" ");
+                        exe_by_pid.insert(pid, exe_path.clone());
+                        let is_removable = exe_path.starts_with("/Volumes/");
                         processes.push(RunningProcess {
                             pid,
                             session_id: 1,
                             owner_sid: Some(uid.to_string()),
-                            exe_path: path,
+                            exe_path,
                             is_removable_drive: is_removable,
+                            parent_pid: (ppid > 0).then_some(ppid),
+                            parent_exe_path: None,
+                            cmdline: Some(cmdline),
                         });
                     }
                 }
+            }
+        }
+        for proc_entry in &mut processes {
+            if let Some(ppid) = proc_entry.parent_pid {
+                proc_entry.parent_exe_path = exe_by_pid.get(&ppid).cloned();
             }
         }
         Ok(processes)
@@ -148,6 +169,20 @@ impl HostPlatform for NativeHostPlatform {
             }
         }
         None
+    }
+
+    fn request_graceful_close(&self, pid: u32) -> Result<bool, AgentError> {
+        if pid == std::process::id() {
+            return Err(AgentError::Platform(
+                "Refusing to close self process".to_string(),
+            ));
+        }
+        let ok = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        Ok(ok)
     }
 
     fn terminate_process(&self, pid: u32) -> Result<(), AgentError> {
@@ -201,5 +236,64 @@ impl HostPlatform for NativeHostPlatform {
 
     fn restore_fallback_dns(&self, fallback_addrs: &[IpAddr]) -> Result<(), AgentError> {
         self.set_system_dns(fallback_addrs)
+    }
+
+    fn list_network_interfaces(&self) -> Result<Vec<NetworkInterfaceInfo>, AgentError> {
+        let mut out = Vec::new();
+        if let Ok(networks) = sysinfo::Networks::new_with_refreshed_list() {
+            for (raw_name, data) in &networks {
+                let name = raw_name.to_string_lossy().into_owned();
+                if name == "lo0" {
+                    continue;
+                }
+                let is_up = !data.ip_networks().is_empty()
+                    || data.total_received() > 0
+                    || data.total_transmitted() > 0;
+                // Ignore macOS built-in idle system utun0/utun1 unless carrying traffic; flag active VPN tunnels.
+                let is_vpn = is_vpn_or_tunnel_interface_name(&name, &name)
+                    && !((name == "utun0" || name == "utun1") && data.ip_networks().is_empty());
+                out.push(NetworkInterfaceInfo {
+                    description: name.clone(),
+                    name,
+                    is_up,
+                    is_vpn_or_tunnel: is_vpn,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    fn host_boot_info(&self) -> Result<HostBootInfo, AgentError> {
+        let safe_mode = Command::new("sysctl")
+            .args(["-n", "kern.safeboot"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .is_some_and(|s| s.trim() != "0" && !s.trim().is_empty());
+        Ok(HostBootInfo {
+            safe_mode,
+            safe_mode_detail: if safe_mode {
+                Some("macOS Safe Boot (kern.safeboot=1)".to_string())
+            } else {
+                None
+            },
+            uptime_secs: sysinfo::System::uptime().unwrap_or(0),
+        })
+    }
+
+    fn list_user_downloads(
+        &self,
+        _user_sid: &str,
+        username: &str,
+        extensions: &[String],
+    ) -> Result<Vec<DownloadedFileInfo>, AgentError> {
+        let clean = username.trim();
+        if clean.is_empty() || clean.contains('/') || clean.contains("..") {
+            return Ok(Vec::new());
+        }
+        let dir = std::path::PathBuf::from("/Users")
+            .join(clean)
+            .join("Downloads");
+        Ok(scan_downloads_dir(&dir, extensions))
     }
 }

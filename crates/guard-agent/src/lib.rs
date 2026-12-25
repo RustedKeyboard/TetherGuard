@@ -41,8 +41,9 @@ pub use persistence::{
     AgentInstallOutcome, AgentPersistenceStatus, AutoPersistAction,
 };
 pub use platform::{
-    compute_file_sha256_streaming, current_local_datetime, ActiveSession, HostPlatform,
-    MockHostPlatform, MockHostState, RunningProcess,
+    compute_file_sha256_streaming, current_local_datetime, is_vpn_or_tunnel_interface_name,
+    ActiveSession, DownloadedFileInfo, HostBootInfo, HostPlatform, MockHostPlatform, MockHostState,
+    NetworkInterfaceInfo, RunningProcess,
 };
 #[cfg(target_os = "windows")]
 pub use platform::windows::NativeHostPlatform;
