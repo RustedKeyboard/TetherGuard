@@ -1398,14 +1398,23 @@ async fn phase7_persisted_event_bus_notification_sink_and_ed25519_updates_e2e() 
     }
     assert!(connected, "Agent did not connect and pin TOFU signing key");
 
-    // Publish signed update via API.
+    // Publish signed update matching the running host agent's OS/arch via API.
+    let host_target = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "aarch64") => "windows-arm64",
+        ("windows", _) => "windows-x64",
+        ("linux", "aarch64") => "linux-arm64",
+        ("linux", _) => "linux-x64",
+        ("macos", "x86_64") => "macos-x64",
+        ("macos", _) => "macos-arm64",
+        _ => "windows-x64",
+    };
     let update_payload = b"MZ-SIGNED-GUARD-AGENT-v0.2.0-RELEASE-BYTES";
     let pub_resp: Value = client
         .post(format!("{}/api/v1/updates/publish", base))
         .bearer_auth(&bearer)
         .json(&json!({
             "version": "0.2.0",
-            "target": "windows-x64",
+            "target": host_target,
             "release_notes": "Phase 7 signed release",
             "binary_base64": BASE64.encode(update_payload)
         }))
