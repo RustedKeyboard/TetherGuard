@@ -137,6 +137,7 @@ pub fn build_router(state: AppState) -> Router {
     if state.config.server.serve_embedded_ui {
         router = router
             .route("/", get(serve_index))
+            .route("/favicon.ico", get(serve_favicon))
             .route("/assets/{*path}", get(serve_asset));
     }
 
@@ -183,6 +184,10 @@ async fn serve_index() -> Response {
     serve_embedded_file("index.html")
 }
 
+async fn serve_favicon() -> Response {
+    serve_embedded_file("favicon.ico")
+}
+
 async fn serve_asset(AxumPath(path): AxumPath<String>) -> Response {
     let clean = path.trim_start_matches('/');
     if clean.contains("..") {
@@ -203,6 +208,10 @@ fn serve_embedded_file(path: &str) -> Response {
         "application/javascript; charset=utf-8"
     } else if path.ends_with(".svg") {
         "image/svg+xml"
+    } else if path.ends_with(".ico") {
+        "image/x-icon"
+    } else if path.ends_with(".png") {
+        "image/png"
     } else {
         "application/octet-stream"
     };

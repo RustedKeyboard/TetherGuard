@@ -75,7 +75,7 @@ object PushNotificationDispatcher {
         }
 
         val builder = NotificationCompat.Builder(context, channelId)
-            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setSmallIcon(com.rustedkeyboard.tetherguard.R.drawable.ic_notification)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
@@ -127,7 +127,7 @@ object PushNotificationDispatcher {
     ) {
         if (!hasNotificationPermission(context)) return
         val updated = NotificationCompat.Builder(context, channelId)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setSmallIcon(com.rustedkeyboard.tetherguard.R.drawable.ic_notification)
             .setContentTitle(title)
             .setContentText(statusText)
             .setAutoCancel(true)

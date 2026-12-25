@@ -4,8 +4,12 @@ import android.content.Intent
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Dashboard
@@ -36,7 +40,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -400,19 +407,33 @@ private fun PairedAppShell(
                     }
                 },
                 title = {
-                    Text(
-                        text = if (showSettings) {
-                            "Settings"
-                        } else {
-                            when (selectedTab) {
-                                PairedDestination.OVERVIEW -> "TetherGuard Overview"
-                                PairedDestination.APPROVALS -> "Approvals"
-                                PairedDestination.ALERTS -> "Safety & Alerts"
-                                PairedDestination.POLICIES -> "Policies & Audit"
-                                PairedDestination.TOTP -> "Offline Override"
-                            }
+                    if (!showSettings && selectedTab == PairedDestination.OVERVIEW) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Image(
+                                painter = painterResource(R.drawable.ic_tetherguard_badge),
+                                contentDescription = "TetherGuard",
+                                modifier = Modifier.size(28.dp),
+                            )
+                            Text("TetherGuard Overview")
                         }
-                    )
+                    } else {
+                        Text(
+                            text = if (showSettings) {
+                                "Settings"
+                            } else {
+                                when (selectedTab) {
+                                    PairedDestination.OVERVIEW -> "TetherGuard Overview"
+                                    PairedDestination.APPROVALS -> "Approvals"
+                                    PairedDestination.ALERTS -> "Safety & Alerts"
+                                    PairedDestination.POLICIES -> "Policies & Audit"
+                                    PairedDestination.TOTP -> "Offline Override"
+                                }
+                            }
+                        )
+                    }
                 },
                 actions = {
                     if (!showSettings) {

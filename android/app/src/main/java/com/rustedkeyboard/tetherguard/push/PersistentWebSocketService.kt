@@ -50,7 +50,7 @@ class PersistentWebSocketService : Service() {
         )
 
         val notification = NotificationCompat.Builder(this, PushChannelRouter.CHANNEL_WS_SERVICE)
-            .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
+            .setSmallIcon(com.rustedkeyboard.tetherguard.R.drawable.ic_notification)
             .setContentTitle("TetherGuard Live Alerts")
             .setContentText("Connected for instant parental safety alerts")
             .setPriority(NotificationCompat.PRIORITY_LOW)

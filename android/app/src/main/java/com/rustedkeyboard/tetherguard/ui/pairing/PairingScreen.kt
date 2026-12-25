@@ -1,5 +1,6 @@
 package com.rustedkeyboard.tetherguard.ui.pairing
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -38,9 +39,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.rustedkeyboard.tetherguard.R
 import com.rustedkeyboard.tetherguard.data.repo.PairingError
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -55,7 +58,19 @@ fun PairingScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Pair Parent Device") },
+                title = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Image(
+                            painter = painterResource(R.drawable.ic_tetherguard_badge),
+                            contentDescription = "TetherGuard",
+                            modifier = Modifier.size(30.dp),
+                        )
+                        Text("Pair Parent Device")
+                    }
+                },
             )
         },
     ) { innerPadding ->

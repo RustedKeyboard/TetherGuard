@@ -2,6 +2,7 @@ package com.rustedkeyboard.tetherguard.ui.lock
 
 import android.content.Intent
 import android.provider.Settings
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -27,8 +28,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.rustedkeyboard.tetherguard.R
 import com.rustedkeyboard.tetherguard.security.AppLockState
 import com.rustedkeyboard.tetherguard.security.LockReason
 
@@ -60,11 +63,10 @@ fun BiometricLockScreen(
         ) {
             when (lockState) {
                 is AppLockState.Locked -> {
-                    Icon(
-                        imageVector = Icons.Default.Lock,
-                        contentDescription = null,
-                        modifier = Modifier.size(64.dp),
-                        tint = MaterialTheme.colorScheme.primary,
+                    Image(
+                        painter = painterResource(R.drawable.ic_tetherguard_badge),
+                        contentDescription = "TetherGuard",
+                        modifier = Modifier.size(72.dp),
                     )
                     Spacer(modifier = Modifier.height(20.dp))
                     Text(

@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
     SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage, BS_DEFPUSHBUTTON,
     BS_PUSHBUTTON, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CW_USEDEFAULT,
-    ES_AUTOHSCROLL, ES_NUMBER, GWLP_USERDATA, IDI_SHIELD, MB_ICONINFORMATION, MB_OK, MF_DISABLED,
+    ES_AUTOHSCROLL, ES_NUMBER, GWLP_USERDATA, HICON, IDI_SHIELD, MB_ICONINFORMATION, MB_OK, MF_DISABLED,
     MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
     WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETFONT, WNDCLASSW,
     WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
@@ -199,6 +199,15 @@ fn copy_wide_truncated(dst: &mut [u16], text: &str) {
     }
 }
 
+unsafe fn load_app_icon(hinstance: HINSTANCE) -> HICON {
+    let app_icon = LoadIconW(hinstance, 1usize as *const u16);
+    if !app_icon.is_null() {
+        app_icon
+    } else {
+        LoadIconW(null_mut(), IDI_SHIELD)
+    }
+}
+
 fn run_win32_tray_loop(
     bridge: Arc<SharedUiBridge>,
     ready_tx: std::sync::mpsc::Sender<Result<usize, String>>,
@@ -213,7 +222,7 @@ fn run_win32_tray_loop(
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinstance,
-            hIcon: LoadIconW(null_mut(), IDI_SHIELD),
+            hIcon: load_app_icon(hinstance),
             hCursor: null_mut(),
             hbrBackground: null_mut(),
             lpszMenuName: null(),
@@ -247,7 +256,7 @@ fn run_win32_tray_loop(
         nid.uID = 1;
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY_CALLBACK;
-        nid.hIcon = LoadIconW(null_mut(), IDI_SHIELD);
+        nid.hIcon = load_app_icon(hinstance);
         let initial_status = HelperStatusSnapshot::default();
         copy_wide_truncated(&mut nid.szTip, &format_tray_tooltip(&initial_status));
 
@@ -524,7 +533,7 @@ unsafe fn show_totp_unlock_dialog(owner: HWND) -> Option<(String, u32)> {
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: hinstance,
-        hIcon: LoadIconW(null_mut(), IDI_SHIELD),
+        hIcon: load_app_icon(hinstance),
         hCursor: null_mut(),
         hbrBackground: (COLOR_BTNFACE + 1) as _,
         lpszMenuName: null(),
