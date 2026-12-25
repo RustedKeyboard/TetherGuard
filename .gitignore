@@ -51,3 +51,10 @@ tether-android/app/src/main/jniLibs/
 # OS / editor artifacts
 .DS_Store
 Thumbs.db
+
+# Android companion build outputs
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
