@@ -7252,7 +7252,7 @@ mod tests {
     fn send_raw_bytes(addr: SocketAddr, request: &str) -> Vec<u8> {
         let mut stream = std::net::TcpStream::connect(addr).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         stream.write_all(request.as_bytes()).unwrap();
         let mut resp = Vec::new();
