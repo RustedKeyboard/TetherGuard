@@ -1,4 +1,5 @@
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+use ring::digest;
 use ring::hkdf::{Salt, HKDF_SHA256};
 use ring::pbkdf2::{self, PBKDF2_HMAC_SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -9,20 +10,29 @@ use std::path::{Path, PathBuf};
 
 pub const ENVELOPE_FORMAT: &str = "tether-enc-v1";
 pub const ENVELOPE_ALG: &str = "chacha20-poly1305-hkdf-sha256";
+pub const DEFAULT_MASTER_KEY_ENV: &str = "TETHER_MASTER_KEY";
 const PBKDF2_ITERS: u32 = 200_000;
 const MASTER_KEY_KDF_SALT: &[u8] = b"Tether-MasterKey-KDF-v1";
 
+/// Compute lowercase hex SHA-256 digest.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let d = digest::digest(&digest::SHA256, bytes);
+    hex::encode(d.as_ref())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MasterKeySource {
-    EnvVar,
+    EnvVar(String),
     KeyFile(PathBuf),
+    Memory,
 }
 
 impl MasterKeySource {
     pub fn label(&self) -> String {
         match self {
-            Self::EnvVar => "TETHER_MASTER_KEY env var".to_string(),
+            Self::EnvVar(name) => format!("{} env var", name),
             Self::KeyFile(p) => format!("keyfile ({})", p.display()),
+            Self::Memory => "in-memory key".to_string(),
         }
     }
 }
@@ -33,7 +43,7 @@ pub struct MasterKey {
     source: MasterKeySource,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EncryptedEnvelope {
     pub format: String,
     pub alg: String,
@@ -46,6 +56,12 @@ impl MasterKey {
     /// Load master encryption key from `TETHER_MASTER_KEY` environment variable if set,
     /// otherwise load or auto-generate `<data_dir>/master.key` with 0600 permissions.
     pub fn load_or_create(data_dir: &Path) -> Result<Self, String> {
+        Self::load_or_create_with_env(data_dir, DEFAULT_MASTER_KEY_ENV)
+    }
+
+    /// Load master encryption key from the specified environment variable if non-empty,
+    /// otherwise load or auto-generate `<data_dir>/master.key` with 0600 permissions.
+    pub fn load_or_create_with_env(data_dir: &Path, env_var: &str) -> Result<Self, String> {
         fs::create_dir_all(data_dir).map_err(|e| {
             format!(
                 "Failed to create data directory '{}': {}",
@@ -55,14 +71,16 @@ impl MasterKey {
         })?;
         set_private_dir_permissions(data_dir);
 
-        if let Ok(raw_env) = std::env::var("TETHER_MASTER_KEY") {
-            let trimmed = raw_env.trim();
-            if !trimmed.is_empty() {
-                let key = derive_key_from_secret(trimmed);
-                return Ok(Self {
-                    key,
-                    source: MasterKeySource::EnvVar,
-                });
+        if !env_var.trim().is_empty() {
+            if let Ok(raw_env) = std::env::var(env_var) {
+                let trimmed = raw_env.trim();
+                if !trimmed.is_empty() {
+                    let key = derive_key_from_secret(trimmed);
+                    return Ok(Self {
+                        key,
+                        source: MasterKeySource::EnvVar(env_var.to_string()),
+                    });
+                }
             }
         }
 
@@ -111,8 +129,26 @@ impl MasterKey {
         })
     }
 
+    /// Construct a `MasterKey` directly from 32 raw key bytes.
+    pub fn from_raw_bytes(key: [u8; 32], source: MasterKeySource) -> Self {
+        Self { key, source }
+    }
+
+    /// Derive a 32-byte `MasterKey` from a 64-char hex string or arbitrary passphrase.
+    pub fn from_secret(secret: &str, source: MasterKeySource) -> Self {
+        Self {
+            key: derive_key_from_secret(secret.trim()),
+            source,
+        }
+    }
+
     pub fn source(&self) -> &MasterKeySource {
         &self.source
+    }
+
+    /// Derive a domain-separated 32-byte subkey using HKDF-SHA256.
+    pub fn derive_subkey(&self, salt_bytes: &[u8], info: &[u8]) -> Result<[u8; 32], String> {
+        derive_subkey(&self.key, salt_bytes, info)
     }
 
     /// Encrypt arbitrary plaintext bytes with per-message random salt (HKDF-SHA256)
@@ -170,14 +206,13 @@ impl MasterKey {
         let pt = opening_key
             .open_in_place(nonce, Aad::from(aad), &mut ct)
             .map_err(|_| {
-                "Failed to decrypt encrypted store (wrong TETHER_MASTER_KEY / master.key or tampered file)"
-                    .to_string()
+                "Failed to decrypt encrypted store (wrong master key or tampered file)".to_string()
             })?;
         Ok(pt.to_vec())
     }
 }
 
-fn derive_key_from_secret(secret: &str) -> [u8; 32] {
+pub fn derive_key_from_secret(secret: &str) -> [u8; 32] {
     if secret.len() == 64 {
         if let Ok(raw) = hex::decode(secret) {
             if raw.len() == 32 {
@@ -229,3 +264,71 @@ pub fn set_private_dir_permissions(path: &Path) {
 
 #[cfg(not(unix))]
 pub fn set_private_dir_permissions(_path: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "tether-core-crypto-{}-{}-{}",
+            tag,
+            std::process::id(),
+            nanos
+        ))
+    }
+
+    #[test]
+    fn seal_open_round_trip_and_aad_binding() {
+        let key = MasterKey::from_raw_bytes([0x42u8; 32], MasterKeySource::Memory);
+        let env = key.seal_bytes(b"aad-v1", b"secret-payload").unwrap();
+        assert_eq!(env.format, ENVELOPE_FORMAT);
+        assert_eq!(env.alg, ENVELOPE_ALG);
+
+        let opened = key.open_bytes(b"aad-v1", &env).unwrap();
+        assert_eq!(opened, b"secret-payload");
+
+        // Wrong AAD must fail authentication.
+        assert!(key.open_bytes(b"wrong-aad", &env).is_err());
+
+        // Wrong key must fail authentication.
+        let other = MasterKey::from_raw_bytes([0x99u8; 32], MasterKeySource::Memory);
+        assert!(other.open_bytes(b"aad-v1", &env).is_err());
+    }
+
+    #[test]
+    fn keyfile_persists_and_reloads() {
+        let dir = unique_temp_dir("keyfile");
+        let mk1 = MasterKey::load_or_create_with_env(&dir, "").unwrap();
+        assert!(matches!(mk1.source(), MasterKeySource::KeyFile(_)));
+
+        let env = mk1.seal_bytes(b"store", b"hello").unwrap();
+        let mk2 = MasterKey::load_or_create_with_env(&dir, "").unwrap();
+        let pt = mk2.open_bytes(b"store", &env).unwrap();
+        assert_eq!(pt, b"hello");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subkey_derivation_is_domain_separated() {
+        let key = MasterKey::from_secret("test-passphrase", MasterKeySource::Memory);
+        let k1 = key.derive_subkey(b"salt-1", b"sqlite").unwrap();
+        let k2 = key.derive_subkey(b"salt-1", b"snapshots").unwrap();
+        assert_ne!(k1, k2);
+        assert_eq!(k1, key.derive_subkey(b"salt-1", b"sqlite").unwrap());
+    }
+
+    #[test]
+    fn sha256_hex_matches_known_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+}

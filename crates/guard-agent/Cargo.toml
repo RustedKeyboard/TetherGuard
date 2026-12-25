@@ -1,0 +1,49 @@
+[package]
+name = "guard-agent"
+version = "1.0.0"
+edition = "2021"
+description = "Self-contained Windows LocalSystem parental control agent with automatic SID discovery, encrypted offline SQLite storage, embedded hickory-server DoH/DoT DNS proxy, enforcement loop, helper IPC, and mTLS reverse tunnel"
+license = "AGPL-3.0-only"
+
+[dependencies]
+async-trait = { workspace = true }
+base64 = { workspace = true }
+clap = { workspace = true }
+guard-policy = { workspace = true }
+hex = { workspace = true }
+hickory-proto = { workspace = true }
+hickory-resolver = { workspace = true }
+hickory-server = { workspace = true }
+ring = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sysinfo = { workspace = true }
+tether-core = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Security_WinTrust",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[[bin]]
+name = "guard-agent"
+path = "src/main.rs"

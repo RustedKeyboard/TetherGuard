@@ -1,0 +1,642 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TetherGuard Parent Control Plane</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <!-- AUTH GATE -->
+  <div id="auth-gate" class="auth-gate hidden">
+    <div class="auth-card">
+      <div class="brand-row">
+        <div class="shield-mark" aria-hidden="true">TG</div>
+        <div>
+          <h1>TetherGuard</h1>
+          <p class="muted">Self-Contained Family Control Plane</p>
+        </div>
+      </div>
+
+      <form id="setup-form" class="stack hidden">
+        <h2>First-Run Parent Setup</h2>
+        <p class="muted">Create the primary parent administrator account. All data is stored locally and encrypted at rest.</p>
+        <label>Parent ID
+          <input id="setup-id" type="text" required placeholder="parent_mom" value="parent_admin" />
+        </label>
+        <label>Display Name
+          <input id="setup-name" type="text" required placeholder="Parent" value="Parent Admin" />
+        </label>
+        <label>Password (min 8 chars)
+          <input id="setup-password" type="password" required minlength="8" autocomplete="new-password" />
+        </label>
+        <label class="checkbox-row">
+          <input id="setup-mfa" type="checkbox" />
+          <span>Enable TOTP MFA for this parent account</span>
+        </label>
+        <button type="submit" class="btn btn-primary">Create Parent Account</button>
+        <div id="setup-error" class="alert-banner error hidden"></div>
+      </form>
+
+      <form id="login-form" class="stack hidden">
+        <h2>Parent Sign In</h2>
+        <label>Parent ID
+          <input id="login-id" type="text" required placeholder="parent_admin" autocomplete="username" />
+        </label>
+        <label>Password
+          <input id="login-password" type="password" required autocomplete="current-password" />
+        </label>
+        <label>TOTP Code (if MFA enabled)
+          <input id="login-totp" type="text" inputmode="numeric" placeholder="123456" autocomplete="one-time-code" />
+        </label>
+        <button type="submit" class="btn btn-primary">Sign In</button>
+        <div id="login-error" class="alert-banner error hidden"></div>
+      </form>
+
+      <div id="setup-mfa-result" class="stack hidden">
+        <h3>Save Your Authenticator QR Code</h3>
+        <p class="muted">Scan this QR code in your authenticator app before continuing.</p>
+        <div id="setup-qr-box" class="qr-box"></div>
+        <code id="setup-otpauth" class="mono-block"></code>
+        <button id="btn-continue-after-setup" type="button" class="btn btn-primary">Continue to Dashboard</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MAIN APPLICATION SHELL -->
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="brand-row">
+        <div class="shield-mark" aria-hidden="true">TG</div>
+        <div>
+          <div class="brand-title">TetherGuard</div>
+          <div id="live-status" class="status-pill offline">Connecting...</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" role="tablist" aria-label="Dashboard Views">
+        <button class="nav-item active" data-tab="overview" role="tab" aria-selected="true">
+          <span>Overview</span>
+        </button>
+        <button class="nav-item" data-tab="approvals" role="tab" aria-selected="false">
+          <span>Approval Queue</span>
+          <span id="nav-approvals-badge" class="nav-badge hidden">0</span>
+        </button>
+        <button class="nav-item" data-tab="alerts" role="tab" aria-selected="false">
+          <span>Safety &amp; Alerts</span>
+          <span id="nav-alerts-badge" class="nav-badge hidden">0</span>
+        </button>
+        <button class="nav-item" data-tab="policy" role="tab" aria-selected="false">
+          <span>Policies &amp; Rules</span>
+          <span id="nav-unassigned-badge" class="nav-badge warn hidden">0</span>
+        </button>
+        <button class="nav-item" data-tab="agents" role="tab" aria-selected="false">
+          <span>Agents</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div id="current-parent-label" class="muted"></div>
+        <button id="btn-logout" type="button" class="btn btn-ghost">Sign Out</button>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <div>
+          <h2 id="page-title">Overview</h2>
+          <div id="page-subtitle" class="muted">Live family status and instant parent controls</div>
+        </div>
+        <div class="topbar-actions">
+          <span id="policy-rev-badge" class="badge">rev: —</span>
+          <button id="btn-refresh" type="button" class="btn btn-secondary">Refresh</button>
+        </div>
+      </header>
+
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+      <!-- ================================================================ -->
+      <!-- VIEW 1: OVERVIEW                                                 -->
+      <!-- ================================================================ -->
+      <section id="tab-overview" class="tab-panel active">
+        <div class="kpi-grid">
+          <div class="card kpi">
+            <span class="kpi-label">Online Agents</span>
+            <strong id="kpi-machines" class="kpi-value">0 / 0</strong>
+          </div>
+          <div class="card kpi">
+            <span class="kpi-label">Kid Profiles</span>
+            <strong id="kpi-profiles" class="kpi-value">0</strong>
+          </div>
+          <div class="card kpi">
+            <span class="kpi-label">Pending Approvals</span>
+            <strong id="kpi-approvals" class="kpi-value">0</strong>
+          </div>
+          <div class="card kpi">
+            <span class="kpi-label">Unacked Alerts</span>
+            <strong id="kpi-alerts" class="kpi-value">0</strong>
+          </div>
+          <div class="card kpi">
+            <span class="kpi-label">Unassigned Accounts</span>
+            <strong id="kpi-unassigned" class="kpi-value">0</strong>
+          </div>
+          <div class="card kpi">
+            <span class="kpi-label">Audit Hash Chain</span>
+            <strong id="kpi-audit" class="kpi-value">Verified</strong>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="row-between">
+            <h3>Kid Profiles — Live Status &amp; Instant Controls</h3>
+            <span class="muted">Live WebSocket updates from managed Windows agents</span>
+          </div>
+          <div id="kids-grid" class="kids-grid"></div>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- VIEW 2: APPROVAL QUEUE                                           -->
+      <!-- ================================================================ -->
+      <section id="tab-approvals" class="tab-panel">
+        <div class="card stack">
+          <div class="row-between">
+            <h3>Pending Parent Approvals</h3>
+            <div id="approval-filter-bar" class="chip-bar" role="group" aria-label="Filter approvals">
+              <button type="button" class="chip active" data-approval-filter="all">All</button>
+              <button type="button" class="chip" data-approval-filter="BonusRequested">Time Requests</button>
+              <button type="button" class="chip" data-approval-filter="ChoreSubmitted">Chore Claims</button>
+              <button type="button" class="chip" data-approval-filter="InstallBlocked">Blocked Executables</button>
+              <button type="button" class="chip" data-approval-filter="UsbBlocked">Blocked USB Drives</button>
+              <button type="button" class="chip" data-approval-filter="DnsBlocked">Blocked Domains</button>
+            </div>
+          </div>
+          <div id="approvals-list" class="stack"></div>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- VIEW 3: SAFETY & ALERTS                                          -->
+      <!-- ================================================================ -->
+      <section id="tab-alerts" class="tab-panel">
+        <div class="card stack">
+          <div class="row-between">
+            <h3>Safety &amp; Telemetry Feed</h3>
+            <div class="filter-controls">
+              <div id="severity-filter-bar" class="chip-bar" role="group" aria-label="Filter severity">
+                <button type="button" class="chip active" data-sev-filter="all">All</button>
+                <button type="button" class="chip" data-sev-filter="critical">Critical</button>
+                <button type="button" class="chip" data-sev-filter="high">High</button>
+                <button type="button" class="chip" data-sev-filter="medium">Medium</button>
+                <button type="button" class="chip" data-sev-filter="low">Low</button>
+              </div>
+              <select id="alert-kind-filter" aria-label="Filter by event kind">
+                <option value="all">All Kinds</option>
+                <option value="AlertTriggered">AlertTriggered</option>
+                <option value="KidFlagged">KidFlagged</option>
+                <option value="TamperDetected">TamperDetected</option>
+                <option value="ClientOffline">ClientOffline</option>
+                <option value="BudgetExpired">BudgetExpired</option>
+                <option value="InstallBlocked">InstallBlocked</option>
+                <option value="UsbBlocked">UsbBlocked</option>
+                <option value="DnsBlocked">DnsBlocked</option>
+                <option value="UnassignedAccountDetected">UnassignedAccountDetected</option>
+              </select>
+              <label class="checkbox-row compact">
+                <input id="alert-unacked-only" type="checkbox" />
+                <span>Unacknowledged only</span>
+              </label>
+            </div>
+          </div>
+          <div id="alerts-list" class="stack"></div>
+        </div>
+
+        <div class="card stack">
+          <div class="row-between">
+            <h3>Triggered &amp; Kid-Flagged Snapshots (Encrypted at Rest)</h3>
+            <span class="muted">Pinned snapshots are protected from automatic retention pruning</span>
+          </div>
+          <div id="snapshots-grid" class="snapshots-grid"></div>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- VIEW 4: POLICIES & RULES                                         -->
+      <!-- ================================================================ -->
+      <section id="tab-policy" class="tab-panel">
+        <!-- Visual Policy Editor -->
+        <div class="card stack">
+          <div class="row-between">
+            <div class="inline-cluster">
+              <h3>Visual Policy Editor</h3>
+              <select id="policy-profile-select" aria-label="Select kid profile to edit"></select>
+            </div>
+            <button id="btn-save-visual-policy" type="button" class="btn btn-primary">Validate &amp; Push Policy</button>
+          </div>
+
+          <div id="visual-policy-body" class="policy-grid">
+            <!-- Budgets & Time Bank -->
+            <div class="subcard stack">
+              <h4>Daily Budgets &amp; Time Bank</h4>
+              <div class="two-col-tight">
+                <label>Weekday Budget (min)
+                  <input id="vp-weekday-mins" type="number" min="0" max="1440" />
+                </label>
+                <label>Weekend Budget (min)
+                  <input id="vp-weekend-mins" type="number" min="0" max="1440" />
+                </label>
+              </div>
+              <label class="checkbox-row">
+                <input id="vp-bank-enabled" type="checkbox" />
+                <span>Enable Time Bank rollover</span>
+              </label>
+              <div class="two-col-tight">
+                <label>Rollover Percent (%)
+                  <input id="vp-bank-pct" type="number" min="0" max="100" />
+                </label>
+                <label>Max Bank Minutes
+                  <input id="vp-bank-max" type="number" min="0" max="1440" />
+                </label>
+              </div>
+            </div>
+
+            <!-- Curfew & Trust / Holiday / Hardware Controls -->
+            <div class="subcard stack">
+              <h4>Curfews, Trust Mode &amp; Hardware</h4>
+              <div class="two-col-tight">
+                <label>Weekday Start (HH:MM)
+                  <input id="vp-curfew-wd-start" type="text" placeholder="07:00" />
+                </label>
+                <label>Weekday End (HH:MM)
+                  <input id="vp-curfew-wd-end" type="text" placeholder="20:00" />
+                </label>
+                <label>Weekend Start (HH:MM)
+                  <input id="vp-curfew-we-start" type="text" placeholder="07:30" />
+                </label>
+                <label>Weekend End (HH:MM)
+                  <input id="vp-curfew-we-end" type="text" placeholder="21:30" />
+                </label>
+              </div>
+              <div class="toggle-list">
+                <label class="checkbox-row">
+                  <input id="vp-trust-mode" type="checkbox" />
+                  <span><strong>Trust Mode</strong> (soft warnings instead of hard locks)</span>
+                </label>
+                <label class="checkbox-row">
+                  <input id="vp-holiday-active" type="checkbox" />
+                  <span><strong>Holiday Override Active</strong> (use weekend limits today)</span>
+                </label>
+                <label class="checkbox-row">
+                  <input id="vp-homework-manual" type="checkbox" />
+                  <span><strong>Homework Mode Manual</strong></span>
+                </label>
+                <label class="checkbox-row">
+                  <input id="vp-hw-mic" type="checkbox" />
+                  <span>Disable microphone during curfew</span>
+                </label>
+                <label class="checkbox-row">
+                  <input id="vp-hw-cam" type="checkbox" />
+                  <span>Disable webcam during curfew</span>
+                </label>
+                <label class="checkbox-row">
+                  <input id="vp-hw-mic-alert" type="checkbox" />
+                  <span>Alert on microphone activity after curfew</span>
+                </label>
+                <label class="checkbox-row">
+                  <input id="vp-hw-mute" type="checkbox" />
+                  <span>Mute system audio at night curfew</span>
+                </label>
+              </div>
+            </div>
+
+            <!-- Holiday Date Ranges -->
+            <div class="subcard stack">
+              <div class="row-between">
+                <h4>Holiday Date Ranges</h4>
+                <button id="btn-add-holiday" type="button" class="btn btn-secondary btn-sm">+ Add Holiday</button>
+              </div>
+              <div id="vp-holidays-list" class="stack"></div>
+            </div>
+
+            <!-- Homework Schedules -->
+            <div class="subcard stack">
+              <div class="row-between">
+                <h4>Homework Schedules</h4>
+                <button id="btn-add-hw-sched" type="button" class="btn btn-secondary btn-sm">+ Add Window</button>
+              </div>
+              <div id="vp-hw-schedules-list" class="stack"></div>
+            </div>
+
+            <!-- DNS Service Toggles & Custom Lists -->
+            <div class="subcard stack span-2">
+              <div class="row-between">
+                <h4>DNS Filtering &amp; Service Toggles</h4>
+                <label class="checkbox-row compact">
+                  <input id="vp-dns-safesearch" type="checkbox" />
+                  <span>Enforce SafeSearch &amp; Restricted Mode</span>
+                </label>
+              </div>
+              <div id="vp-dns-services" class="service-toggle-grid"></div>
+              <div class="two-col-tight">
+                <label>Custom Allowed Domains (one per line)
+                  <textarea id="vp-dns-allow" class="code-editor small" spellcheck="false" placeholder="docs.google.com"></textarea>
+                </label>
+                <label>Custom Blocked Domains (one per line)
+                  <textarea id="vp-dns-block" class="code-editor small" spellcheck="false" placeholder="tiktok.com"></textarea>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <details id="raw-policy-details" class="raw-drawer">
+            <summary>Advanced Raw Policy JSON (policy.json)</summary>
+            <div class="stack" style="margin-top: 0.75rem;">
+              <textarea id="policy-editor" class="code-editor" spellcheck="false"></textarea>
+              <div class="row-between">
+                <span class="muted">Direct JSON edits validate all Windows safety invariants before pushing to agents.</span>
+                <button id="btn-save-raw-policy" type="button" class="btn btn-secondary">Validate &amp; Push Raw JSON</button>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <!-- Unassigned Accounts 1-Click SID Binding Panel -->
+        <div class="card stack">
+          <div class="row-between">
+            <h3>Unassigned Accounts — 1-Click SID Binding</h3>
+            <span class="muted">Windows Administrators (S-1-5-32-544) are permanently exempt and cannot be bound</span>
+          </div>
+          <div id="accounts-binding-panel" class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>PC / Machine</th>
+                  <th>Account</th>
+                  <th>Windows SID</th>
+                  <th>Status</th>
+                  <th>Binding Action</th>
+                </tr>
+              </thead>
+              <tbody id="accounts-binding-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- rules.toml Hot-Reload -->
+        <div class="card stack">
+          <div class="row-between">
+            <div class="inline-cluster">
+              <h3>Alerting &amp; Inspection Rules (rules.toml)</h3>
+              <span id="rules-count-badge" class="badge">0 rules</span>
+            </div>
+            <button id="btn-save-rules" type="button" class="btn btn-primary">Validate &amp; Hot-Reload Rules</button>
+          </div>
+          <textarea id="rules-editor" class="code-editor" spellcheck="false"></textarea>
+        </div>
+
+        <!-- Encrypted Backup & Restore -->
+        <div class="two-col">
+          <div class="card stack">
+            <h3>Export Encrypted Backup</h3>
+            <p class="muted">Exports policy, rules, DNS config, offline TOTP secret, and discovered account bindings in a ChaCha20-Poly1305 encrypted bundle.</p>
+            <label>Optional Backup Passphrase (Argon2id — leave blank to use server master key)
+              <input id="backup-export-pass" type="password" autocomplete="new-password" placeholder="(optional passphrase)" />
+            </label>
+            <button id="btn-backup-export" type="button" class="btn btn-primary">Export &amp; Download Backup</button>
+          </div>
+
+          <div class="card stack">
+            <h3>Import &amp; Restore Backup</h3>
+            <p class="muted">Restores an exported TetherGuard backup bundle, validates safety invariants, and pushes immediately to online agents.</p>
+            <label>Backup Bundle File (.json)
+              <input id="backup-import-file" type="file" accept=".json,application/json" />
+            </label>
+            <label>Passphrase (if backup was passphrase-encrypted)
+              <input id="backup-import-pass" type="password" autocomplete="current-password" placeholder="(optional passphrase)" />
+            </label>
+            <button id="btn-backup-import" type="button" class="btn btn-secondary">Restore Backup</button>
+          </div>
+        </div>
+
+        <!-- Multi-Parent Audit Log -->
+        <div class="card stack">
+          <div class="row-between">
+            <h3>Multi-Parent Tamper-Evident Audit Log</h3>
+            <span id="audit-chain-pill" class="badge">Chain: —</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Seq</th>
+                  <th>Time</th>
+                  <th>Parent Actor</th>
+                  <th>Action</th>
+                  <th>Target</th>
+                  <th>Entry Hash</th>
+                </tr>
+              </thead>
+              <tbody id="audit-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Multi-Parent Accounts, Active Sessions, Mobile Pairing & Offline TOTP -->
+        <div class="two-col">
+          <div class="card stack">
+            <div class="row-between">
+              <h3>Offline Emergency Override TOTP</h3>
+              <button id="btn-rotate-totp" type="button" class="btn btn-secondary btn-sm">Rotate Secret</button>
+            </div>
+            <p class="muted">Scan into your authenticator app to unlock machines locally when the server is unreachable.</p>
+            <div id="offline-totp-qr" class="qr-box"></div>
+            <code id="offline-totp-secret" class="mono-block"></code>
+          </div>
+
+          <div class="card stack">
+            <div class="row-between">
+              <h3>Mobile Parent App Pairing (QR)</h3>
+              <button id="btn-start-pairing" type="button" class="btn btn-primary btn-sm">Generate Pairing QR</button>
+            </div>
+            <p class="muted">Single-use revocable pairing token via <code>/api/v1/auth/pair</code> for the mobile app.</p>
+            <div id="pairing-qr" class="qr-box"></div>
+            <code id="pairing-uri" class="mono-block"></code>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card stack">
+            <h3>Add Secondary Parent Account</h3>
+            <form id="add-parent-form" class="stack">
+              <label>Parent ID
+                <input id="new-parent-id" type="text" required placeholder="parent_dad" />
+              </label>
+              <label>Display Name
+                <input id="new-parent-name" type="text" required placeholder="Dad" />
+              </label>
+              <label>Password (min 8 chars)
+                <input id="new-parent-pass" type="password" required minlength="8" autocomplete="new-password" />
+              </label>
+              <button type="submit" class="btn btn-primary">Add Parent</button>
+            </form>
+          </div>
+
+          <div class="card stack">
+            <h3>Active Parent Sessions</h3>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Parent</th>
+                    <th>Device</th>
+                    <th>Expires</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="sessions-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- VIEW 5: AGENTS                                                   -->
+      <!-- ================================================================ -->
+      <section id="tab-agents" class="tab-panel">
+        <div class="card stack">
+          <h3>Enroll New Windows Machine (.tethercfg mTLS 1.3 Identity)</h3>
+          <form id="enroll-form" class="inline-form">
+            <label>Device Name
+              <input id="enroll-device" type="text" required placeholder="KIDS-DESKTOP-01" />
+            </label>
+            <label>Label
+              <input id="enroll-label" type="text" placeholder="Living Room PC" value="Family PC" />
+            </label>
+            <label>Tunnel Address
+              <input id="enroll-addr" type="text" placeholder="192.168.1.10:9443" />
+            </label>
+            <button type="submit" class="btn btn-primary">Mint Client Profile</button>
+          </form>
+          <div id="enroll-result" class="stack hidden">
+            <div class="row-between">
+              <span class="muted">Save this signed profile as <code>agent.tethercfg</code> on the Windows machine:</span>
+              <button id="btn-copy-enroll" type="button" class="btn btn-secondary btn-sm">Copy URI</button>
+            </div>
+            <textarea id="enroll-uri-out" class="code-editor small" readonly></textarea>
+          </div>
+        </div>
+
+        <div class="card stack">
+          <h3>Managed Agents &amp; Discovered Accounts per PC</h3>
+          <div id="agents-list" class="stack"></div>
+        </div>
+
+        <div class="card stack">
+          <div class="row-between">
+            <h3>Tamper &amp; Offline History</h3>
+            <span class="muted">Clock drift, rollback, tamper attempts, and unexpected offline alerts</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>PC / Machine</th>
+                  <th>Event</th>
+                  <th>Severity</th>
+                  <th>Details</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="tamper-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card stack">
+          <div class="row-between">
+            <h3>Ed25519 Signed Agent Updates</h3>
+            <span id="updates-pubkey-badge" class="badge">PubKey: —</span>
+          </div>
+
+          <form id="publish-update-form" class="inline-form">
+            <label>Version
+              <input id="upd-version" type="text" required placeholder="0.2.0" />
+            </label>
+            <label>Target
+              <input id="upd-target" type="text" required value="windows-x64" />
+            </label>
+            <label>Release Notes
+              <input id="upd-notes" type="text" placeholder="Security & enforcement improvements" />
+            </label>
+            <label>Agent Binary (.exe / .bin)
+              <input id="upd-file" type="file" required />
+            </label>
+            <button type="submit" class="btn btn-primary">Sign &amp; Publish Update</button>
+          </form>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Version</th>
+                  <th>Target</th>
+                  <th>SHA-256</th>
+                  <th>Size</th>
+                  <th>Release Notes</th>
+                  <th>Push Update</th>
+                </tr>
+              </thead>
+              <tbody id="updates-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Install Mode Modal -->
+  <div id="install-modal" class="lightbox hidden" role="dialog" aria-modal="true" aria-labelledby="install-modal-title">
+    <div class="lightbox-card modal-card stack">
+      <div class="row-between">
+        <h3 id="install-modal-title">Issue Signed Install Mode Token (Ed25519)</h3>
+        <button id="btn-close-install-modal" type="button" class="btn btn-ghost btn-sm">Close</button>
+      </div>
+      <form id="allow-installs-form" class="stack">
+        <input id="allow-profile" type="hidden" />
+        <div id="allow-profile-label" class="muted"></div>
+        <label>Target Machine ID
+          <input id="allow-machine" type="text" required placeholder="KIDS-PC-01" />
+        </label>
+        <div class="two-col-tight">
+          <label>Duration (minutes)
+            <input id="allow-duration" type="number" min="1" max="1440" value="30" required />
+          </label>
+          <label>Optional File SHA-256
+            <input id="allow-sha256" type="text" placeholder="(optional 64-char hex)" />
+          </label>
+        </div>
+        <label>Reason
+          <input id="allow-reason" type="text" required value="Parent approved software install" />
+        </label>
+        <button type="submit" class="btn btn-primary">Sign &amp; Push Install Mode</button>
+      </form>
+      <pre id="allow-token-output" class="mono-block hidden"></pre>
+    </div>
+  </div>
+
+  <!-- Snapshot Lightbox -->
+  <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-labelledby="lightbox-title">
+    <div class="lightbox-card">
+      <div class="row-between">
+        <h3 id="lightbox-title">Encrypted Snapshot</h3>
+        <button id="btn-close-lightbox" type="button" class="btn btn-ghost btn-sm">Close</button>
+      </div>
+      <img id="lightbox-img" alt="Alert Snapshot" />
+    </div>
+  </div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

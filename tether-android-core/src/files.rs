@@ -1,5 +1,5 @@
 use ring::digest::{Context, SHA256};
-use tether_common::{
+use tether_core::{
     ClientMessage, FsEntry, FsShortcut, WireFrame, FILE_CHUNK_SIZE, FILE_FLAG_CANCEL,
     FILE_FLAG_DATA, FILE_FLAG_EOF,
 };

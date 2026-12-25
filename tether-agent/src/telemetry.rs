@@ -1,4 +1,4 @@
-use tether_common::SystemTelemetry;
+use tether_core::SystemTelemetry;
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 use sysinfo::{Disks, Networks, System};

@@ -3,12 +3,12 @@ use crate::audit::AuditLog;
 use crate::crypto::{set_private_dir_permissions, set_private_file_permissions};
 use crate::jobs::JobStore;
 use crate::pki::PkiStore;
-use tether_common::{
-    parse_group_id_from_sni, read_frame, sha256_hex, write_frame, ClientMessage, DesktopCodec,
-    FrameType, ScriptShell, ServerMessage, SystemTelemetry, WireFrame, DESKTOP_WIRE_CODEC_H264,
-    FILE_CHUNK_SIZE, FILE_FLAG_DATA, FILE_FLAG_EOF,
+use tether_core::{
+    accept_client_hello, complete_mtls_handshake, read_frame, sha256_hex, write_frame,
+    ClientMessage, DesktopCodec, FrameType, HandshakeRateLimiter, ScriptShell, ServerMessage,
+    SystemTelemetry, WireFrame, DESKTOP_WIRE_CODEC_H264, FILE_CHUNK_SIZE, FILE_FLAG_DATA,
+    FILE_FLAG_EOF,
 };
-use rustls::server::Acceptor;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
@@ -20,7 +20,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time;
 use tokio_rustls::server::StartHandshake;
-use tokio_rustls::LazyConfigAcceptor;
 
 const MAX_AGENT_CONNECTIONS: usize = 256;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -125,17 +124,11 @@ impl Drop for ViewerAttachment {
     }
 }
 
-#[derive(Default)]
-struct HandshakeLimiter {
-    failures: HashMap<String, Vec<Instant>>,
-    last_audit: HashMap<String, Instant>,
-}
-
 pub struct ActiveSessions {
     sessions: Mutex<HashMap<String, ActiveSession>>,
     thumbnails: Mutex<HashMap<String, CachedThumbnail>>,
     thumbnails_dir: Option<PathBuf>,
-    handshake_limiter: Mutex<HandshakeLimiter>,
+    handshake_limiter: Mutex<HandshakeRateLimiter>,
     thumbnail_interval_secs: AtomicU64,
     active_handshakes: AtomicUsize,
     next_seq: AtomicU64,
@@ -148,7 +141,11 @@ impl ActiveSessions {
             sessions: Mutex::new(HashMap::new()),
             thumbnails: Mutex::new(HashMap::new()),
             thumbnails_dir: None,
-            handshake_limiter: Mutex::new(HandshakeLimiter::default()),
+            handshake_limiter: Mutex::new(HandshakeRateLimiter::new(
+                HANDSHAKE_MAX_FAILURES_PER_MIN,
+                HANDSHAKE_FAILURE_WINDOW,
+                REJECT_AUDIT_COOLDOWN,
+            )),
             thumbnail_interval_secs: AtomicU64::new(DEFAULT_THUMBNAIL_REFRESH_SECS),
             active_handshakes: AtomicUsize::new(0),
             next_seq: AtomicU64::new(1),
@@ -201,7 +198,11 @@ impl ActiveSessions {
             sessions: Mutex::new(HashMap::new()),
             thumbnails: Mutex::new(preloaded),
             thumbnails_dir: Some(dir),
-            handshake_limiter: Mutex::new(HandshakeLimiter::default()),
+            handshake_limiter: Mutex::new(HandshakeRateLimiter::new(
+                HANDSHAKE_MAX_FAILURES_PER_MIN,
+                HANDSHAKE_FAILURE_WINDOW,
+                REJECT_AUDIT_COOLDOWN,
+            )),
             thumbnail_interval_secs: AtomicU64::new(DEFAULT_THUMBNAIL_REFRESH_SECS),
             active_handshakes: AtomicUsize::new(0),
             next_seq: AtomicU64::new(1),
@@ -214,12 +215,7 @@ impl ActiveSessions {
             Ok(g) => g,
             Err(_) => return false,
         };
-        let now = Instant::now();
-        if let Some(list) = guard.failures.get_mut(peer_ip) {
-            list.retain(|t| now.duration_since(*t) < HANDSHAKE_FAILURE_WINDOW);
-            return list.len() >= HANDSHAKE_MAX_FAILURES_PER_MIN;
-        }
-        false
+        guard.is_limited(peer_ip)
     }
 
     /// Record a failed mTLS handshake for `peer_ip`. Returns `(now_limited, should_audit)`.
@@ -228,25 +224,12 @@ impl ActiveSessions {
             Ok(g) => g,
             Err(_) => return (false, false),
         };
-        let now = Instant::now();
-        let list = guard.failures.entry(peer_ip.to_string()).or_default();
-        list.retain(|t| now.duration_since(*t) < HANDSHAKE_FAILURE_WINDOW);
-        list.push(now);
-        let limited = list.len() >= HANDSHAKE_MAX_FAILURES_PER_MIN;
-
-        let should_audit = match guard.last_audit.get(peer_ip) {
-            Some(prev) if now.duration_since(*prev) < REJECT_AUDIT_COOLDOWN => false,
-            _ => {
-                guard.last_audit.insert(peer_ip.to_string(), now);
-                true
-            }
-        };
-        (limited, should_audit)
+        guard.record_failure(peer_ip)
     }
 
     pub fn clear_handshake_failures(&self, peer_ip: &str) {
         if let Ok(mut guard) = self.handshake_limiter.lock() {
-            guard.failures.remove(peer_ip);
+            guard.clear(peer_ip);
         }
     }
 
@@ -712,69 +695,32 @@ async fn handle_agent_connection(
     alerts: &Arc<AlertManager>,
     jobs: &Arc<JobStore>,
 ) {
-    let (peer_addr, peer_ip) = match stream.peer_addr() {
-        Ok(a) => (a.to_string(), a.ip().to_string()),
-        Err(_) => ("unknown".to_string(), "unknown".to_string()),
-    };
-    let _ = stream.set_nodelay(true);
-
-    let record_reject = |target: &str, reason: &str| {
-        let (limited, should_audit) = sessions.record_handshake_failure(&peer_ip);
-        if should_audit {
-            let action = if limited {
-                "agent.rate_limited"
-            } else {
-                "agent.rejected"
-            };
-            audit.record("agent", &peer_ip, action, target, "denied", reason);
-        }
-    };
-
     // Step 1: Read TLS ClientHello lazily to inspect SNI and route to exact Key Group CA.
-    let start_handshake = match time::timeout(
-        HANDSHAKE_TIMEOUT,
-        LazyConfigAcceptor::new(Acceptor::default(), stream),
-    )
-    .await
-    {
-        Ok(Ok(sh)) => sh,
-        Ok(Err(e)) => {
-            eprintln!("[mTLS] Rejected invalid ClientHello from {}: {}", peer_addr, e);
-            record_reject("tls_handshake", "Invalid TLS ClientHello");
-            return;
-        }
-        Err(_) => {
-            record_reject("tls_handshake", "TLS ClientHello timed out");
-            return;
-        }
-    };
-
-    let sni = match start_handshake.client_hello().server_name() {
-        Some(name) => name.to_string(),
-        None => {
-            eprintln!("[mTLS] Rejected connection from {}: missing SNI", peer_addr);
-            record_reject("tls_handshake", "Missing SNI");
-            return;
-        }
-    };
-
-    let group_id = match parse_group_id_from_sni(&sni) {
-        Some(id) => id.to_string(),
-        None => {
+    let inspected = match accept_client_hello(stream, HANDSHAKE_TIMEOUT).await {
+        Ok(i) => i,
+        Err(rej) => {
             eprintln!(
-                "[mTLS] Rejected connection from {}: unrecognized SNI '{}'",
-                peer_addr, sni
+                "[mTLS] Rejected connection from {}: {} ({})",
+                rej.peer_addr, rej.reason, rej.detail
             );
-            record_reject(&sni, "Unrecognized SNI");
+            let (limited, should_audit) = sessions.record_handshake_failure(&rej.peer_ip);
+            if should_audit {
+                let action = if limited {
+                    "agent.rate_limited"
+                } else {
+                    "agent.rejected"
+                };
+                audit.record("agent", &rej.peer_ip, action, &rej.target, "denied", &rej.reason);
+            }
             return;
         }
     };
 
     handle_agent_accepted_client_hello(
-        start_handshake,
-        peer_addr,
-        peer_ip,
-        group_id,
+        inspected.start_handshake,
+        inspected.peer_addr,
+        inspected.peer_ip,
+        inspected.group_id,
         pki,
         sessions,
         audit,
@@ -833,49 +779,29 @@ pub async fn handle_agent_accepted_client_hello(
         }
     };
 
-    // Step 2: Complete TLS 1.3 mutual authentication handshake.
-    let mut tls_stream = match time::timeout(
+    // Step 2 & 3: Complete TLS 1.3 mutual authentication handshake and extract peer leaf SHA-256.
+    let accepted = match complete_mtls_handshake(
+        start_handshake,
+        server_config,
         HANDSHAKE_TIMEOUT,
-        start_handshake.into_stream(server_config),
+        &peer_addr,
+        &peer_ip,
+        &group_id,
     )
     .await
     {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
+        Ok(a) => a,
+        Err(rej) => {
             eprintln!(
-                "[mTLS] Rejected unauthenticated client from {} (group '{}'): {}",
-                peer_addr, group_id, e
+                "[mTLS] Rejected client from {} (group '{}'): {} ({})",
+                rej.peer_addr, group_id, rej.reason, rej.detail
             );
-            record_reject(&group_id, "mTLS client certificate verification failed");
-            return;
-        }
-        Err(_) => {
-            eprintln!(
-                "[mTLS] Handshake timed out from {} (group '{}')",
-                peer_addr, group_id
-            );
-            record_reject(&group_id, "mTLS handshake timed out");
+            record_reject(&rej.target, &rej.reason);
             return;
         }
     };
-
-    // Step 3: Verify client leaf cert SHA-256 matches an active, non-revoked key in this group.
-    let client_cert_sha256 = match tls_stream
-        .get_ref()
-        .1
-        .peer_certificates()
-        .and_then(|certs| certs.first())
-    {
-        Some(cert) => sha256_hex(cert.as_ref()),
-        None => {
-            eprintln!(
-                "[mTLS] Rejected client from {}: no peer certificate presented",
-                peer_addr
-            );
-            record_reject(&group_id, "No client certificate presented");
-            return;
-        }
-    };
+    let mut tls_stream = accepted.stream;
+    let client_cert_sha256 = accepted.peer_cert_sha256;
 
     let authorized = {
         let guard = match pki.read() {

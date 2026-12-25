@@ -1,5 +1,5 @@
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use tether_common::{ClientMessage, WireFrame};
+use tether_core::{ClientMessage, WireFrame};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::thread;

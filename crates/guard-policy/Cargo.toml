@@ -1,0 +1,19 @@
+[package]
+name = "guard-policy"
+version = "1.0.0"
+edition = "2021"
+description = "Cross-platform parental control policy schema, SID binding, schedules, whitelists, alert rule scanner, and offline TOTP engine for TetherGuard"
+license = "AGPL-3.0-only"
+
+[dependencies]
+base32 = { workspace = true }
+constant_time_eq = { workspace = true }
+regex = { workspace = true }
+ring = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tether-core = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+toml = { workspace = true }
+totp-rs = { workspace = true }

@@ -1,0 +1,43 @@
+[package]
+name = "guard-server"
+version = "1.0.0"
+edition = "2021"
+description = "TetherGuard self-contained control-plane server, embedded web UI, mTLS tunnel, and optional adapters"
+license = "AGPL-3.0-only"
+
+[[bin]]
+name = "guard-server"
+path = "src/main.rs"
+
+[dependencies]
+argon2 = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+clap = { workspace = true }
+constant_time_eq = { workspace = true }
+futures-util = { workspace = true }
+guard-policy = { workspace = true }
+hex = { workspace = true }
+qrcode = { workspace = true }
+reqwest = { workspace = true }
+ring = { workspace = true }
+rusqlite = { workspace = true }
+rust-embed = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tether-core = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+tokio-util = { workspace = true }
+toml = { workspace = true }
+totp-rs = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+webpki-roots = { workspace = true }
+
+[dev-dependencies]
+guard-agent = { path = "../guard-agent" }

@@ -1,4 +1,4 @@
-use tether_common::ScriptShell;
+use tether_core::ScriptShell;
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;

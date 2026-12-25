@@ -1,8 +1,8 @@
 #[cfg(feature = "desktop")]
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
-use tether_common::{MonitorInfo, RemoteInput};
+use tether_core::{MonitorInfo, RemoteInput};
 #[cfg(feature = "desktop")]
-use tether_common::MouseButtonKind;
+use tether_core::MouseButtonKind;
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "desktop")]
 use std::sync::mpsc;

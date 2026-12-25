@@ -1,0 +1,601 @@
+use crate::error::ServerError;
+use guard_policy::{DnsProxyConfig, Severity};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub const SERVER_CONFIG_SCHEMA_VERSION: u32 = 1;
+
+/// Top-level `guard-server` configuration (`config/config.example.toml`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServerConfig {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub server: HttpServerConfig,
+    #[serde(default)]
+    pub tunnel: TunnelServerConfig,
+    #[serde(default)]
+    pub storage: StorageConfig,
+    #[serde(default)]
+    pub policy: PolicyFilesConfig,
+    #[serde(default)]
+    pub auth: AuthConfig,
+    #[serde(default)]
+    pub agent_defaults: AgentDefaultsConfig,
+    #[serde(default)]
+    pub updates: UpdatesConfig,
+    #[serde(default)]
+    pub adapters: AdaptersConfig,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: SERVER_CONFIG_SCHEMA_VERSION,
+            server: HttpServerConfig::default(),
+            tunnel: TunnelServerConfig::default(),
+            storage: StorageConfig::default(),
+            policy: PolicyFilesConfig::default(),
+            auth: AuthConfig::default(),
+            agent_defaults: AgentDefaultsConfig::default(),
+            updates: UpdatesConfig::default(),
+            adapters: AdaptersConfig::default(),
+        }
+    }
+}
+
+impl ServerConfig {
+    pub fn from_toml_str(raw: &str) -> Result<Self, ServerError> {
+        let cfg: Self = toml::from_str(raw)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn load_from_file(path: &Path) -> Result<Self, ServerError> {
+        let raw = std::fs::read_to_string(path)?;
+        Self::from_toml_str(&raw)
+    }
+
+    pub fn validate(&self) -> Result<(), ServerError> {
+        if self.schema_version != SERVER_CONFIG_SCHEMA_VERSION {
+            return Err(ServerError::Config(format!(
+                "Unsupported server config schema_version {} (expected {})",
+                self.schema_version, SERVER_CONFIG_SCHEMA_VERSION
+            )));
+        }
+        if self.server.http_bind.trim().is_empty() {
+            return Err(ServerError::Config(
+                "server.http_bind cannot be empty".to_string(),
+            ));
+        }
+        if self.tunnel.bind_addr.trim().is_empty() {
+            return Err(ServerError::Config(
+                "tunnel.bind_addr cannot be empty".to_string(),
+            ));
+        }
+        if self.auth.pairing_token_ttl_secs < 30 {
+            return Err(ServerError::Config(
+                "auth.pairing_token_ttl_secs must be >= 30".to_string(),
+            ));
+        }
+        if self.auth.session_ttl_hours == 0 {
+            return Err(ServerError::Config(
+                "auth.session_ttl_hours must be >= 1".to_string(),
+            ));
+        }
+        if self.agent_defaults.heartbeat_interval_secs == 0 {
+            return Err(ServerError::Config(
+                "agent_defaults.heartbeat_interval_secs must be >= 1".to_string(),
+            ));
+        }
+        if self.agent_defaults.offline_alert_grace_secs < self.agent_defaults.heartbeat_interval_secs
+        {
+            return Err(ServerError::Config(
+                "agent_defaults.offline_alert_grace_secs must be >= heartbeat_interval_secs"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HttpServerConfig {
+    #[serde(default = "default_http_bind")]
+    pub http_bind: String,
+    #[serde(default = "default_public_url")]
+    pub public_url: String,
+    #[serde(default)]
+    pub trust_proxy_headers: bool,
+    #[serde(default = "default_true")]
+    pub serve_embedded_ui: bool,
+}
+
+impl Default for HttpServerConfig {
+    fn default() -> Self {
+        Self {
+            http_bind: default_http_bind(),
+            public_url: default_public_url(),
+            trust_proxy_headers: false,
+            serve_embedded_ui: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TunnelServerConfig {
+    #[serde(default = "default_tunnel_bind")]
+    pub bind_addr: String,
+    #[serde(default = "default_ca_cert_path")]
+    pub ca_cert_path: PathBuf,
+    #[serde(default = "default_server_cert_path")]
+    pub server_cert_path: PathBuf,
+    #[serde(default = "default_server_key_path")]
+    pub server_key_path: PathBuf,
+    #[serde(default = "default_signing_key_path")]
+    pub signing_key_path: PathBuf,
+}
+
+impl Default for TunnelServerConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: default_tunnel_bind(),
+            ca_cert_path: default_ca_cert_path(),
+            server_cert_path: default_server_cert_path(),
+            server_key_path: default_server_key_path(),
+            signing_key_path: default_signing_key_path(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StorageConfig {
+    #[serde(default = "default_sqlite_path")]
+    pub sqlite_path: PathBuf,
+    #[serde(default = "default_snapshots_dir")]
+    pub snapshots_dir: PathBuf,
+    #[serde(default = "default_encryption_key_env")]
+    pub encryption_key_env: String,
+    #[serde(default)]
+    pub retention: RetentionConfig,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            sqlite_path: default_sqlite_path(),
+            snapshots_dir: default_snapshots_dir(),
+            encryption_key_env: default_encryption_key_env(),
+            retention: RetentionConfig::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RetentionConfig {
+    #[serde(default = "default_prune_interval_hours")]
+    pub prune_interval_hours: u64,
+    #[serde(default = "default_routine_telemetry_days")]
+    pub routine_telemetry_days: u64,
+    #[serde(default = "default_unpinned_snapshots_days")]
+    pub unpinned_snapshots_days: u64,
+    #[serde(default = "default_audit_log_days")]
+    pub audit_log_days: u64,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            prune_interval_hours: default_prune_interval_hours(),
+            routine_telemetry_days: default_routine_telemetry_days(),
+            unpinned_snapshots_days: default_unpinned_snapshots_days(),
+            audit_log_days: default_audit_log_days(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyFilesConfig {
+    #[serde(default = "default_policy_file")]
+    pub policy_file: PathBuf,
+    #[serde(default = "default_rules_file")]
+    pub rules_file: PathBuf,
+    #[serde(default = "default_true")]
+    pub hot_reload_rules: bool,
+}
+
+impl Default for PolicyFilesConfig {
+    fn default() -> Self {
+        Self {
+            policy_file: default_policy_file(),
+            rules_file: default_rules_file(),
+            hot_reload_rules: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuthConfig {
+    #[serde(default = "default_true")]
+    pub require_mfa: bool,
+    #[serde(default = "default_pairing_token_ttl_secs")]
+    pub pairing_token_ttl_secs: u64,
+    #[serde(default = "default_session_ttl_hours")]
+    pub session_ttl_hours: u64,
+    #[serde(default)]
+    pub parents: Vec<ParentIdentityConfig>,
+    #[serde(default)]
+    pub offline_totp: OfflineTotpSettings,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            require_mfa: true,
+            pairing_token_ttl_secs: default_pairing_token_ttl_secs(),
+            session_ttl_hours: default_session_ttl_hours(),
+            parents: Vec::new(),
+            offline_totp: OfflineTotpSettings::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ParentIdentityConfig {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default = "default_parent_role")]
+    pub role: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OfflineTotpSettings {
+    #[serde(default = "default_offline_totp_env")]
+    pub secret_env: String,
+    #[serde(default = "default_totp_digits")]
+    pub digits: usize,
+    #[serde(default = "default_totp_step_secs")]
+    pub step_secs: u64,
+    #[serde(default = "default_totp_skew")]
+    pub allowed_skew_steps: u64,
+}
+
+impl Default for OfflineTotpSettings {
+    fn default() -> Self {
+        Self {
+            secret_env: default_offline_totp_env(),
+            digits: default_totp_digits(),
+            step_secs: default_totp_step_secs(),
+            allowed_skew_steps: default_totp_skew(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentDefaultsConfig {
+    #[serde(default = "default_heartbeat_secs")]
+    pub heartbeat_interval_secs: u64,
+    #[serde(default = "default_offline_grace_secs")]
+    pub offline_alert_grace_secs: u64,
+    #[serde(default = "default_dead_mans_secs")]
+    pub dead_mans_switch_ack_secs: u64,
+    #[serde(default = "default_clock_drift_secs")]
+    pub max_clock_drift_secs: u64,
+    #[serde(default)]
+    pub dns_proxy: DnsProxyConfig,
+}
+
+impl Default for AgentDefaultsConfig {
+    fn default() -> Self {
+        Self {
+            heartbeat_interval_secs: default_heartbeat_secs(),
+            offline_alert_grace_secs: default_offline_grace_secs(),
+            dead_mans_switch_ack_secs: default_dead_mans_secs(),
+            max_clock_drift_secs: default_clock_drift_secs(),
+            dns_proxy: DnsProxyConfig::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdatesConfig {
+    #[serde(default = "default_updates_dir")]
+    pub artifacts_dir: PathBuf,
+    #[serde(default = "default_true")]
+    pub require_ed25519_signature: bool,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            artifacts_dir: default_updates_dir(),
+            require_ed25519_signature: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdaptersConfig {
+    #[serde(default)]
+    pub discord: DiscordAdapterConfig,
+    #[serde(default)]
+    pub home_assistant: HomeAssistantAdapterConfig,
+    #[serde(default)]
+    pub adguard_home: AdGuardHomeAdapterConfig,
+    #[serde(default)]
+    pub push: PushAdapterConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiscordAdapterConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_discord_webhook_env")]
+    pub webhook_url_env: String,
+    #[serde(default = "default_min_severity")]
+    pub min_severity: Severity,
+    #[serde(default = "default_true")]
+    pub send_approval_requests: bool,
+    #[serde(default = "default_discord_bot_env")]
+    pub interactive_bot_token_env: String,
+    #[serde(default = "default_discord_pubkey_env")]
+    pub interaction_public_key_env: String,
+}
+
+impl Default for DiscordAdapterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            webhook_url_env: default_discord_webhook_env(),
+            min_severity: default_min_severity(),
+            send_approval_requests: true,
+            interactive_bot_token_env: default_discord_bot_env(),
+            interaction_public_key_env: default_discord_pubkey_env(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HomeAssistantAdapterConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_mqtt_host")]
+    pub mqtt_host: String,
+    #[serde(default = "default_mqtt_port")]
+    pub mqtt_port: u16,
+    #[serde(default)]
+    pub mqtt_tls: bool,
+    #[serde(default = "default_mqtt_user_env")]
+    pub mqtt_username_env: String,
+    #[serde(default = "default_mqtt_pass_env")]
+    pub mqtt_password_env: String,
+    #[serde(default = "default_discovery_prefix")]
+    pub discovery_prefix: String,
+    #[serde(default = "default_base_topic")]
+    pub base_topic: String,
+    #[serde(default = "default_mqtt_interval")]
+    pub publish_interval_secs: u64,
+}
+
+impl Default for HomeAssistantAdapterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mqtt_host: default_mqtt_host(),
+            mqtt_port: default_mqtt_port(),
+            mqtt_tls: false,
+            mqtt_username_env: default_mqtt_user_env(),
+            mqtt_password_env: default_mqtt_pass_env(),
+            discovery_prefix: default_discovery_prefix(),
+            base_topic: default_base_topic(),
+            publish_interval_secs: default_mqtt_interval(),
+        }
+    }
+}
+
+/// Maps a TetherGuard kid profile to one or more non-Windows LAN devices (IPs, MACs, or CIDRs)
+/// managed by an optional external AdGuard Home instance.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdGuardClientMapping {
+    pub profile_id: String,
+    pub client_name: String,
+    #[serde(default)]
+    pub ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdGuardHomeAdapterConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_agh_url")]
+    pub base_url: String,
+    #[serde(default = "default_agh_user_env")]
+    pub username_env: String,
+    #[serde(default = "default_agh_pass_env")]
+    pub password_env: String,
+    #[serde(default = "default_agh_interval")]
+    pub sync_interval_secs: u64,
+    #[serde(default)]
+    pub client_mappings: Vec<AdGuardClientMapping>,
+}
+
+impl Default for AdGuardHomeAdapterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: default_agh_url(),
+            username_env: default_agh_user_env(),
+            password_env: default_agh_pass_env(),
+            sync_interval_secs: default_agh_interval(),
+            client_mappings: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PushAdapterConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_push_provider")]
+    pub provider: String,
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default = "default_push_token_env")]
+    pub auth_token_env: String,
+    #[serde(default = "default_min_severity")]
+    pub min_severity: Severity,
+}
+
+impl Default for PushAdapterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: default_push_provider(),
+            endpoint: String::new(),
+            auth_token_env: default_push_token_env(),
+            min_severity: default_min_severity(),
+        }
+    }
+}
+
+fn default_schema_version() -> u32 {
+    SERVER_CONFIG_SCHEMA_VERSION
+}
+fn default_true() -> bool {
+    true
+}
+fn default_http_bind() -> String {
+    "127.0.0.1:8443".to_string()
+}
+fn default_public_url() -> String {
+    "http://127.0.0.1:8443".to_string()
+}
+fn default_tunnel_bind() -> String {
+    "0.0.0.0:9443".to_string()
+}
+fn default_ca_cert_path() -> PathBuf {
+    PathBuf::from("./certs/ca.crt")
+}
+fn default_server_cert_path() -> PathBuf {
+    PathBuf::from("./certs/server.crt")
+}
+fn default_server_key_path() -> PathBuf {
+    PathBuf::from("./certs/server.key")
+}
+fn default_signing_key_path() -> PathBuf {
+    PathBuf::from("./certs/ed25519_signing.key")
+}
+fn default_sqlite_path() -> PathBuf {
+    PathBuf::from("./data/tetherguard.db")
+}
+fn default_snapshots_dir() -> PathBuf {
+    PathBuf::from("./data/snapshots")
+}
+fn default_encryption_key_env() -> String {
+    "TETHERGUARD_MASTER_KEY".to_string()
+}
+fn default_prune_interval_hours() -> u64 {
+    6
+}
+fn default_routine_telemetry_days() -> u64 {
+    30
+}
+fn default_unpinned_snapshots_days() -> u64 {
+    7
+}
+fn default_audit_log_days() -> u64 {
+    365
+}
+fn default_policy_file() -> PathBuf {
+    PathBuf::from("./config/policy.json")
+}
+fn default_rules_file() -> PathBuf {
+    PathBuf::from("./config/rules.toml")
+}
+fn default_pairing_token_ttl_secs() -> u64 {
+    300
+}
+fn default_session_ttl_hours() -> u64 {
+    168
+}
+fn default_parent_role() -> String {
+    "admin".to_string()
+}
+fn default_offline_totp_env() -> String {
+    "TETHERGUARD_OFFLINE_TOTP_SECRET".to_string()
+}
+fn default_totp_digits() -> usize {
+    6
+}
+fn default_totp_step_secs() -> u64 {
+    30
+}
+fn default_totp_skew() -> u64 {
+    1
+}
+fn default_heartbeat_secs() -> u64 {
+    15
+}
+fn default_offline_grace_secs() -> u64 {
+    90
+}
+fn default_dead_mans_secs() -> u64 {
+    60
+}
+fn default_clock_drift_secs() -> u64 {
+    120
+}
+fn default_updates_dir() -> PathBuf {
+    PathBuf::from("./data/updates")
+}
+fn default_min_severity() -> Severity {
+    Severity::Medium
+}
+fn default_discord_webhook_env() -> String {
+    "TETHERGUARD_DISCORD_WEBHOOK".to_string()
+}
+fn default_discord_bot_env() -> String {
+    "TETHERGUARD_DISCORD_BOT_TOKEN".to_string()
+}
+fn default_discord_pubkey_env() -> String {
+    "TETHERGUARD_DISCORD_PUBLIC_KEY".to_string()
+}
+fn default_mqtt_host() -> String {
+    "127.0.0.1".to_string()
+}
+fn default_mqtt_port() -> u16 {
+    1883
+}
+fn default_mqtt_user_env() -> String {
+    "TETHERGUARD_MQTT_USER".to_string()
+}
+fn default_mqtt_pass_env() -> String {
+    "TETHERGUARD_MQTT_PASS".to_string()
+}
+fn default_discovery_prefix() -> String {
+    "homeassistant".to_string()
+}
+fn default_base_topic() -> String {
+    "tetherguard".to_string()
+}
+fn default_mqtt_interval() -> u64 {
+    30
+}
+fn default_agh_url() -> String {
+    "http://127.0.0.1:3000".to_string()
+}
+fn default_agh_user_env() -> String {
+    "TETHERGUARD_AGH_USER".to_string()
+}
+fn default_agh_pass_env() -> String {
+    "TETHERGUARD_AGH_PASS".to_string()
+}
+fn default_agh_interval() -> u64 {
+    120
+}
+fn default_push_provider() -> String {
+    "ntfy".to_string()
+}
+fn default_push_token_env() -> String {
+    "TETHERGUARD_PUSH_TOKEN".to_string()
+}

@@ -20,7 +20,7 @@ jpeg-encoder = { version = "0.6", features = ["simd"], optional = true }
 openh264 = { version = "0.9", optional = true }
 portable-pty = "0.9"
 ring = "0.17"
-tether-common = { path = "../tether-common" }
+tether-core = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "1"
 serde_json = "1"

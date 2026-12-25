@@ -1,24 +1,25 @@
 use crate::crypto::{
-    set_private_dir_permissions, set_private_file_permissions, EncryptedEnvelope, MasterKey,
-    ENVELOPE_FORMAT,
+    set_private_dir_permissions, set_private_file_permissions, sha256_hex, EncryptedEnvelope,
+    MasterKey, ENVELOPE_FORMAT,
+};
+use crate::signing::{
+    create_signed_profile, stamp_client_binary, DesktopCodec, SignedClientProfile,
+    StampedClientConfig, STAMPED_CONFIG_VERSION,
 };
 use rcgen::{
     date_time_ymd, BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
     Issuer, KeyPair, KeyUsagePurpose,
 };
 use ring::rand::{SecureRandom, SystemRandom};
-use tether_common::{
-    create_signed_profile, group_sni, pem_to_private_key_der, pem_to_single_cert_der, sha256_hex,
-    stamp_client_binary, DesktopCodec, SignedClientProfile, StampedClientConfig,
-    STAMPED_CONFIG_VERSION,
-};
 #[allow(deprecated)]
 use rustls::crypto::ring::default_provider;
 use rustls::server::WebPkiClientVerifier;
-use rustls::{RootCertStore, ServerConfig};
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -39,6 +40,122 @@ pub const ALLOWED_PERMISSIONS: &[&str] = &[
     "files",
     "terminal",
 ];
+
+/// Parse a single X.509 certificate from PEM text into DER bytes.
+pub fn pem_to_single_cert_der(pem: &str) -> Result<CertificateDer<'static>, String> {
+    let mut cursor = Cursor::new(pem.as_bytes());
+    let mut certs = Vec::new();
+    for item in rustls_pemfile::certs(&mut cursor) {
+        let cert = item.map_err(|e| format!("Invalid certificate PEM: {}", e))?;
+        certs.push(cert);
+    }
+    if certs.len() != 1 {
+        return Err(format!(
+            "Expected exactly 1 certificate in PEM, found {}",
+            certs.len()
+        ));
+    }
+    Ok(certs.remove(0))
+}
+
+/// Parse a private key from PEM text into `PrivateKeyDer`.
+pub fn pem_to_private_key_der(pem: &str) -> Result<PrivateKeyDer<'static>, String> {
+    let mut cursor = Cursor::new(pem.as_bytes());
+    rustls_pemfile::private_key(&mut cursor)
+        .map_err(|e| format!("Invalid private key PEM: {}", e))?
+        .ok_or_else(|| "No private key found in PEM".to_string())
+}
+
+/// Derive the canonical SNI name for a Key Group ID.
+pub fn group_sni(group_id: &str) -> String {
+    format!("{}.tether.internal", group_id)
+}
+
+/// Extract the Key Group ID from a canonical SNI name (`<group_id>.tether.internal`).
+pub fn parse_group_id_from_sni(sni: &str) -> Option<&str> {
+    let id = sni.strip_suffix(".tether.internal")?;
+    if id.is_empty() || id.len() > 64 {
+        return None;
+    }
+    if id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+/// Build a TLS 1.3 mTLS `ServerConfig` from PEM-encoded CA cert, server cert, and server private key.
+pub fn build_server_config_from_pems(
+    ca_cert_pem: &str,
+    server_cert_pem: &str,
+    server_key_pem: &str,
+) -> Result<Arc<ServerConfig>, String> {
+    let ca_cert = pem_to_single_cert_der(ca_cert_pem)?;
+    let server_cert = pem_to_single_cert_der(server_cert_pem)?;
+    let server_key = pem_to_private_key_der(server_key_pem)?;
+
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(ca_cert)
+        .map_err(|e| format!("Failed to add group CA cert to verifier store: {}", e))?;
+
+    #[allow(deprecated)]
+    let provider = Arc::new(default_provider());
+    let client_verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+            .build()
+            .map_err(|e| format!("Failed to build mTLS client cert verifier: {}", e))?;
+
+    let cfg = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| format!("Failed to configure TLS 1.3 on server: {}", e))?
+        .with_client_cert_verifier(client_verifier)
+        .with_single_cert(vec![server_cert], server_key)
+        .map_err(|e| format!("Failed to load server leaf certificate/key: {}", e))?;
+
+    Ok(Arc::new(cfg))
+}
+
+/// Build a TLS 1.3 mTLS `ClientConfig` pinning a single CA certificate and presenting
+/// a client leaf certificate + private key.
+pub fn build_tls_client_config(
+    ca_cert_pem: &str,
+    client_cert_pem: &str,
+    client_key_pem: &str,
+) -> Result<Arc<ClientConfig>, String> {
+    let ca_cert = pem_to_single_cert_der(ca_cert_pem)?;
+    let client_cert = pem_to_single_cert_der(client_cert_pem)?;
+    let client_key = pem_to_private_key_der(client_key_pem)?;
+
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(ca_cert)
+        .map_err(|e| format!("Failed to load pinned server CA certificate: {}", e))?;
+
+    #[allow(deprecated)]
+    let tls_cfg = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| format!("Failed to configure TLS 1.3: {}", e))?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(vec![client_cert], client_key)
+        .map_err(|e| format!("Failed to configure client mTLS identity: {}", e))?;
+
+    Ok(Arc::new(tls_cfg))
+}
+
+/// Convenience wrapper building a pinned TLS 1.3 mTLS `ClientConfig` directly from a `StampedClientConfig`.
+pub fn build_tls_client_config_for_stamped(
+    config: &StampedClientConfig,
+) -> Result<Arc<ClientConfig>, String> {
+    build_tls_client_config(
+        &config.ca_cert_pem,
+        &config.client_cert_pem,
+        &config.client_key_pem,
+    )
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KeyGroup {
@@ -162,30 +279,11 @@ pub fn sanitize_permissions(raw: Option<Vec<String>>) -> Vec<String> {
 }
 
 pub fn build_group_server_config(group: &KeyGroup) -> Result<Arc<ServerConfig>, String> {
-    let ca_cert = pem_to_single_cert_der(&group.ca_cert_pem)?;
-    let server_cert = pem_to_single_cert_der(&group.server_cert_pem)?;
-    let server_key = pem_to_private_key_der(&group.server_key_pem)?;
-
-    let mut roots = RootCertStore::empty();
-    roots
-        .add(ca_cert)
-        .map_err(|e| format!("Failed to add group CA cert to verifier store: {}", e))?;
-
-    #[allow(deprecated)]
-    let provider = Arc::new(default_provider());
-    let client_verifier =
-        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-            .build()
-            .map_err(|e| format!("Failed to build mTLS client cert verifier: {}", e))?;
-
-    let cfg = ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| format!("Failed to configure TLS 1.3 on server: {}", e))?
-        .with_client_cert_verifier(client_verifier)
-        .with_single_cert(vec![server_cert], server_key)
-        .map_err(|e| format!("Failed to load server leaf certificate/key: {}", e))?;
-
-    Ok(Arc::new(cfg))
+    build_server_config_from_pems(
+        &group.ca_cert_pem,
+        &group.server_cert_pem,
+        &group.server_key_pem,
+    )
 }
 
 impl PkiStore {
@@ -325,10 +423,9 @@ impl PkiStore {
         srv_params.is_ca = IsCa::NoCa;
         srv_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        srv_params.distinguished_name.push(
-            DnType::CommonName,
-            format!("Tether Server {}", group_id),
-        );
+        srv_params
+            .distinguished_name
+            .push(DnType::CommonName, format!("Tether Server {}", group_id));
         srv_params.not_before = date_time_ymd(2025, 1, 1);
         srv_params.not_after = date_time_ymd(2036, 12, 31);
         let server_cert = srv_params
@@ -370,9 +467,7 @@ impl PkiStore {
         Ok(removed_keys)
     }
 
-    /// Mint a brand-new unique Ed25519 client keypair + CA-signed client cert under `group_id`,
-    /// stamp it onto `template_bytes`, persist ONLY the public metadata + `cert_sha256`
-    /// (client private key is discarded from server memory), and return `(record, exe_bytes)`.
+    /// Mint a brand-new unique Ed25519 client keypair + CA-signed client cert under `group_id`.
     #[allow(clippy::too_many_arguments)]
     fn mint_client_material(
         &self,
@@ -536,7 +631,6 @@ impl PkiStore {
         Ok((record, stamped, ca_key.serialize_der()))
     }
 
-    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn mint_and_stamp_client(
         &mut self,
@@ -690,12 +784,17 @@ impl PkiStore {
             .take(64)
             .collect();
         let fallback_suffix = random_id("pc")?;
-        let device_name = if clean_host.is_empty() || clean_host.eq_ignore_ascii_case("unknown-host")
-        {
-            format!("Device-{}", fallback_suffix.strip_prefix("pc_").unwrap_or(&fallback_suffix))
-        } else {
-            clean_host
-        };
+        let device_name =
+            if clean_host.is_empty() || clean_host.eq_ignore_ascii_case("unknown-host") {
+                format!(
+                    "Device-{}",
+                    fallback_suffix
+                        .strip_prefix("pc_")
+                        .unwrap_or(&fallback_suffix)
+                )
+            } else {
+                clean_host
+            };
 
         // Re-use existing active key record if the same machine_id re-enrolls via the same fleet key.
         let existing_idx = clean_machine_id.as_ref().and_then(|mid| {
@@ -760,7 +859,10 @@ impl PkiStore {
             let label = if fleet_key.label.is_empty() || fleet_key.label == "default" {
                 "auto-enrolled".to_string()
             } else {
-                format!("auto:{}", fleet_key.label).chars().take(48).collect()
+                format!("auto:{}", fleet_key.label)
+                    .chars()
+                    .take(48)
+                    .collect()
             };
             let rec = ClientKeyRecord {
                 id: client_key_id,
@@ -796,7 +898,6 @@ impl PkiStore {
         Ok((record, cert_pem, key_pem))
     }
 
-    #[cfg(test)]
     pub fn set_enrollment_expires_at_for_test(
         &mut self,
         key_id: &str,
@@ -1011,5 +1112,82 @@ impl PkiStore {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::MasterKeySource;
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "tether-core-pki-{}-{}-{}",
+            tag,
+            std::process::id(),
+            nanos
+        ))
+    }
+
+    #[test]
+    fn sni_round_trip_and_rejection() {
+        assert_eq!(group_sni("grp_abc123"), "grp_abc123.tether.internal");
+        assert_eq!(
+            parse_group_id_from_sni("grp_abc123.tether.internal"),
+            Some("grp_abc123")
+        );
+        assert_eq!(parse_group_id_from_sni("evil.example.com"), None);
+        assert_eq!(parse_group_id_from_sni(".tether.internal"), None);
+        assert_eq!(parse_group_id_from_sni("../bad.tether.internal"), None);
+    }
+
+    #[test]
+    fn pki_store_create_mint_revoke_and_reload() {
+        let dir = unique_temp_dir("lifecycle");
+        let mk = Arc::new(MasterKey::from_raw_bytes(
+            [0x11u8; 32],
+            MasterKeySource::Memory,
+        ));
+        let mut store = PkiStore::load_or_create(&dir, Arc::clone(&mk)).unwrap();
+        let group = store
+            .create_group("Family PCs".to_string(), "Home fleet".to_string(), None)
+            .unwrap();
+        assert!(store.get_group_tls_config(&group.id).is_some());
+
+        let template = b"MZ\x90\x00dummy-template-binary";
+        let (rec, exe) = store
+            .mint_and_stamp_client(
+                &group.id,
+                "Kids-Desktop".to_string(),
+                "home".to_string(),
+                "127.0.0.1:9443".to_string(),
+                None,
+                DesktopCodec::Auto,
+                false,
+                template,
+            )
+            .unwrap();
+        let extracted = crate::signing::extract_and_verify_config(&exe).unwrap();
+        assert_eq!(extracted.client_key_id, rec.id);
+        assert!(store.authorize_client_cert(&group.id, &rec.cert_sha256).is_some());
+
+        // Reload encrypted store from disk.
+        let mut reloaded = PkiStore::load_or_create(&dir, mk).unwrap();
+        assert_eq!(reloaded.groups().len(), 1);
+        assert!(reloaded
+            .authorize_client_cert(&group.id, &rec.cert_sha256)
+            .is_some());
+
+        // Revoke key and confirm rejection.
+        reloaded.revoke_client_key(&rec.id).unwrap();
+        assert!(reloaded
+            .authorize_client_cert(&group.id, &rec.cert_sha256)
+            .is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

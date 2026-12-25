@@ -1,5 +1,5 @@
 use crate::crypto::{set_private_dir_permissions, set_private_file_permissions};
-use tether_common::sha256_hex;
+use tether_core::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};

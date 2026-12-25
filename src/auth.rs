@@ -8,7 +8,7 @@ use constant_time_eq::constant_time_eq;
 use qrcode::render::svg;
 use qrcode::QrCode;
 use ring::rand::{SecureRandom, SystemRandom};
-use tether_common::sha256_hex;
+use tether_core::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;

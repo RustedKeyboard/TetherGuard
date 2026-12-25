@@ -1,0 +1,1165 @@
+use crate::auth::now_unix_epoch;
+use crate::error::ServerError;
+use crate::event_bus::{DomainEventKind, ServerEvent};
+use crate::state::AppState;
+use crate::storage::{str_to_severity, DiscoveredAccountRecord, MachineRecord};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use guard_policy::{
+    bind_discovered_account, is_exempt_admin_or_system, normalize_sid, AllowInstallsClaims,
+    BindOutcome, DnsProxyConfig, GuardAgentEvent, GuardServerCommand, HardwareControlsConfig,
+    OutboxEvent, PolicyDocument, ReportedAccount, Severity, SignedAgentUpdate,
+    SignedAllowInstallsToken,
+};
+use serde_json::json;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tether_core::{
+    accept_client_hello, complete_mtls_handshake, read_frame, write_frame, FramedTunnel,
+    HandshakeRateLimiter, WireFrame,
+};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, RwLock};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct ConnectedAgent {
+    pub machine_id: String,
+    pub key_id: String,
+    pub group_id: String,
+    pub cert_sha256: String,
+    pub peer_addr: String,
+    pub tx: mpsc::Sender<GuardServerCommand>,
+    pub cancel: CancellationToken,
+}
+
+/// Concurrent registry of currently connected `guard-agent` mTLS reverse-tunnel sessions.
+#[derive(Clone, Default)]
+pub struct AgentRegistry {
+    inner: Arc<RwLock<HashMap<String, ConnectedAgent>>>,
+}
+
+impl AgentRegistry {
+    pub async fn register(&self, agent: ConnectedAgent) {
+        let mut map = self.inner.write().await;
+        if let Some(prev) = map.insert(agent.machine_id.clone(), agent) {
+            prev.cancel.cancel();
+        }
+    }
+
+    pub async fn unregister_if_same_cert(&self, machine_id: &str, cert_sha256: &str) {
+        let mut map = self.inner.write().await;
+        let remove = map
+            .get(machine_id)
+            .map(|a| a.cert_sha256 == cert_sha256)
+            .unwrap_or(false);
+        if remove {
+            map.remove(machine_id);
+        }
+    }
+
+    pub async fn send_to_machine(&self, machine_id: &str, cmd: GuardServerCommand) -> bool {
+        let sender = {
+            let map = self.inner.read().await;
+            map.get(machine_id).map(|a| a.tx.clone())
+        };
+        match sender {
+            Some(tx) => tx.send(cmd).await.is_ok(),
+            None => false,
+        }
+    }
+
+    pub async fn broadcast(&self, cmd: GuardServerCommand) -> Vec<String> {
+        let targets: Vec<(String, mpsc::Sender<GuardServerCommand>)> = {
+            let map = self.inner.read().await;
+            map.iter()
+                .map(|(id, a)| (id.clone(), a.tx.clone()))
+                .collect()
+        };
+        let mut sent = Vec::new();
+        for (id, tx) in targets {
+            if tx.send(cmd.clone()).await.is_ok() {
+                sent.push(id);
+            }
+        }
+        sent
+    }
+
+    pub async fn disconnect_by_key_id(&self, key_id: &str) -> Vec<String> {
+        let mut disconnected = Vec::new();
+        let mut map = self.inner.write().await;
+        let matching: Vec<String> = map
+            .iter()
+            .filter(|(_, a)| a.key_id == key_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in matching {
+            if let Some(agent) = map.remove(&id) {
+                agent.cancel.cancel();
+                disconnected.push(id);
+            }
+        }
+        disconnected
+    }
+
+    pub async fn disconnect_machine(&self, machine_id: &str) -> bool {
+        let mut map = self.inner.write().await;
+        if let Some(agent) = map.remove(machine_id) {
+            agent.cancel.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn online_machine_ids(&self) -> Vec<String> {
+        let map = self.inner.read().await;
+        map.keys().cloned().collect()
+    }
+
+    pub async fn is_key_online(&self, key_id: &str) -> bool {
+        let map = self.inner.read().await;
+        map.values().any(|a| a.key_id == key_id)
+    }
+}
+
+/// Run the mTLS 1.3 reverse-tunnel listener backed by `tether-core` PKI and framed transport.
+pub async fn run_tunnel_listener(
+    listener: TcpListener,
+    state: AppState,
+    shutdown: CancellationToken,
+) {
+    let limiter = Arc::new(Mutex::new(HandshakeRateLimiter::new(
+        20,
+        Duration::from_secs(60),
+        Duration::from_secs(30),
+    )));
+
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((stream, _peer)) => {
+                        let st = state.clone();
+                        let lim = Arc::clone(&limiter);
+                        let sd = shutdown.child_token();
+                        tokio::spawn(async move {
+                            handle_incoming_tunnel(stream, st, lim, sd).await;
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Tunnel TCP accept failed");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn handle_incoming_tunnel(
+    stream: TcpStream,
+    state: AppState,
+    limiter: Arc<Mutex<HandshakeRateLimiter>>,
+    shutdown: CancellationToken,
+) {
+    let peer_ip = stream
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+
+    {
+        if let Ok(mut lim) = limiter.lock() {
+            if lim.is_limited(&peer_ip) {
+                tracing::warn!(peer_ip = %peer_ip, "Rate-limited mTLS handshake attempt");
+                return;
+            }
+        }
+    }
+
+    let inspected = match accept_client_hello(stream, Duration::from_secs(10)).await {
+        Ok(i) => i,
+        Err(rej) => {
+            if let Ok(mut lim) = limiter.lock() {
+                let (_, should_audit) = lim.record_failure(&rej.peer_ip);
+                if should_audit {
+                    tracing::warn!(peer = %rej.peer_addr, reason = %rej.reason, "Rejected TLS ClientHello");
+                }
+            }
+            return;
+        }
+    };
+
+    let tls_cfg = {
+        let Ok(pki) = state.pki.lock() else {
+            return;
+        };
+        pki.get_group_tls_config(&inspected.group_id)
+    };
+    let Some(tls_cfg) = tls_cfg else {
+        tracing::warn!(group_id = %inspected.group_id, "Unknown PKI group in SNI");
+        return;
+    };
+
+    let accepted = match complete_mtls_handshake(
+        inspected.start_handshake,
+        tls_cfg,
+        Duration::from_secs(10),
+        &inspected.peer_addr,
+        &inspected.peer_ip,
+        &inspected.group_id,
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err(rej) => {
+            if let Ok(mut lim) = limiter.lock() {
+                let (_, should_audit) = lim.record_failure(&rej.peer_ip);
+                if should_audit {
+                    tracing::warn!(peer = %rej.peer_addr, reason = %rej.reason, "mTLS handshake failed");
+                }
+            }
+            return;
+        }
+    };
+
+    let auth_result = {
+        let Ok(mut pki) = state.pki.lock() else {
+            return;
+        };
+        match pki.authorize_client_cert(&inspected.group_id, &accepted.peer_cert_sha256) {
+            Some((_grp, key_rec)) => {
+                pki.promote_pending_cert_if_matched(&key_rec.id, &accepted.peer_cert_sha256);
+                pki.record_client_activity(
+                    &key_rec.id,
+                    Some(&key_rec.device_name),
+                    None,
+                    Some(&inspected.peer_addr),
+                );
+                Some(key_rec)
+            }
+            None => None,
+        }
+    };
+
+    let Some(key_rec) = auth_result else {
+        tracing::warn!(
+            peer = %inspected.peer_addr,
+            cert = %accepted.peer_cert_sha256,
+            "Rejected revoked or unauthorized client certificate"
+        );
+        return;
+    };
+
+    if let Ok(mut lim) = limiter.lock() {
+        lim.clear(&inspected.peer_ip);
+    }
+
+    let (mut reader, mut writer) = FramedTunnel::new(accepted.stream).into_split();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<GuardServerCommand>(128);
+    let session_cancel = shutdown.child_token();
+
+    let writer_cancel = session_cancel.clone();
+    let writer_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = writer_cancel.cancelled() => break,
+                maybe_cmd = cmd_rx.recv() => {
+                    let Some(cmd) = maybe_cmd else { break };
+                    match WireFrame::control(&cmd) {
+                        Ok(frame) => {
+                            if write_frame(&mut writer, &frame).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "Failed to encode GuardServerCommand");
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let mut bound_machine_id: Option<String> = None;
+
+    loop {
+        let frame_res = tokio::select! {
+            _ = session_cancel.cancelled() => break,
+            res = read_frame(&mut reader) => res,
+        };
+
+        let frame = match frame_res {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => {
+                tracing::debug!(peer = %inspected.peer_addr, error = %e, "Agent tunnel read ended");
+                break;
+            }
+        };
+
+        let event: GuardAgentEvent = match frame.parse_control() {
+            Ok(ev) => ev,
+            Err(e) => {
+                tracing::warn!(peer = %inspected.peer_addr, error = %e, "Invalid GuardAgentEvent frame");
+                continue;
+            }
+        };
+
+        match event {
+            GuardAgentEvent::Hello {
+                machine_id,
+                agent_version,
+                active_revision_id,
+            } => {
+                let now = now_unix_epoch();
+                bound_machine_id = Some(machine_id.clone());
+                state
+                    .agents
+                    .register(ConnectedAgent {
+                        machine_id: machine_id.clone(),
+                        key_id: key_rec.id.clone(),
+                        group_id: inspected.group_id.clone(),
+                        cert_sha256: accepted.peer_cert_sha256.clone(),
+                        peer_addr: inspected.peer_addr.clone(),
+                        tx: cmd_tx.clone(),
+                        cancel: session_cancel.clone(),
+                    })
+                    .await;
+
+                let rec = MachineRecord {
+                    machine_id: machine_id.clone(),
+                    group_id: inspected.group_id.clone(),
+                    cert_sha256: accepted.peer_cert_sha256.clone(),
+                    agent_version: agent_version.clone(),
+                    active_revision_id: active_revision_id.clone(),
+                    last_seen_epoch: now,
+                    online: true,
+                    offline_alerted: false,
+                };
+                let _ = state.store.upsert_machine(&rec);
+                state.event_bus.publish(ServerEvent::MachineStatusChanged {
+                    machine_id: machine_id.clone(),
+                    online: true,
+                    agent_version,
+                    active_revision_id: active_revision_id.clone(),
+                    last_seen_epoch: now,
+                });
+
+                // Always push authoritative server UTC time, offline TOTP secret, and TOFU Ed25519 pubkey on Hello.
+                let _ = cmd_tx
+                    .send(GuardServerCommand::ServerTimeSync {
+                        server_utc_epoch: now,
+                    })
+                    .await;
+                let _ = cmd_tx
+                    .send(GuardServerCommand::SetParentSigningPubkey {
+                        pubkey_hex: state.signing_key.public_key_hex(),
+                    })
+                    .await;
+                if let Ok(secret) = state.current_offline_totp_secret() {
+                    let _ = cmd_tx
+                        .send(GuardServerCommand::SetOfflineTotpSecret {
+                            secret_base32: secret,
+                        })
+                        .await;
+                }
+
+                // Reconcile policy & rules revisions on Hello.
+                if let Ok((policy, server_rev)) = state.current_policy() {
+                    if active_revision_id.as_deref() == Some(server_rev.as_str()) {
+                        if state.take_matching_pending_revision(&machine_id, &server_rev) {
+                            let _ = cmd_tx
+                                .send(GuardServerCommand::AckPolicyRevision {
+                                    revision_id: server_rev,
+                                })
+                                .await;
+                        }
+                    } else {
+                        let dns_cfg = state.current_dns_config().ok();
+                        state.mark_pending_revision(&machine_id, &server_rev);
+                        let _ = cmd_tx
+                            .send(GuardServerCommand::PolicyPush {
+                                revision_id: server_rev,
+                                policy,
+                                dns_config: dns_cfg,
+                            })
+                            .await;
+                    }
+                }
+                if let Ok(rules_toml) = state.current_rules_toml() {
+                    let _ = cmd_tx
+                        .send(GuardServerCommand::RulesPush { rules_toml })
+                        .await;
+                }
+            }
+            GuardAgentEvent::AccountInventory {
+                machine_id,
+                accounts,
+            } => {
+                let effective_mid = if machine_id.trim().is_empty() {
+                    bound_machine_id
+                        .clone()
+                        .unwrap_or_else(|| key_rec.device_name.clone())
+                } else {
+                    machine_id
+                };
+                match process_account_inventory(&state, &effective_mid, &accounts, now_unix_epoch()) {
+                    Ok(Some((new_rev, updated_policy))) => {
+                        let dns_cfg = state.current_dns_config().ok();
+                        state.mark_pending_revision(&effective_mid, &new_rev);
+                        let _ = cmd_tx
+                            .send(GuardServerCommand::PolicyPush {
+                                revision_id: new_rev,
+                                policy: updated_policy,
+                                dns_config: dns_cfg,
+                            })
+                            .await;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!(
+                            machine_id = %effective_mid,
+                            error = %e,
+                            "Failed to process AccountInventory"
+                        );
+                    }
+                }
+            }
+            GuardAgentEvent::Heartbeat {
+                machine_id,
+                local_utc_epoch,
+                active_revision_id,
+                kid_statuses,
+            } => {
+                let now = now_unix_epoch();
+                {
+                    let mut live = state.live_kid_statuses.write().await;
+                    let changed = live.get(&machine_id) != Some(&kid_statuses);
+                    live.insert(machine_id.clone(), kid_statuses);
+                    if changed {
+                        state.event_bus.publish(ServerEvent::KidTelemetryUpdated {
+                            machine_id: machine_id.clone(),
+                            updated_at: now,
+                        });
+                    }
+                }
+                let drift = now.abs_diff(local_utc_epoch);
+                if drift > state.config.agent_defaults.max_clock_drift_secs {
+                    let payload = json!({
+                        "summary": format!("Clock drift tamper detected on '{}' ({}s skew)", machine_id, drift),
+                        "server_utc_epoch": now,
+                        "agent_utc_epoch": local_utc_epoch,
+                        "drift_secs": drift,
+                    });
+                    let _ = state.emit_persisted_event(
+                        DomainEventKind::TamperDetected,
+                        &machine_id,
+                        None,
+                        Some(Severity::High),
+                        Some("clock_drift_tamper"),
+                        None,
+                        now,
+                        format!("Clock drift {}s detected", drift),
+                        &payload,
+                    );
+                    let _ = cmd_tx
+                        .send(GuardServerCommand::ServerTimeSync {
+                            server_utc_epoch: now,
+                        })
+                        .await;
+                }
+
+                let existing_ver = state
+                    .store
+                    .get_machine(&machine_id)
+                    .ok()
+                    .flatten()
+                    .map(|m| m.agent_version)
+                    .unwrap_or_else(|| "unknown".to_string());
+                let rec = MachineRecord {
+                    machine_id: machine_id.clone(),
+                    group_id: inspected.group_id.clone(),
+                    cert_sha256: accepted.peer_cert_sha256.clone(),
+                    agent_version: existing_ver,
+                    active_revision_id: active_revision_id.clone(),
+                    last_seen_epoch: now,
+                    online: true,
+                    offline_alerted: false,
+                };
+                let _ = state.store.upsert_machine(&rec);
+
+                // Auto-disarm Dead-Man's Switch when the agent confirms it is running the staged revision.
+                if let Some(ref active_rev) = active_revision_id {
+                    if state.take_matching_pending_revision(&machine_id, active_rev) {
+                        let _ = cmd_tx
+                            .send(GuardServerCommand::AckPolicyRevision {
+                                revision_id: active_rev.clone(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            GuardAgentEvent::OutboxBatch { events } => {
+                let machine_id = bound_machine_id
+                    .clone()
+                    .unwrap_or_else(|| key_rec.device_name.clone());
+                let mut max_id: Option<i64> = None;
+                for ev in events {
+                    max_id = Some(max_id.map_or(ev.id, |m| m.max(ev.id)));
+                    ingest_outbox_event(&state, &machine_id, &ev);
+                }
+                if let Some(up_to_id) = max_id {
+                    let _ = cmd_tx
+                        .send(GuardServerCommand::AckOutbox { up_to_id })
+                        .await;
+                }
+            }
+            GuardAgentEvent::CommandAck {
+                command,
+                ok,
+                detail,
+            } => {
+                tracing::debug!(
+                    machine = ?bound_machine_id,
+                    command = %command,
+                    ok = ok,
+                    detail = %detail,
+                    "Received GuardAgentEvent::CommandAck"
+                );
+            }
+        }
+    }
+
+    session_cancel.cancel();
+    let _ = writer_task.await;
+
+    if let Some(machine_id) = bound_machine_id {
+        state
+            .agents
+            .unregister_if_same_cert(&machine_id, &accepted.peer_cert_sha256)
+            .await;
+        {
+            let mut live = state.live_kid_statuses.write().await;
+            live.remove(&machine_id);
+        }
+        let _ = state.store.set_machine_offline(&machine_id);
+        let machine = state.store.get_machine(&machine_id).ok().flatten();
+        state.event_bus.publish(ServerEvent::MachineStatusChanged {
+            machine_id,
+            online: false,
+            agent_version: machine
+                .as_ref()
+                .map(|m| m.agent_version.clone())
+                .unwrap_or_default(),
+            active_revision_id: machine.and_then(|m| m.active_revision_id),
+            last_seen_epoch: now_unix_epoch(),
+        });
+    }
+}
+
+fn ingest_outbox_event(state: &AppState, machine_id: &str, ev: &OutboxEvent) {
+    let payload = &ev.payload_json;
+    let profile_id = payload
+        .get("profile_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let rule_id = payload
+        .get("rule_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let alert_id = payload
+        .get("alert_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    if ev.event_kind == "AlertSnapshot" {
+        let aid = alert_id
+            .clone()
+            .unwrap_or_else(|| format!("snap-{}", Uuid::new_v4().simple()));
+        let rid = rule_id
+            .clone()
+            .unwrap_or_else(|| "snapshot_rule".to_string());
+        let width = payload.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let height = payload.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        if let Some(b64) = payload.get("jpeg_base64").and_then(|v| v.as_str()) {
+            match BASE64.decode(b64.trim()) {
+                Ok(jpeg) => {
+                    match state.store.store_snapshot_jpeg(
+                        &aid,
+                        machine_id,
+                        profile_id.as_deref(),
+                        &rid,
+                        width,
+                        height,
+                        ev.created_at_epoch,
+                        &jpeg,
+                    ) {
+                        Ok(rec) => {
+                            state.event_bus.publish(ServerEvent::SnapshotStored {
+                                alert_id: rec.alert_id,
+                                machine_id: rec.machine_id,
+                                profile_id: rec.profile_id,
+                                rule_id: rec.rule_id,
+                                width: rec.width,
+                                height: rec.height,
+                                created_at: rec.created_at,
+                            });
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, alert_id = %aid, "Failed to store encrypted snapshot");
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, alert_id = %aid, "Invalid base64 in AlertSnapshot");
+                }
+            }
+        }
+        return;
+    }
+
+    let canonical_kind = DomainEventKind::from_outbox_kind(&ev.event_kind);
+    let severity = payload
+        .get("severity")
+        .or_else(|| payload.get("effective_severity"))
+        .and_then(|v| v.as_str())
+        .map(str_to_severity)
+        .unwrap_or_else(|| {
+            canonical_kind
+                .map(|k| k.default_severity())
+                .unwrap_or(Severity::Low)
+        });
+
+    let summary = payload
+        .get("summary")
+        .or_else(|| payload.get("reason"))
+        .or_else(|| payload.get("message"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{} on {}", ev.event_kind, machine_id));
+
+    let persisted_res = if let Some(kind) = canonical_kind {
+        state.emit_persisted_event(
+            kind,
+            machine_id,
+            profile_id.as_deref(),
+            Some(severity),
+            rule_id.as_deref(),
+            alert_id.as_deref(),
+            ev.created_at_epoch,
+            summary,
+            payload,
+        )
+    } else {
+        state
+            .store
+            .insert_alert_event(
+                machine_id,
+                profile_id.as_deref(),
+                &ev.event_kind,
+                severity,
+                rule_id.as_deref(),
+                alert_id.as_deref(),
+                ev.created_at_epoch,
+                payload,
+            )
+            .map(|id| {
+                state.event_bus.publish(ServerEvent::AlertRaised {
+                    id,
+                    machine_id: machine_id.to_string(),
+                    profile_id: profile_id.clone(),
+                    event_kind: ev.event_kind.clone(),
+                    severity,
+                    rule_id: rule_id.clone(),
+                    alert_id: alert_id.clone(),
+                    summary,
+                    created_at: ev.created_at_epoch,
+                });
+                id
+            })
+    };
+
+    if persisted_res.is_ok()
+        && (ev.event_kind == "AccountBound"
+            || ev.event_kind == "UnassignedAccountDiscovered"
+            || ev.event_kind == "UnassignedAccountDetected")
+    {
+        let sid = payload
+            .get("sid")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let username = payload
+            .get("username")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        state.event_bus.publish(ServerEvent::AccountDiscovered {
+            machine_id: machine_id.to_string(),
+            sid,
+            username,
+            profile_id,
+        });
+    }
+}
+
+/// Process an agent's `AccountInventory` report:
+/// - Persists `(machine_id, windows_sid, username, display_name, is_admin)` into `discovered_accounts`.
+/// - Unconditionally exempts Windows Administrators (`is_admin` / `S-1-5-32-544` / RID `-500` / SYSTEM).
+/// - Auto-binds matching non-admin accounts by case-insensitive `auto_match_usernames` into `PolicyDocument`.
+/// - Emits persisted `UnassignedAccountDetected` for newly discovered unrecognized standard accounts.
+/// - Returns `Ok(Some((new_revision_id, updated_policy)))` when auto-binding modified `PolicyDocument`.
+pub fn process_account_inventory(
+    state: &AppState,
+    machine_id: &str,
+    accounts: &[ReportedAccount],
+    now_epoch: u64,
+) -> Result<Option<(String, PolicyDocument)>, ServerError> {
+    let (mut policy, _) = state.current_policy()?;
+    let mut policy_changed = false;
+    let bound_at = format_utc_iso8601(now_epoch);
+
+    for reported in accounts {
+        let norm_sid = normalize_sid(&reported.windows_sid);
+        if norm_sid.is_empty() {
+            continue;
+        }
+        let discovered = reported.to_discovered_account(machine_id);
+        let display_name = if reported.display_name.trim().is_empty() {
+            reported.username.clone()
+        } else {
+            reported.display_name.clone()
+        };
+
+        // Windows Safety Invariant: Administrators & system accounts are NEVER auto-bound.
+        if is_exempt_admin_or_system(&discovered).is_some() {
+            state.store.upsert_discovered_account(&DiscoveredAccountRecord {
+                machine_id: machine_id.to_string(),
+                windows_sid: norm_sid,
+                username: reported.username.clone(),
+                display_name,
+                is_admin: true,
+                group_sids: reported.group_sids.clone(),
+                bound_profile_id: None,
+                last_seen_epoch: now_epoch,
+            })?;
+            continue;
+        }
+
+        let previously_known = state
+            .store
+            .get_discovered_account(machine_id, &norm_sid)?
+            .is_some();
+
+        match bind_discovered_account(&mut policy, &discovered, &bound_at) {
+            Ok(BindOutcome::NewlyBound {
+                profile_id,
+                matched_username,
+            }) => {
+                policy_changed = true;
+                state.store.upsert_discovered_account(&DiscoveredAccountRecord {
+                    machine_id: machine_id.to_string(),
+                    windows_sid: norm_sid.clone(),
+                    username: reported.username.clone(),
+                    display_name,
+                    is_admin: false,
+                    group_sids: reported.group_sids.clone(),
+                    bound_profile_id: Some(profile_id.clone()),
+                    last_seen_epoch: now_epoch,
+                })?;
+                state.event_bus.publish(ServerEvent::AccountDiscovered {
+                    machine_id: machine_id.to_string(),
+                    sid: norm_sid.clone(),
+                    username: reported.username.clone(),
+                    profile_id: Some(profile_id.clone()),
+                });
+                let _ = state.record_audit(
+                    "system",
+                    "TetherGuard Auto-Binder",
+                    "auto_bind_account",
+                    &format!("{}:{}", machine_id, norm_sid),
+                    json!({
+                        "username": reported.username,
+                        "profile_id": profile_id,
+                        "matched_username": matched_username,
+                    }),
+                );
+            }
+            Ok(BindOutcome::AlreadyBound { profile_id }) => {
+                state.store.upsert_discovered_account(&DiscoveredAccountRecord {
+                    machine_id: machine_id.to_string(),
+                    windows_sid: norm_sid,
+                    username: reported.username.clone(),
+                    display_name,
+                    is_admin: false,
+                    group_sids: reported.group_sids.clone(),
+                    bound_profile_id: Some(profile_id),
+                    last_seen_epoch: now_epoch,
+                })?;
+            }
+            Ok(BindOutcome::Unassigned { mode }) => {
+                state.store.upsert_discovered_account(&DiscoveredAccountRecord {
+                    machine_id: machine_id.to_string(),
+                    windows_sid: norm_sid.clone(),
+                    username: reported.username.clone(),
+                    display_name: display_name.clone(),
+                    is_admin: false,
+                    group_sids: reported.group_sids.clone(),
+                    bound_profile_id: None,
+                    last_seen_epoch: now_epoch,
+                })?;
+                if !previously_known {
+                    let summary = format!(
+                        "Unassigned standard account '{}' ({}) discovered on '{}'",
+                        reported.username, norm_sid, machine_id
+                    );
+                    let _ = state.emit_persisted_event(
+                        DomainEventKind::UnassignedAccountDetected,
+                        machine_id,
+                        None,
+                        Some(Severity::Medium),
+                        Some("unassigned_account"),
+                        None,
+                        now_epoch,
+                        summary,
+                        &json!({
+                            "sid": norm_sid,
+                            "username": reported.username,
+                            "display_name": display_name,
+                            "machine_id": machine_id,
+                            "mode": mode,
+                        }),
+                    );
+                    state.event_bus.publish(ServerEvent::AccountDiscovered {
+                        machine_id: machine_id.to_string(),
+                        sid: norm_sid,
+                        username: reported.username.clone(),
+                        profile_id: None,
+                    });
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    machine_id = %machine_id,
+                    sid = %norm_sid,
+                    error = %e,
+                    "Auto-binder refused to bind account"
+                );
+            }
+        }
+    }
+
+    if policy_changed {
+        let new_rev = format!("rev-{}", Uuid::new_v4().simple());
+        state.store.save_policy(&policy, &new_rev, now_epoch)?;
+        state.event_bus.publish(ServerEvent::PolicyUpdated {
+            revision_id: new_rev.clone(),
+            updated_by: "TetherGuard Auto-Binder".to_string(),
+        });
+        return Ok(Some((new_rev, policy)));
+    }
+
+    Ok(None)
+}
+
+fn format_utc_iso8601(epoch_secs: u64) -> String {
+    match time::OffsetDateTime::from_unix_timestamp(epoch_secs as i64) {
+        Ok(dt) => format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            dt.year(),
+            dt.month() as u8,
+            dt.day(),
+            dt.hour(),
+            dt.minute(),
+            dt.second()
+        ),
+        Err(_) => "1970-01-01T00:00:00Z".to_string(),
+    }
+}
+
+/// Evaluate all machines once and raise `ClientOffline` alerts for any that exceed `offline_alert_grace_secs`.
+pub fn check_offline_machines_once(state: &AppState, now_epoch: u64) -> Result<usize, ServerError> {
+    let grace = state.config.agent_defaults.offline_alert_grace_secs;
+    let machines = state.store.list_machines()?;
+    let mut alerted = 0usize;
+    for m in machines {
+        if !m.offline_alerted && now_epoch.saturating_sub(m.last_seen_epoch) >= grace {
+            state.store.mark_machine_offline_alerted(&m.machine_id)?;
+            let summary = format!(
+                "Agent '{}' has been offline for >= {}s",
+                m.machine_id, grace
+            );
+            let payload = json!({
+                "summary": summary,
+                "last_seen_epoch": m.last_seen_epoch,
+                "grace_secs": grace,
+            });
+            state.emit_persisted_event(
+                DomainEventKind::ClientOffline,
+                &m.machine_id,
+                None,
+                Some(Severity::High),
+                Some("client_offline"),
+                None,
+                now_epoch,
+                summary,
+                &payload,
+            )?;
+            alerted += 1;
+        }
+    }
+    Ok(alerted)
+}
+
+/// Periodic background watchdog that raises `ClientOffline` alerts when agents miss heartbeats.
+pub async fn run_offline_watchdog(state: AppState, shutdown: CancellationToken) {
+    let mut interval = tokio::time::interval(Duration::from_secs(15));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = interval.tick() => {
+                if let Err(e) = check_offline_machines_once(&state, now_unix_epoch()) {
+                    tracing::warn!(error = %e, "Offline watchdog sweep failed");
+                }
+            }
+        }
+    }
+}
+
+/// Broadcast a validated `PolicyDocument` (and current `DnsProxyConfig`) to all connected agents,
+/// marking every recipient in `pending_revisions` so their Dead-Man's Switch is auto-disarmed on heartbeat.
+pub async fn broadcast_policy_update(
+    state: &AppState,
+    revision_id: &str,
+    policy: PolicyDocument,
+    dns_config: Option<DnsProxyConfig>,
+) -> Vec<String> {
+    let online = state.agents.online_machine_ids().await;
+    for mid in &online {
+        state.mark_pending_revision(mid, revision_id);
+    }
+    state
+        .agents
+        .broadcast(GuardServerCommand::PolicyPush {
+            revision_id: revision_id.to_string(),
+            policy,
+            dns_config,
+        })
+        .await
+}
+
+pub async fn broadcast_rules_update(state: &AppState, rules_toml: String) -> Vec<String> {
+    state
+        .agents
+        .broadcast(GuardServerCommand::RulesPush { rules_toml })
+        .await
+}
+
+pub async fn broadcast_offline_totp_secret(state: &AppState, secret_base32: String) -> Vec<String> {
+    state
+        .agents
+        .broadcast(GuardServerCommand::SetOfflineTotpSecret { secret_base32 })
+        .await
+}
+
+pub async fn send_bonus_minutes(
+    state: &AppState,
+    profile_id: &str,
+    minutes: u32,
+    machine_id: Option<&str>,
+) -> Vec<String> {
+    let cmd = GuardServerCommand::GrantBonusMinutes {
+        profile_id: profile_id.to_string(),
+        minutes,
+    };
+    if let Some(mid) = machine_id {
+        if state.agents.send_to_machine(mid, cmd).await {
+            vec![mid.to_string()]
+        } else {
+            Vec::new()
+        }
+    } else {
+        state.agents.broadcast(cmd).await
+    }
+}
+
+pub async fn send_homework_toggle(
+    state: &AppState,
+    profile_id: &str,
+    enabled: bool,
+    machine_id: Option<&str>,
+) -> Vec<String> {
+    let cmd = GuardServerCommand::ToggleHomeworkMode {
+        profile_id: profile_id.to_string(),
+        enabled,
+    };
+    if let Some(mid) = machine_id {
+        if state.agents.send_to_machine(mid, cmd).await {
+            vec![mid.to_string()]
+        } else {
+            Vec::new()
+        }
+    } else {
+        state.agents.broadcast(cmd).await
+    }
+}
+
+/// Sign an Ed25519 `SignedAllowInstallsToken` and immediately push it to `machine_id` (if connected).
+#[allow(clippy::too_many_arguments)]
+pub async fn issue_and_push_allow_installs_token(
+    state: &AppState,
+    profile_id: &str,
+    machine_id: &str,
+    issued_by: &str,
+    duration_minutes: u64,
+    reason: &str,
+    allowed_sha256: Option<String>,
+) -> Result<(SignedAllowInstallsToken, bool), ServerError> {
+    let now = now_unix_epoch();
+    let claims = AllowInstallsClaims {
+        token_id: format!("allow-{}", Uuid::new_v4().simple()),
+        profile_id: profile_id.to_string(),
+        machine_id: machine_id.to_string(),
+        issued_by: issued_by.to_string(),
+        issued_at_epoch: now,
+        expires_at_epoch: now.saturating_add(duration_minutes.clamp(1, 1440) * 60),
+        reason: reason.trim().to_string(),
+        allowed_sha256: allowed_sha256
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+    };
+    let signed = SignedAllowInstallsToken::sign(&claims, &state.signing_key)?;
+    let delivered = state
+        .agents
+        .send_to_machine(
+            machine_id,
+            GuardServerCommand::PushAllowInstallsToken {
+                token: signed.clone(),
+            },
+        )
+        .await;
+    Ok((signed, delivered))
+}
+
+pub async fn send_lock_session(
+    state: &AppState,
+    profile_id: &str,
+    reason: &str,
+    machine_id: Option<&str>,
+) -> Vec<String> {
+    send_profile_command(
+        state,
+        GuardServerCommand::LockSession {
+            profile_id: profile_id.to_string(),
+            reason: reason.to_string(),
+        },
+        machine_id,
+    )
+    .await
+}
+
+pub async fn send_toggle_trust_mode(
+    state: &AppState,
+    profile_id: &str,
+    enabled: bool,
+    machine_id: Option<&str>,
+) -> Vec<String> {
+    send_profile_command(
+        state,
+        GuardServerCommand::ToggleTrustMode {
+            profile_id: profile_id.to_string(),
+            enabled,
+        },
+        machine_id,
+    )
+    .await
+}
+
+pub async fn send_toggle_holiday_mode(
+    state: &AppState,
+    profile_id: &str,
+    enabled: bool,
+    machine_id: Option<&str>,
+) -> Vec<String> {
+    send_profile_command(
+        state,
+        GuardServerCommand::ToggleHolidayMode {
+            profile_id: profile_id.to_string(),
+            enabled,
+        },
+        machine_id,
+    )
+    .await
+}
+
+pub async fn send_request_snapshot(
+    state: &AppState,
+    profile_id: &str,
+    reason: &str,
+    machine_id: Option<&str>,
+) -> Vec<String> {
+    send_profile_command(
+        state,
+        GuardServerCommand::RequestSnapshot {
+            profile_id: profile_id.to_string(),
+            reason: reason.to_string(),
+        },
+        machine_id,
+    )
+    .await
+}
+
+pub async fn send_hardware_controls(
+    state: &AppState,
+    profile_id: &str,
+    controls: HardwareControlsConfig,
+    machine_id: Option<&str>,
+) -> Vec<String> {
+    send_profile_command(
+        state,
+        GuardServerCommand::UpdateHardwareControls {
+            profile_id: profile_id.to_string(),
+            controls,
+        },
+        machine_id,
+    )
+    .await
+}
+
+pub async fn push_signed_agent_update(
+    state: &AppState,
+    update: SignedAgentUpdate,
+    payload_base64: Option<String>,
+    machine_id: Option<&str>,
+) -> Vec<String> {
+    send_profile_command(
+        state,
+        GuardServerCommand::AgentUpdateAvailable {
+            update,
+            payload_base64,
+        },
+        machine_id,
+    )
+    .await
+}
+
+async fn send_profile_command(
+    state: &AppState,
+    cmd: GuardServerCommand,
+    machine_id: Option<&str>,
+) -> Vec<String> {
+    if let Some(mid) = machine_id {
+        if state.agents.send_to_machine(mid, cmd).await {
+            vec![mid.to_string()]
+        } else {
+            Vec::new()
+        }
+    } else {
+        state.agents.broadcast(cmd).await
+    }
+}

@@ -3,14 +3,11 @@ mod jni_bridge;
 mod shell;
 
 use files::AndroidFileManager;
-use tether_common::{
-    pem_to_private_key_der, pem_to_single_cert_der, read_frame, verify_profile_input, write_frame,
+use tether_core::{
+    build_tls_client_config_for_stamped, read_frame, verify_profile_input, write_frame,
     ClientMessage, DesktopCodec, FrameType, MonitorInfo, MouseButtonKind, RemoteInput,
     ServerMessage, StampedClientConfig, SystemTelemetry, WireFrame, DESKTOP_WIRE_CODEC_JPEG_TILES,
 };
-#[allow(deprecated)]
-use rustls::crypto::ring::default_provider;
-use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::ServerName;
 use shell::AndroidShellManager;
 use std::path::PathBuf;
@@ -218,25 +215,6 @@ pub fn encode_single_jpeg_desktop_frame(
     }
 }
 
-fn build_mtls_client_config(config: &StampedClientConfig) -> Result<ClientConfig, String> {
-    let ca_cert = pem_to_single_cert_der(&config.ca_cert_pem)?;
-    let client_cert = pem_to_single_cert_der(&config.client_cert_pem)?;
-    let client_key = pem_to_private_key_der(&config.client_key_pem)?;
-
-    let mut roots = RootCertStore::empty();
-    roots
-        .add(ca_cert)
-        .map_err(|e| format!("Failed to trust pinned server CA: {}", e))?;
-
-    #[allow(deprecated)]
-    ClientConfig::builder_with_provider(Arc::new(default_provider()))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| format!("Failed to enforce TLS 1.3: {}", e))?
-        .with_root_certificates(roots)
-        .with_client_auth_cert(vec![client_cert], client_key)
-        .map_err(|e| format!("Failed to configure mTLS client cert: {}", e))
-}
-
 enum SessionOutcome {
     Stopped,
     Revoked(String),
@@ -322,8 +300,8 @@ async fn run_single_session(
     screen: Arc<SharedScreenState>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> SessionOutcome {
-    let tls_cfg = match build_mtls_client_config(config) {
-        Ok(c) => Arc::new(c),
+    let tls_cfg = match build_tls_client_config_for_stamped(config) {
+        Ok(c) => c,
         Err(e) => return SessionOutcome::Disconnected(e),
     };
     let sni = match ServerName::try_from(config.server_sni.clone()) {
@@ -699,7 +677,7 @@ async fn run_single_session(
                                 }
                                 ServerMessage::PowerAction { req_id, action } => {
                                     let (ok, detail) = match action {
-                                        tether_common::PowerCommand::Lock => {
+                                        tether_core::PowerCommand::Lock => {
                                             callbacks.on_key_event("shortcut", "lock", "lock");
                                             (true, "Triggered Android lock screen via Accessibility".to_string())
                                         }

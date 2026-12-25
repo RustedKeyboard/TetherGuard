@@ -6,6 +6,7 @@
 
 # Compiled binaries and installers
 /binaries/
+/dist/
 /rustup-init.exe
 *.exe
 *.dll

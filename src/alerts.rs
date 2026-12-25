@@ -1,5 +1,5 @@
 use crate::agent_listener::ActiveSessions;
-use tether_common::SystemTelemetry;
+use tether_core::SystemTelemetry;
 #[allow(deprecated)]
 use rustls::crypto::ring::default_provider;
 use rustls::{ClientConfig, RootCertStore};

@@ -16,23 +16,18 @@ use desktop::capture_primary_thumbnail_jpeg;
 use desktop::{start_desktop_capture, ActiveDesktop, DesktopParams};
 use files::FileTransferManager;
 use input::InputInjector;
-use tether_common::{
-    extract_and_verify_config, pem_to_private_key_der, pem_to_single_cert_der, read_frame,
-    sha256_hex, write_frame, ClientMessage, DesktopCodec, FrameType, MonitorInfo, ServerMessage,
-    StampedClientConfig, WireFrame,
+use tether_core::{
+    build_tls_client_config_for_stamped, connect_mtls, extract_and_verify_config,
+    pem_to_single_cert_der, read_frame, sha256_hex, write_frame, ClientMessage, DesktopCodec,
+    FrameType, MonitorInfo, ServerMessage, StampedClientConfig, WireFrame,
 };
-#[allow(deprecated)]
-use rustls::crypto::ring::default_provider;
-use rustls::{ClientConfig, RootCertStore};
-use rustls_pki_types::ServerName;
+use rustls::ClientConfig;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use terminal::TerminalManager;
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Notify};
 use tokio::time;
-use tokio_rustls::TlsConnector;
 
 const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -200,24 +195,7 @@ fn load_self_config() -> Result<StampedClientConfig, String> {
 }
 
 fn build_tls_client_config(config: &StampedClientConfig) -> Result<Arc<ClientConfig>, String> {
-    let ca_cert = pem_to_single_cert_der(&config.ca_cert_pem)?;
-    let client_cert = pem_to_single_cert_der(&config.client_cert_pem)?;
-    let client_key = pem_to_private_key_der(&config.client_key_pem)?;
-
-    let mut roots = RootCertStore::empty();
-    roots
-        .add(ca_cert)
-        .map_err(|e| format!("Failed to load pinned server CA certificate: {}", e))?;
-
-    #[allow(deprecated)]
-    let tls_cfg = ClientConfig::builder_with_provider(Arc::new(default_provider()))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| format!("Failed to configure TLS 1.3: {}", e))?
-        .with_root_certificates(roots)
-        .with_client_auth_cert(vec![client_cert], client_key)
-        .map_err(|e| format!("Failed to configure client mTLS identity: {}", e))?;
-
-    Ok(Arc::new(tls_cfg))
+    build_tls_client_config_for_stamped(config)
 }
 
 fn detect_hostname() -> String {
@@ -414,56 +392,19 @@ async fn run_session(
     background: bool,
     service_worker: bool,
 ) -> SessionOutcome {
-    let tcp = match time::timeout(Duration::from_secs(10), TcpStream::connect(connect_addr)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            return SessionOutcome::Disconnected(format!(
-                "TCP connect to {} failed: {}",
-                connect_addr, e
-            ))
-        }
-        Err(_) => {
-            return SessionOutcome::Disconnected(format!(
-                "TCP connect to {} timed out",
-                connect_addr
-            ))
-        }
-    };
-
-    let _ = tcp.set_nodelay(true);
-
-    let server_name = match ServerName::try_from(config.server_sni.clone()) {
-        Ok(n) => n,
-        Err(e) => {
-            return SessionOutcome::Disconnected(format!(
-                "Invalid stamped server SNI '{}': {}",
-                config.server_sni, e
-            ))
-        }
-    };
-
-    let connector = TlsConnector::from(tls_cfg);
-    let tls_stream = match time::timeout(
+    let tunnel = match connect_mtls(
+        connect_addr,
+        &config.server_sni,
+        tls_cfg,
         Duration::from_secs(10),
-        connector.connect(server_name, tcp),
+        Duration::from_secs(10),
     )
     .await
     {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            return SessionOutcome::Disconnected(format!(
-                "mTLS handshake rejected/failed (server identity mismatch or client key refused): {}",
-                e
-            ))
-        }
-        Err(_) => {
-            return SessionOutcome::Disconnected("mTLS handshake timed out".to_string());
-        }
+        Ok(t) => t,
+        Err(e) => return SessionOutcome::Disconnected(e),
     };
-
-    let (raw_reader, raw_writer) = tokio::io::split(tls_stream);
-    let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, raw_reader);
-    let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, raw_writer);
+    let (mut reader, mut writer) = tunnel.into_split();
 
     // Send Hello frame immediately after mTLS 1.3 handshake succeeds.
     let hello = ClientMessage::Hello {

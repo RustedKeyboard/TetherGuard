@@ -1,4 +1,4 @@
-use tether_common::{PowerCommand, ProcessInfo, ServiceAction, ServiceInfo};
+use tether_core::{PowerCommand, ProcessInfo, ServiceAction, ServiceInfo};
 use std::process::Command;
 use sysinfo::{Pid, ProcessesToUpdate, System};
 

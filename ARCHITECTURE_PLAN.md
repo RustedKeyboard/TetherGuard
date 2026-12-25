@@ -15,3 +15,156 @@ tetherguard/
     ├── config.example.toml   # Server & optional adapter config
     ├── rules.example.toml    # Tiered keyword/slang/emoji alert rules
     └── policy.example.json   # Starter per-kid policy template with auto-match usernames
+```
+
+---
+
+## Phase 1: Workspace Split & `tether-core` Extraction
+**Goal:** Refactor the forked Tether repo into a Cargo workspace without breaking existing networking or crypto guarantees.
+- [ ] Convert repo root into a Cargo workspace with `crates/tether-core`, `crates/guard-policy`, `crates/guard-agent`, `crates/guard-helper`, and `crates/guard-server` member skeletons (minimal compilable crates only for future phases).
+- [ ] Move Tether's shared transport, mTLS/crypto handshake, Ed25519 signing/verification primitives, protocol framing, and Windows service bootstrap into `tether-core`.
+- [ ] Define versioned control-plane message enums in `tether-core` covering:
+  - Heartbeats, policy sync, policy ACK, and timed bypass tokens.
+  - `AccountInventory { accounts: Vec<DiscoveredAccount> }` (`windows_sid`, `username`, `display_name`, `is_admin`).
+  - Action commands (`Lock`, `GrantBonus`, `AllowInstalls`, `ToggleHomework`, `ToggleTrustMode`, `ToggleHoliday`, `RequestSnapshot`, `UpdateHardwareControls`).
+  - Kid requests (bonus time, chore claims, blocked app/USB/domain access requests, Flag-to-Parent), telemetry/alert uploads, and signed binary update notifications.
+- [ ] **Acceptance:** `cargo check --workspace` and `cargo test --workspace` pass; existing Tether handshake/crypto unit tests pass intact.
+
+---
+
+## Phase 2: `guard-policy` Schema, Rules Scanner & Offline TOTP
+**Goal:** Build the pure-Rust, platform-independent policy engine, account matcher, keyword scanner, and offline TOTP verifier.
+- [ ] Define versioned JSON policy structs matching `config/policy.example.json`:
+  - Profile matching via `auto_match_usernames: Vec<String>` and server-managed multi-PC `bound_accounts: Vec<BoundAccount>` (`agent_id`, `windows_sid`, `username`, `display_name`, `bound_method`, `last_seen`).
+  - Global safety flags: `exempt_admin_accounts` (default `true`) and `unassigned_standard_account_mode` (`notify_only` | `restrict_until_assigned`).
+  - Weekday vs. weekend budgets, curfews, custom recurrence overrides, **Holiday / School-Break** ranges/toggle, **Rollover Time Bank**, and **Chore-to-Minutes** definitions.
+  - App **Category Buckets** (`AlwaysAllowed`, `Budgeted`, `Blocked`), per-app schedules, and allowlist-only **Homework / Focus Mode**.
+  - Per-profile **Trust Mode**, unapproved browser blocklist, wildcard path / SHA-256 / Authenticode publisher whitelists, USB hardware ID/serial whitelist, DNS service bundles, and hardware mic/webcam controls.
+- [ ] Implement the text safety scanner (`aho-corasick` + optional `regex`) loaded from reloadable `rules.toml`:
+  - Normalization pass (lowercase, strip zero-width Unicode chars, collapse obfuscated punctuation/spaces, leetspeak folding).
+  - Tiered severities (`Low`, `Medium`, `High`, `Critical`) with plain-English slang/emoji glosses and global/per-rule stopwords.
+  - Per-rule alert cooldown/deduplication and **sliding-window escalation scoring** (including late-night microphone bonus score).
+- [ ] Implement RFC 6238 **offline TOTP verification** for parent override codes.
+- [ ] **Acceptance:** Unit tests pass for schedule evaluation, rollover math, Homework Mode, auto-matching (never binding admins), wildcard path matching, obfuscated keyword normalization, escalation scoring, cooldowns, and TOTP validation.
+
+---
+
+## Phase 3: `guard-agent` Core Service, Auto-SID Discovery & Offline SQLite
+**Goal:** Build the resilient `LocalSystem` Windows service with automatic SID reporting, local persistence, session awareness, and rollback safety.
+- [ ] Implement local SQLite storage in `guard-agent` for active policy snapshots, daily usage counters per Windows SID, pending alert queue, and previous-good policy rollback snapshot.
+- [ ] Connect `guard-agent` to `guard-server` via `tether-core` reverse tunnel; enforce cached SQLite policies seamlessly while offline.
+- [ ] Implement **automated local account & SID discovery** (`#[cfg(windows)]`):
+  - Enumerate interactive local accounts via `NetUserEnum`, `LookupAccountNameW`, and `ConvertSidToStringSidW`, cross-checked with active WTS logons (`WTSQuerySessionInformation`) to catch Microsoft Accounts.
+  - Check built-in Administrators group membership (`S-1-5-32-544`) to set `is_admin`.
+  - Send `AccountInventory` on agent connect and whenever a new Windows session logs in; enforce all budgets/rules locally strictly by **SID** once bound.
+- [ ] Implement Windows session & power tracking (`WTS_SESSION_LOCK`, `WTS_SESSION_UNLOCK`, `WTS_CONSOLE_CONNECT`, `WTS_CONSOLE_DISCONNECT`, `PBT_APMSUSPEND`, `PBT_APMRESUMEAUTOMATIC`) so Fast User Switching and sleep never skew timers.
+- [ ] Implement **clock-tamper detection** using monotonic elapsed time (`std::time::Instant`) cross-checked against server UTC.
+- [ ] Implement **60-second dead-man's switch rollback**: require a confirmed server heartbeat ACK within 60 seconds after applying policy/DNS/firewall changes or revert to the previous SQLite policy snapshot.
+- [ ] Implement local authenticated IPC (named pipe with strict ACLs) and mutual watchdog supervision between `guard-agent` and `guard-helper`.
+- [ ] **Acceptance:** Workspace builds and passes unit tests for offline counter persistence, SID account inventory serialization, monotonic clock drift detection, and dead-man's switch rollback state machine.
+
+---
+
+## Phase 4: Embedded Local DNS Proxy (`hickory-server`)
+**Goal:** Make DNS filtering and DNS query logging 100% self-contained inside `guard-agent`.
+- [ ] Embed `hickory-server` (UDP/TCP listener on `127.0.0.1:53`) with encrypted upstream forwarding (DoH/DoT) defaulting to a family-filtered upstream (e.g., `family.adguard-dns.com` or `1.1.1.3`).
+- [ ] Enforce the active Windows SID's DNS policy per query:
+  - Allowlist-only mode when Homework Mode is active.
+  - Per-kid service bundle toggles and custom allow/block lists.
+  - Return NXDOMAIN / sinkhole response for blocked domains and emit a `DomainBlocked` event.
+- [ ] Stream queried domains through the in-memory `guard-policy` `aho-corasick` scanner (logging alerts with active SID and timestamp).
+- [ ] Implement Windows adapter DNS binding (`127.0.0.1`), OS resolver cache flush on SID switch or policy update (WMI `MSFT_DNSClientCache::Clear` with `ipconfig /flushdns` fallback), and **fail-safe DNS restore** (revert adapter to `1.1.1.3` on clean shutdown or unrecoverable proxy crash).
+- [ ] Always exempt `guard-agent`'s own server domain/tunnel and upstream resolver from sinkholing.
+- [ ] **Acceptance:** Integration tests against an ephemeral loopback UDP/TCP port verifying allow, block, Homework allowlist-only mode, `aho-corasick` domain alerting, and fail-safe shutdown behavior.
+
+---
+
+## Phase 5: Process Budgets, Install Blocking, USB Control & Hardware Switches
+**Goal:** Enforce per-app time limits, block unapproved software/browsers/USBs, and manage mic/webcam access.
+- [ ] Implement process inspection (`sysinfo` + Win32 canonical path, SHA-256 hashing, and Authenticode signer verification via `WinVerifyTrust`):
+  - Never rely solely on bare `.exe` filename.
+  - Deduct time for `Budgeted` apps only while foreground unless `count_in_background` is true.
+- [ ] Implement user-space & portable install blocker:
+  - Default-deny executables launching from `C:\Users\*`, `Downloads`, `AppData`, `Temp`, or removable drives unless matched by wildcard path, SHA-256 hash, or valid Authenticode publisher whitelist.
+  - Block unapproved/portable browsers (`opera.exe`, `brave.exe`, `tor.exe`, unmanaged `firefox.exe`, etc.).
+  - Terminate blocked processes, record path + SHA-256, and emit `InstallBlocked` for one-click parent whitelisting.
+- [ ] Implement signed, time-limited **`AllowInstalls` bypass token** verified via `tether-core` Ed25519 keys, automatically re-locking on expiration.
+- [ ] Implement **USB removable storage monitor**: detect newly mounted removable drives, read hardware ID/serial number, deny access/execution for non-whitelisted drives, and emit `UsbBlocked` with serial metadata.
+- [ ] Implement scheduled/on-demand **microphone & webcam kill-switches** (Windows per-user privacy registry capability toggles) plus mic-in-use logging fed into the escalation engine.
+- [ ] **Acceptance:** Unit tests for path/hash/signer policy evaluation, timed bypass expiration, USB whitelist matching, and escalation scoring.
+
+---
+
+## Phase 6: `guard-helper` User-Session Tray App & Scoped Safety Probes
+**Goal:** Build the lightweight user-session companion for warnings, kid workflows, smart idle detection, and scoped safety context.
+- [ ] Implement **smart idle detection**: session counts as active if keyboard/mouse input occurred within `idle_threshold_secs` (`GetLastInputInfo`) OR system audio peak is greater than 0 (`IAudioMeterInformation`) OR a budgeted app is foreground.
+- [ ] Log active foreground window title + owning process (`GetForegroundWindow` / `GetWindowTextW`) periodically and scan via `guard-policy`.
+- [ ] Implement graceful budget/curfew UX:
+  - Toast notifications at 15 min, 5 min, and 1 min remaining.
+  - Enforce `LockWorkStation` on expiry (or reminder-only notification when **Trust Mode** is enabled).
+  - Include an **Offline TOTP Parent Override** unlock dialog validated locally against the shared TOTP secret.
+- [ ] Add a clean **First-Sign-In Transparency Banner** explaining time limits, blocked apps, and safety alerts.
+- [ ] Add kid-side system tray actions:
+  - **Request +30 Min** (with optional reason)
+  - **Request Access** (for recently blocked app, domain, or USB drive)
+  - **Mark Chore Done** (triggers parent approval for Time Bank credit)
+  - **Flag Something Weird** (captures immediate screenshot + optional note straight to parent dashboard)
+- [ ] Implement **scoped Windows UI Automation (UIA) probe**:
+  - Inspect ONLY allowlisted browser/chat processes (`uia_probe.allowlisted_processes`), skipping password fields, with strict execution timeout.
+  - Record `uia_unreadable` when a window/canvas exposes no usable tree instead of assuming clean activity.
+- [ ] Implement **event-triggered single screenshot capture** (compressed WebP/JPEG) fired ONLY on `High`/`Critical` alerts or kid-initiated Flags—never continuous recording, never raw keylogging.
+- [ ] **Acceptance:** Workspace compiles cleanly; tests verify idle state machine, Trust Mode vs. hard-lock behavior, UIA timeout/fallback handling, and TOTP override flow.
+
+---
+
+## Phase 7: Self-Contained `guard-server`, Auto-Binding & Mobile-Ready API
+**Goal:** Build the single-binary server with encrypted storage, automated SID binding, retention, event bus, and API ready for both the web UI and a future Android app.
+- [x] Set up `guard-server` using `axum` + SQLite with **encryption at rest** for sensitive tables and triggered snapshot files (using `TETHERGUARD_MASTER_KEY`) plus an automatic **retention/pruning job**.
+- [x] Implement **automated SID account binding**:
+  - Persist `(agent_id, windows_sid, username, display_name, is_admin)` from `AccountInventory` messages.
+  - Auto-bind non-admin accounts whose username matches a profile's `auto_match_usernames` (case-insensitive) and immediately push updated policy back to that agent.
+  - Track unrecognized non-admin accounts as `unassigned` and expose bind/unbind endpoints.
+- [x] Implement internal event bus (`tokio::sync::broadcast`) persisting every event (`AlertTriggered`, `BudgetExpired`, `BonusRequested`, `ChoreSubmitted`, `InstallBlocked`, `UsbBlocked`, `TamperDetected`, `ClientOffline`, `KidFlagged`, `UnassignedAccountDetected`) to SQLite before broadcasting.
+- [x] Define the `NotificationSink` trait (ready for future `ntfy`, UnifiedPush, or FCM alongside optional adapters).
+- [x] Expose versioned REST + WebSocket API (`/api/v1/*`) for the embedded web UI and future Android app:
+  - Device pairing via revocable crypto tokens / QR payload (`/api/v1/auth/pair`).
+  - Unified action endpoint (`POST /api/v1/kids/{id}/actions`).
+  - **Multi-parent audit log** recording which parent identity executed every override/approval.
+  - One-click **policy/database backup export & import** endpoints.
+- [x] Implement **Ed25519 signed agent update distribution** so `guard-agent` verifies signature before swapping binaries.
+- [x] **Acceptance:** API integration tests covering pairing auth, auto-SID binding (and admin exemption), unified actions, audit logs, encrypted snapshot storage/pruning, backup export/import, and Ed25519 update verification.
+
+---
+
+## Phase 8: Embedded Parent Web UI (`rust-embed`)
+**Goal:** Bake a clean, responsive parent dashboard directly into `guard-server` so zero external frontend hosting is required.
+- [x] Embed static frontend assets in `guard-server` using `rust-embed` (served alongside `/api/v1/*`).
+- [x] Build core views wired to live WebSocket + REST endpoints:
+  - **Overview:** Per-kid cards showing active PC(s), remaining budget + Time Bank, active app, mic/cam status, and instant Lock / +30m / Homework / Install Mode buttons.
+  - **Approval Queue:** One-click Approve/Deny for kid time requests, chore claims, blocked executables (with SHA-256 + path), blocked USB drives (with serial), and blocked domains.
+  - **Safety & Alerts:** Severity-filtered feed with slang/emoji glosses, escalation reasons, triggered/flagged snapshots, and pin/dismiss controls.
+  - **Policies & Rules:** Visual editor for schedules, Holiday overrides, Trust Mode, DNS service toggles, **Unassigned Accounts** 1-click SID binding panel, `rules.toml` hot-reload, multi-parent audit log, and backup/restore.
+  - **Agents:** Online status, discovered accounts per PC, tamper/offline history, and one-click signed agent update trigger.
+- [x] **Acceptance:** `guard-server` runs as a single self-contained binary serving the working UI with zero placeholder handlers or mock data.
+
+---
+
+## Phase 9: Optional External Adapters (Discord, Home Assistant, AdGuard Home)
+**Goal:** Wire optional integrations behind `config.toml` feature toggles so they are 100% opt-in.
+- [x] **Discord Adapter (Optional):** Implement `NotificationSink` for Discord webhooks (formatted embeds by severity, snippet + slang gloss) plus optional interactive Approve/Deny callbacks wired to the unified action handler.
+- [x] **Home Assistant MQTT Adapter (Optional):** Publish MQTT auto-discovery configs and live states per kid (`remaining_minutes`, `time_bank_minutes`, `status`, `active_app`, `lock_switch`, `bonus_30m_button`, `install_mode_switch`, `homework_mode_switch`, `holiday_mode_switch`) and subscribe to command topics.
+- [x] **AdGuard Home LAN Sync Adapter (Optional):** Optional API client to mirror per-kid service/domain blocks to an external AdGuard Home instance for non-Windows LAN devices.
+- [x] **Acceptance:** Unit/mock tests confirm each adapter formats payloads cleanly when enabled and `guard-server` runs cleanly when all three are disabled.
+
+---
+
+## Phase 10: One-Shot Windows Lockdown Script & Deployment Checklist
+**Goal:** Close OS-level bypasses on target Windows machines cleanly and reproducibly.
+- [x] Write `scripts/windows-lockdown.ps1` (idempotent, runs as `SYSTEM`, includes `-WhatIf` and `-Revert`):
+  - Verify kid accounts are Standard Users and disable the built-in Windows Guest account.
+  - Set `ConsentPromptBehaviorUser = 1` (UAC credential prompt for standard users).
+  - Set `DisableMSI = 1` for non-admin installs and disable Microsoft Store app installs.
+  - Apply browser policies: `DownloadRestrictions` plus DoH lockdown for Chrome (`DnsOverHttpsMode = off`), Edge (`DnsOverHttpsMode = off`), and Firefox (`DNSOverHTTPS\Enabled = 0`, `Locked = 1`).
+  - Add Windows Firewall outbound block rules for UDP/TCP ports `53` and `853` for all processes except `guard-agent.exe`.
+- [x] Write `DEPLOYMENT.md` covering BIOS/UEFI password + disabling USB boot, generating Ed25519/mTLS/TOTP keys, installing `guard-agent` service, verifying auto-SID binding, and testing offline TOTP unlock.
+- [x] **Acceptance:** Script passes PowerShell syntax validation (`PSParser`), supports `-WhatIf` / `-Revert`, and leaves `guard-agent.exe` network access intact.

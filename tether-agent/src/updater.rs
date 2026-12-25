@@ -1,4 +1,4 @@
-use tether_common::{
+use tether_core::{
     extract_and_verify_config, sha256_hex, StampedClientConfig, FILE_FLAG_CANCEL, FILE_FLAG_DATA,
     FILE_FLAG_EOF,
 };
@@ -300,7 +300,7 @@ pub fn cleanup_old_binary(old_path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tether_common::DesktopCodec;
+    use tether_core::DesktopCodec;
 
     #[test]
     fn rejects_mismatched_sha256_and_size() {

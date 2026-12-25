@@ -1,6 +1,6 @@
 use crate::crypto::{set_private_dir_permissions, set_private_file_permissions};
 use ring::rand::{SecureRandom, SystemRandom};
-use tether_common::ScriptShell;
+use tether_core::ScriptShell;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};

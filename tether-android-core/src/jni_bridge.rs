@@ -4,7 +4,7 @@ use crate::{AndroidAgentHandle, AndroidHostCallbacks};
 use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jstring, JNI_FALSE, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
-use tether_common::SystemTelemetry;
+use tether_core::SystemTelemetry;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -187,7 +187,7 @@ pub extern "system" fn Java_com_tether_agent_NativeBridge_nativeVerifyProfile(
             return env.new_string(err).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut());
         }
     };
-    let out = match tether_common::verify_profile_input(&raw) {
+    let out = match tether_core::verify_profile_input(&raw) {
         Ok(cfg) => serde_json::json!({
             "ok": true,
             "device_name": cfg.device_name,

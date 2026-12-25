@@ -1,0 +1,1850 @@
+(function () {
+  "use strict";
+
+  const PAGE_META = {
+    overview: {
+      title: "Overview",
+      subtitle: "Live family status, active PCs, screen-time budgets, and instant controls",
+    },
+    approvals: {
+      title: "Approval Queue",
+      subtitle: "Approve or deny time requests, chore claims, blocked executables, USB drives, and domains",
+    },
+    alerts: {
+      title: "Safety & Alerts",
+      subtitle: "Severity-filtered safety events with slang glosses, escalation reasons, and encrypted snapshots",
+    },
+    policy: {
+      title: "Policies & Rules",
+      subtitle: "Visual schedule & DNS editor, 1-click SID binding, rules hot-reload, audit log, and backup/restore",
+    },
+    agents: {
+      title: "Agents",
+      subtitle: "Online agent fleet, discovered accounts per PC, tamper/offline history, and signed updates",
+    },
+  };
+
+  const state = {
+    parent: null,
+    activeTab: "overview",
+    overview: null,
+    approvals: [],
+    approvalFilter: "all",
+    alerts: [],
+    snapshots: [],
+    severityFilter: "all",
+    kindFilter: "all",
+    unackedOnly: false,
+    policy: null,
+    selectedProfileId: null,
+    rulesToml: "",
+    accounts: [],
+    machinesData: null,
+    updatesData: null,
+    sessions: [],
+    ws: null,
+    wsRetryTimer: null,
+    wsRetryDelayMs: 1000,
+    wsClosedByLogout: false,
+  };
+
+  function $(id) {
+    return document.getElementById(id);
+  }
+
+  function el(tag, attrs, text) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      Object.keys(attrs).forEach((k) => {
+        if (k === "className") node.className = attrs[k];
+        else if (k === "disabled") node.disabled = Boolean(attrs[k]);
+        else if (k === "checked") node.checked = Boolean(attrs[k]);
+        else if (k === "value") node.value = attrs[k];
+        else node.setAttribute(k, attrs[k]);
+      });
+    }
+    if (text !== undefined && text !== null) {
+      node.textContent = String(text);
+    }
+    return node;
+  }
+
+  function showToast(msg) {
+    const box = $("toast");
+    box.textContent = msg;
+    box.classList.remove("hidden");
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => box.classList.add("hidden"), 4000);
+  }
+
+  function formatEpoch(sec) {
+    if (!sec) return "—";
+    try {
+      return new Date(sec * 1000).toLocaleString();
+    } catch (_) {
+      return String(sec);
+    }
+  }
+
+  function formatBytes(bytes) {
+    if (!bytes && bytes !== 0) return "—";
+    if (bytes < 1024) return bytes + " B";
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+    return (bytes / (1024 * 1024)).toFixed(2) + " MB";
+  }
+
+  function renderSvgSafe(container, svgMarkup) {
+    container.textContent = "";
+    if (!svgMarkup) return;
+    try {
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(svgMarkup, "image/svg+xml");
+      const svg = doc.documentElement;
+      if (svg && svg.nodeName.toLowerCase() === "svg") {
+        container.appendChild(document.importNode(svg, true));
+      }
+    } catch (_) {
+      container.textContent = "QR render unavailable";
+    }
+  }
+
+  async function apiFetch(path, options) {
+    const opts = Object.assign({ credentials: "same-origin", headers: {} }, options || {});
+    opts.headers = Object.assign(
+      { "X-Requested-With": "TetherGuard" },
+      opts.body ? { "Content-Type": "application/json" } : {},
+      opts.headers
+    );
+    const resp = await fetch(path, opts);
+    if (!resp.ok) {
+      let errMsg = "HTTP " + resp.status;
+      try {
+        const j = await resp.json();
+        if (j && j.error) errMsg = j.error;
+      } catch (_) {}
+      const err = new Error(errMsg);
+      err.status = resp.status;
+      throw err;
+    }
+    const ct = resp.headers.get("content-type") || "";
+    if (ct.includes("application/json")) {
+      return resp.json();
+    }
+    return resp;
+  }
+
+  function setNavBadge(id, count) {
+    const b = $(id);
+    if (!b) return;
+    if (count > 0) {
+      b.textContent = String(count);
+      b.classList.remove("hidden");
+    } else {
+      b.classList.add("hidden");
+    }
+  }
+
+  function switchTab(tabName) {
+    state.activeTab = tabName;
+    document.querySelectorAll(".nav-item").forEach((btn) => {
+      const active = btn.dataset.tab === tabName;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    document.querySelectorAll(".tab-panel").forEach((panel) => {
+      panel.classList.toggle("active", panel.id === "tab-" + tabName);
+    });
+    const meta = PAGE_META[tabName] || { title: tabName, subtitle: "" };
+    $("page-title").textContent = meta.title;
+    $("page-subtitle").textContent = meta.subtitle;
+
+    if (tabName === "overview") loadOverview().catch(reportErr);
+    if (tabName === "approvals") loadApprovals().catch(reportErr);
+    if (tabName === "alerts") loadAlertsAndSnapshots().catch(reportErr);
+    if (tabName === "policy") loadPolicyTab().catch(reportErr);
+    if (tabName === "agents") loadAgentsTab().catch(reportErr);
+  }
+
+  function reportErr(err) {
+    showToast("Error: " + (err && err.message ? err.message : String(err)));
+  }
+
+  // -------------------------------------------------------------------------
+  // Auth Gate & Live WebSocket Transport
+  // -------------------------------------------------------------------------
+
+  function showAuthGate(setupRequired) {
+    closeWebSocket(true);
+    $("app-shell").classList.add("hidden");
+    $("auth-gate").classList.remove("hidden");
+    $("setup-mfa-result").classList.add("hidden");
+    $("setup-form").classList.toggle("hidden", !setupRequired);
+    $("login-form").classList.toggle("hidden", setupRequired);
+  }
+
+  async function enterDashboard() {
+    $("auth-gate").classList.add("hidden");
+    $("app-shell").classList.remove("hidden");
+    const me = await apiFetch("/api/v1/auth/me");
+    state.parent = me;
+    $("current-parent-label").textContent = me.display_name + " (" + me.id + ")";
+    state.wsClosedByLogout = false;
+    await refreshAll();
+    connectWebSocket();
+  }
+
+  function closeWebSocket(byLogout) {
+    state.wsClosedByLogout = Boolean(byLogout);
+    if (state.wsRetryTimer) {
+      clearTimeout(state.wsRetryTimer);
+      state.wsRetryTimer = null;
+    }
+    if (state.ws) {
+      try {
+        state.ws.close();
+      } catch (_) {}
+      state.ws = null;
+    }
+  }
+
+  function connectWebSocket() {
+    closeWebSocket(false);
+    const pill = $("live-status");
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = proto + "//" + window.location.host + "/api/v1/ws";
+    let ws;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch (_) {
+      pill.textContent = "Offline";
+      pill.classList.remove("online");
+      pill.classList.add("offline");
+      return;
+    }
+    state.ws = ws;
+
+    ws.onopen = function () {
+      state.wsRetryDelayMs = 1000;
+      pill.textContent = "Live Connected";
+      pill.classList.remove("offline");
+      pill.classList.add("online");
+    };
+
+    ws.onmessage = function (ev) {
+      try {
+        const data = JSON.parse(ev.data);
+        handleServerEvent(data);
+      } catch (_) {}
+    };
+
+    ws.onclose = function () {
+      pill.textContent = state.wsClosedByLogout ? "Signed Out" : "Reconnecting...";
+      pill.classList.remove("online");
+      pill.classList.add("offline");
+      if (!state.wsClosedByLogout) {
+        const delay = state.wsRetryDelayMs;
+        state.wsRetryDelayMs = Math.min(state.wsRetryDelayMs * 2, 15000);
+        state.wsRetryTimer = setTimeout(connectWebSocket, delay);
+      }
+    };
+
+    ws.onerror = function () {
+      pill.textContent = "Reconnecting...";
+      pill.classList.remove("online");
+      pill.classList.add("offline");
+    };
+  }
+
+  function handleServerEvent(ev) {
+    if (!ev || !ev.type) return;
+    if (ev.type === "alert_raised") {
+      showToast("[" + ev.severity + "] " + ev.event_kind + ": " + ev.summary);
+      loadOverview().catch(() => {});
+      loadApprovals().catch(() => {});
+      loadAlertsAndSnapshots().catch(() => {});
+      if (ev.event_kind === "TamperDetected" || ev.event_kind === "ClientOffline") {
+        loadAgentsTab().catch(() => {});
+      }
+    } else if (ev.type === "kid_telemetry_updated") {
+      loadOverview().catch(() => {});
+    } else if (ev.type === "approval_resolved") {
+      loadOverview().catch(() => {});
+      loadApprovals().catch(() => {});
+      loadAlertsAndSnapshots().catch(() => {});
+      loadAudit().catch(() => {});
+    } else if (ev.type === "snapshot_stored") {
+      loadAlertsAndSnapshots().catch(() => {});
+      loadOverview().catch(() => {});
+    } else if (ev.type === "machine_status_changed") {
+      loadOverview().catch(() => {});
+      loadAgentsTab().catch(() => {});
+    } else if (ev.type === "policy_updated") {
+      loadOverview().catch(() => {});
+      loadPolicyAndRules().catch(() => {});
+    } else if (ev.type === "rules_updated") {
+      loadPolicyAndRules().catch(() => {});
+    } else if (ev.type === "account_discovered") {
+      loadOverview().catch(() => {});
+      loadAccounts().catch(() => {});
+      loadAgentsTab().catch(() => {});
+    } else if (ev.type === "audit_entry_added") {
+      loadAudit().catch(() => {});
+    }
+  }
+
+  async function refreshAll() {
+    await Promise.all([
+      loadOverview(),
+      loadApprovals(),
+      loadAlertsAndSnapshots(),
+      loadPolicyTab(),
+      loadAgentsTab(),
+    ]);
+  }
+
+  // -------------------------------------------------------------------------
+  // VIEW 1: OVERVIEW
+  // -------------------------------------------------------------------------
+
+  async function loadOverview() {
+    const data = await apiFetch("/api/v1/overview");
+    state.overview = data;
+
+    const onlineCount = (data.machines || []).filter((m) => m.online).length;
+    $("policy-rev-badge").textContent = "rev: " + (data.policy_revision_id || "—");
+    $("kpi-machines").textContent = onlineCount + " / " + (data.machines || []).length;
+    $("kpi-profiles").textContent = String((data.profiles || []).length);
+    $("kpi-approvals").textContent = String(data.pending_approvals_count || 0);
+    $("kpi-alerts").textContent = String(data.unacked_alerts_count || 0);
+    $("kpi-unassigned").textContent = String(data.unassigned_accounts_count || 0);
+    $("kpi-audit").textContent = data.audit_chain_valid ? "Verified" : "TAMPERED";
+
+    setNavBadge("nav-approvals-badge", data.pending_approvals_count || 0);
+    setNavBadge("nav-alerts-badge", data.unacked_alerts_count || 0);
+    setNavBadge("nav-unassigned-badge", data.unassigned_accounts_count || 0);
+
+    renderKidsGrid(data);
+  }
+
+  function renderKidsGrid(data) {
+    const grid = $("kids-grid");
+    grid.textContent = "";
+    const profiles = data.profiles || [];
+    const liveByProfile = data.kid_live_status || {};
+
+    if (profiles.length === 0) {
+      grid.appendChild(el("div", { className: "muted" }, "No kid profiles configured in policy.json yet."));
+      return;
+    }
+
+    profiles.forEach((p) => {
+      const live = liveByProfile[p.profile_id] || {};
+      const isOnline = Boolean(live.online);
+      const card = el("div", { className: "kid-card" + (isOnline ? " online" : "") });
+
+      // Header row: name + badges
+      const head = el("div", { className: "row-between" });
+      const titleWrap = el("div", { className: "inline-cluster" });
+      titleWrap.appendChild(el("strong", null, p.display_name));
+      titleWrap.appendChild(el("span", { className: "muted" }, "(" + p.profile_id + ")"));
+      head.appendChild(titleWrap);
+
+      const badgeRow = el("div", { className: "inline-cluster" });
+      badgeRow.appendChild(
+        el("span", { className: "status-pill " + (isOnline ? "online" : "offline") }, isOnline ? "Active" : "Offline")
+      );
+      if (live.is_locked) {
+        badgeRow.appendChild(el("span", { className: "badge sev-critical" }, "Locked"));
+      }
+      if (p.trust_mode) {
+        badgeRow.appendChild(el("span", { className: "badge purple" }, "Trust Mode"));
+      }
+      if (p.holiday_override_active) {
+        badgeRow.appendChild(el("span", { className: "badge info" }, "Holiday"));
+      }
+      if (live.homework_mode_active || (p.homework_mode && p.homework_mode.enabled_manual)) {
+        badgeRow.appendChild(el("span", { className: "badge warn" }, "Homework"));
+      }
+      head.appendChild(badgeRow);
+      card.appendChild(head);
+
+      // Metrics grid
+      const metrics = el("div", { className: "kid-metrics" });
+
+      const activePcs = Array.isArray(live.active_pcs) ? live.active_pcs : [];
+      const boundPcs = Array.isArray(live.bound_pcs) ? live.bound_pcs : [];
+      const pcText =
+        activePcs.length > 0
+          ? activePcs.join(", ")
+          : boundPcs.length > 0
+          ? "Offline (Bound: " + boundPcs.join(", ") + ")"
+          : "No bound PC yet";
+      const cPc = el("div", { className: "metric-cell" });
+      cPc.appendChild(el("span", { className: "metric-label" }, "Active PC(s)"));
+      cPc.appendChild(el("span", { className: "metric-val" }, pcText));
+      metrics.appendChild(cPc);
+
+      const bankCfg = (p.budgets && p.budgets.time_bank) || {};
+      let budgetText;
+      if (live.remaining_minutes !== null && live.remaining_minutes !== undefined) {
+        const bankVal = live.time_bank_minutes !== null && live.time_bank_minutes !== undefined ? live.time_bank_minutes : 0;
+        budgetText = live.remaining_minutes + "m left · Bank " + bankVal + "m";
+      } else {
+        budgetText =
+          "WD " +
+          (p.budgets ? p.budgets.weekday_minutes : 0) +
+          "m / WE " +
+          (p.budgets ? p.budgets.weekend_minutes : 0) +
+          "m" +
+          (bankCfg.enabled ? " · Bank max " + bankCfg.max_bank_minutes + "m" : "");
+      }
+      const cBudget = el("div", { className: "metric-cell" });
+      cBudget.appendChild(el("span", { className: "metric-label" }, "Remaining Budget + Time Bank"));
+      cBudget.appendChild(el("span", { className: "metric-val" }, budgetText));
+      metrics.appendChild(cBudget);
+
+      const cApp = el("div", { className: "metric-cell" });
+      cApp.appendChild(el("span", { className: "metric-label" }, "Active App"));
+      cApp.appendChild(el("span", { className: "metric-val" }, live.active_app || (isOnline ? "Desktop / Idle" : "—")));
+      metrics.appendChild(cApp);
+
+      const hw = p.hardware_controls || {};
+      const micText = live.mic_active
+        ? "Mic: Active"
+        : live.curfew_active && hw.mic_curfew_disable
+        ? "Mic: Curfew Off"
+        : "Mic: Idle";
+      const camText = live.cam_active
+        ? "Cam: Active"
+        : live.curfew_active && hw.webcam_curfew_disable
+        ? "Cam: Curfew Off"
+        : "Cam: Idle";
+      const cHw = el("div", { className: "metric-cell" });
+      cHw.appendChild(el("span", { className: "metric-label" }, "Mic / Cam Status"));
+      cHw.appendChild(el("span", { className: "metric-val" }, micText + " · " + camText));
+      metrics.appendChild(cHw);
+
+      card.appendChild(metrics);
+
+      // Instant Actions Bar (all routed via unified POST /api/v1/kids/{id}/actions)
+      const actions = el("div", { className: "kid-actions" });
+
+      const btnLock = el("button", { type: "button", className: "btn btn-danger btn-sm" }, "Lock");
+      btnLock.onclick = () =>
+        runKidAction(p.profile_id, { action: "lock", reason: "Parent instant lock from Web UI" });
+      actions.appendChild(btnLock);
+
+      const btnBonus = el("button", { type: "button", className: "btn btn-success btn-sm" }, "+30m");
+      btnBonus.onclick = () => runKidAction(p.profile_id, { action: "grant_bonus", minutes: 30 });
+      actions.appendChild(btnBonus);
+
+      const nextHw = !(p.homework_mode && p.homework_mode.enabled_manual);
+      const btnHw = el(
+        "button",
+        { type: "button", className: "btn " + (nextHw ? "btn-primary" : "btn-warn") + " btn-sm" },
+        nextHw ? "Homework: ON" : "Homework: OFF"
+      );
+      btnHw.onclick = () => runKidAction(p.profile_id, { action: "toggle_homework", enabled: nextHw });
+      actions.appendChild(btnHw);
+
+      const btnInstall = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, "Install Mode");
+      const defaultMachine = activePcs[0] || boundPcs[0] || ((data.machines && data.machines[0] && data.machines[0].machine_id) || "");
+      btnInstall.onclick = () => openInstallModal(p.profile_id, p.display_name, defaultMachine);
+      actions.appendChild(btnInstall);
+
+      const nextHoliday = !p.holiday_override_active;
+      const btnHol = el(
+        "button",
+        { type: "button", className: "btn btn-ghost btn-sm" },
+        nextHoliday ? "Holiday: ON" : "Holiday: OFF"
+      );
+      btnHol.onclick = () => runKidAction(p.profile_id, { action: "toggle_holiday", enabled: nextHoliday });
+      actions.appendChild(btnHol);
+
+      const nextTrust = !p.trust_mode;
+      const btnTrust = el(
+        "button",
+        { type: "button", className: "btn btn-ghost btn-sm" },
+        nextTrust ? "Trust: ON" : "Trust: OFF"
+      );
+      btnTrust.onclick = () => runKidAction(p.profile_id, { action: "toggle_trust_mode", enabled: nextTrust });
+      actions.appendChild(btnTrust);
+
+      card.appendChild(actions);
+      grid.appendChild(card);
+    });
+  }
+
+  async function runKidAction(profileId, body) {
+    try {
+      const res = await apiFetch("/api/v1/kids/" + encodeURIComponent(profileId) + "/actions", {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      const count = Array.isArray(res.delivered_machines) ? res.delivered_machines.length : 0;
+      showToast("Action '" + body.action + "' applied to " + profileId + " (" + count + " online PC)");
+      await Promise.all([loadOverview(), loadPolicyAndRules(), loadAudit()]);
+    } catch (err) {
+      reportErr(err);
+    }
+  }
+
+  function openInstallModal(profileId, displayName, defaultMachine) {
+    $("allow-profile").value = profileId;
+    $("allow-profile-label").textContent = "Issuing signed Ed25519 AllowInstalls token for " + displayName + " (" + profileId + ")";
+    $("allow-machine").value = defaultMachine || "";
+    $("allow-sha256").value = "";
+    $("allow-token-output").classList.add("hidden");
+    $("allow-token-output").textContent = "";
+    $("install-modal").classList.remove("hidden");
+  }
+
+  // -------------------------------------------------------------------------
+  // VIEW 2: APPROVAL QUEUE
+  // -------------------------------------------------------------------------
+
+  async function loadApprovals() {
+    const data = await apiFetch("/api/v1/approvals?limit=150");
+    state.approvals = data.approvals || [];
+    setNavBadge("nav-approvals-badge", state.approvals.length);
+    $("kpi-approvals").textContent = String(state.approvals.length);
+    renderApprovals();
+  }
+
+  function approvalKindLabel(kind) {
+    switch (kind) {
+      case "BonusRequested":
+        return "Kid Time Request";
+      case "ChoreSubmitted":
+        return "Chore Claim";
+      case "InstallBlocked":
+        return "Blocked Executable";
+      case "UsbBlocked":
+        return "Blocked USB Drive";
+      case "DnsBlocked":
+        return "Blocked Domain";
+      default:
+        return kind;
+    }
+  }
+
+  function renderApprovals() {
+    const list = $("approvals-list");
+    list.textContent = "";
+    const filtered = state.approvals.filter((item) => {
+      return state.approvalFilter === "all" || item.event_kind === state.approvalFilter;
+    });
+
+    if (filtered.length === 0) {
+      list.appendChild(
+        el("div", { className: "muted" }, "No pending approval requests in this category.")
+      );
+      return;
+    }
+
+    filtered.forEach((item) => {
+      const card = el("div", { className: "approval-card" });
+
+      const head = el("div", { className: "row-between" });
+      const left = el("div", { className: "inline-cluster" });
+      left.appendChild(el("span", { className: "badge info" }, approvalKindLabel(item.event_kind)));
+      left.appendChild(el("strong", null, item.profile_id || "Unassigned"));
+      left.appendChild(el("span", { className: "muted" }, "on " + item.machine_id));
+      head.appendChild(left);
+      head.appendChild(el("span", { className: "muted" }, formatEpoch(item.created_at)));
+      card.appendChild(head);
+
+      // Kind-specific metadata
+      const details = el("div", { className: "stack" });
+      let minsInput = null;
+      let permCheck = null;
+
+      if (item.event_kind === "BonusRequested") {
+        details.appendChild(
+          el("div", null, "Reason: " + (item.reason || "Kid requested extra screen time"))
+        );
+        const row = el("label", { className: "inline-cluster" });
+        row.appendChild(el("span", { className: "muted" }, "Minutes to grant:"));
+        minsInput = el("input", {
+          type: "number",
+          min: "1",
+          max: "480",
+          value: String(item.requested_minutes || 30),
+        });
+        row.appendChild(minsInput);
+        details.appendChild(row);
+      } else if (item.event_kind === "ChoreSubmitted") {
+        details.appendChild(
+          el(
+            "div",
+            null,
+            "Chore: " + (item.chore_label || item.chore_id || "Completed chore") + " (ID: " + (item.chore_id || "—") + ")"
+          )
+        );
+        const row = el("label", { className: "inline-cluster" });
+        row.appendChild(el("span", { className: "muted" }, "Reward minutes:"));
+        minsInput = el("input", {
+          type: "number",
+          min: "1",
+          max: "480",
+          value: String(item.reward_minutes || 20),
+        });
+        row.appendChild(minsInput);
+        details.appendChild(row);
+      } else if (item.event_kind === "InstallBlocked") {
+        details.appendChild(el("div", { className: "mono-inline" }, "Path: " + (item.exe_path || "Unknown")));
+        details.appendChild(el("div", { className: "mono-inline muted" }, "SHA-256: " + (item.sha256 || "Unavailable")));
+        if (item.reason) details.appendChild(el("div", { className: "muted" }, "Reason: " + item.reason));
+        const permLabel = el("label", { className: "checkbox-row compact" });
+        permCheck = el("input", { type: "checkbox" });
+        permLabel.appendChild(permCheck);
+        permLabel.appendChild(el("span", null, "Also add SHA-256 / path to permanent profile install whitelist"));
+        details.appendChild(permLabel);
+      } else if (item.event_kind === "UsbBlocked") {
+        details.appendChild(el("div", null, "Drive: " + (item.usb_label || "USB Storage Device")));
+        details.appendChild(el("div", { className: "mono-inline muted" }, "Hardware ID: " + (item.usb_hardware_id || "—")));
+        details.appendChild(el("div", { className: "mono-inline" }, "Serial Number: " + (item.usb_serial || "—")));
+      } else if (item.event_kind === "DnsBlocked") {
+        details.appendChild(el("div", { className: "mono-inline" }, "Domain: " + (item.domain || "—")));
+        if (item.reason) details.appendChild(el("div", { className: "muted" }, "Rule / Reason: " + item.reason));
+      }
+      card.appendChild(details);
+
+      const actionRow = el("div", { className: "kid-actions" });
+      const approveLabel =
+        item.event_kind === "InstallBlocked"
+          ? "Approve (30m Allow)"
+          : item.event_kind === "UsbBlocked"
+          ? "Approve & Whitelist USB"
+          : item.event_kind === "DnsBlocked"
+          ? "Approve & Allow Domain"
+          : "Approve";
+      const btnApprove = el("button", { type: "button", className: "btn btn-success btn-sm" }, approveLabel);
+      btnApprove.onclick = () =>
+        resolveApproval(item.id, {
+          decision: "approve",
+          minutes: minsInput ? Number(minsInput.value) || undefined : undefined,
+          permanent_whitelist: permCheck ? permCheck.checked : false,
+        });
+
+      const btnDeny = el("button", { type: "button", className: "btn btn-danger btn-sm" }, "Deny");
+      btnDeny.onclick = () => resolveApproval(item.id, { decision: "deny" });
+
+      actionRow.appendChild(btnApprove);
+      actionRow.appendChild(btnDeny);
+      card.appendChild(actionRow);
+      list.appendChild(card);
+    });
+  }
+
+  async function resolveApproval(id, payload) {
+    try {
+      const res = await apiFetch("/api/v1/approvals/" + encodeURIComponent(id) + "/resolve", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      showToast(
+        (res.decision === "approve" ? "Approved " : "Denied ") + res.event_kind + " (#" + id + ")"
+      );
+      await Promise.all([loadApprovals(), loadOverview(), loadPolicyAndRules(), loadAlertsAndSnapshots(), loadAudit()]);
+    } catch (err) {
+      reportErr(err);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // VIEW 3: SAFETY & ALERTS + ENCRYPTED SNAPSHOTS
+  // -------------------------------------------------------------------------
+
+  async function loadAlertsAndSnapshots() {
+    const [alertsData, snapsData] = await Promise.all([
+      apiFetch("/api/v1/alerts?limit=200"),
+      apiFetch("/api/v1/snapshots"),
+    ]);
+    state.alerts = alertsData.alerts || [];
+    state.snapshots = snapsData.snapshots || [];
+    renderAlerts();
+    renderSnapshots();
+    renderTamperHistory();
+  }
+
+  function renderAlerts() {
+    const list = $("alerts-list");
+    list.textContent = "";
+
+    const snapById = {};
+    state.snapshots.forEach((s) => {
+      snapById[s.alert_id] = s;
+    });
+
+    const filtered = state.alerts.filter((a) => {
+      if (state.severityFilter !== "all" && String(a.severity).toLowerCase() !== state.severityFilter) {
+        return false;
+      }
+      if (state.kindFilter !== "all" && a.event_kind !== state.kindFilter) {
+        return false;
+      }
+      if (state.unackedOnly && a.acknowledged) {
+        return false;
+      }
+      return true;
+    });
+
+    if (filtered.length === 0) {
+      list.appendChild(el("div", { className: "muted" }, "No alerts match the current filters."));
+      return;
+    }
+
+    filtered.forEach((a) => {
+      const p = a.payload_json || {};
+      const card = el("div", { className: "alert-card" + (a.acknowledged ? " acked" : "") });
+
+      const head = el("div", { className: "row-between" });
+      const left = el("div", { className: "inline-cluster" });
+      left.appendChild(el("span", { className: "badge sev-" + String(a.severity).toLowerCase() }, a.severity));
+      left.appendChild(el("span", { className: "badge" }, a.event_kind));
+      if (a.rule_id) left.appendChild(el("span", { className: "badge info" }, a.rule_id));
+      left.appendChild(el("strong", null, a.profile_id || "System"));
+      left.appendChild(el("span", { className: "muted" }, "on " + a.machine_id));
+      head.appendChild(left);
+      head.appendChild(el("span", { className: "muted" }, "#" + a.id + " · " + formatEpoch(a.created_at)));
+      card.appendChild(head);
+
+      const summary =
+        p.summary ||
+        p.reason ||
+        p.message ||
+        (p.matched_term ? "Matched term: \"" + p.matched_term + "\" (" + (p.category || "rule") + ")" : null) ||
+        (p.domain ? "Domain: " + p.domain : null) ||
+        (p.exe_path ? "Executable: " + p.exe_path : null) ||
+        JSON.stringify(p);
+      card.appendChild(el("div", null, summary));
+
+      if (p.gloss) {
+        card.appendChild(
+          el("div", { className: "gloss-callout" }, "Slang / Emoji Gloss: " + p.gloss)
+        );
+      }
+
+      if (p.escalated) {
+        const baseSev = p.base_severity || "Low";
+        const effSev = p.effective_severity || a.severity;
+        const scorePart = p.window_score !== undefined ? " (sliding-window score: " + p.window_score + ")" : "";
+        card.appendChild(
+          el(
+            "div",
+            { className: "escalation-callout" },
+            "Escalated: " + baseSev + " -> " + effSev + scorePart
+          )
+        );
+      }
+
+      const foot = el("div", { className: "row-between" });
+      const actRow = el("div", { className: "kid-actions" });
+
+      if (a.alert_id && snapById[a.alert_id]) {
+        const viewSnapBtn = el("button", { type: "button", className: "btn btn-primary btn-sm" }, "View Triggered Snapshot");
+        viewSnapBtn.onclick = () => openSnapshotLightbox(snapById[a.alert_id]);
+        actRow.appendChild(viewSnapBtn);
+      }
+
+      if (!a.acknowledged) {
+        const ackBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, "Dismiss / Acknowledge");
+        ackBtn.onclick = async () => {
+          try {
+            await apiFetch("/api/v1/alerts/" + a.id + "/ack", { method: "POST" });
+            showToast("Alert #" + a.id + " dismissed");
+            await Promise.all([loadAlertsAndSnapshots(), loadOverview()]);
+          } catch (err) {
+            reportErr(err);
+          }
+        };
+        actRow.appendChild(ackBtn);
+      } else {
+        actRow.appendChild(el("span", { className: "muted" }, "Handled: " + (a.acked_by || "parent")));
+      }
+
+      foot.appendChild(actRow);
+      card.appendChild(foot);
+      list.appendChild(card);
+    });
+  }
+
+  function openSnapshotLightbox(s) {
+    $("lightbox-title").textContent = s.rule_id + " · " + s.machine_id + " (" + s.alert_id + ")";
+    $("lightbox-img").src = "/api/v1/snapshots/" + encodeURIComponent(s.alert_id) + "/image";
+    $("lightbox").classList.remove("hidden");
+  }
+
+  function renderSnapshots() {
+    const grid = $("snapshots-grid");
+    grid.textContent = "";
+    if (state.snapshots.length === 0) {
+      grid.appendChild(el("div", { className: "muted" }, "No encrypted snapshots stored."));
+      return;
+    }
+
+    state.snapshots.forEach((s) => {
+      const card = el("div", { className: "snap-card" });
+
+      const head = el("div", { className: "row-between" });
+      head.appendChild(el("strong", null, s.rule_id));
+      head.appendChild(
+        el("span", { className: "badge " + (s.pinned ? "info" : "") }, s.pinned ? "Pinned" : "Auto-Prune")
+      );
+      card.appendChild(head);
+
+      card.appendChild(
+        el(
+          "div",
+          { className: "muted" },
+          s.machine_id + (s.profile_id ? " · " + s.profile_id : "") + " · " + s.width + "x" + s.height
+        )
+      );
+      card.appendChild(el("div", { className: "muted" }, formatEpoch(s.created_at)));
+
+      const row = el("div", { className: "kid-actions" });
+      const viewBtn = el("button", { type: "button", className: "btn btn-primary btn-sm" }, "View Decrypted");
+      viewBtn.onclick = () => openSnapshotLightbox(s);
+      row.appendChild(viewBtn);
+
+      const pinBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, s.pinned ? "Unpin" : "Pin");
+      pinBtn.onclick = async () => {
+        try {
+          await apiFetch("/api/v1/snapshots/" + encodeURIComponent(s.alert_id) + "/pin", {
+            method: "POST",
+            body: JSON.stringify({ pinned: !s.pinned }),
+          });
+          showToast(s.pinned ? "Snapshot unpinned" : "Snapshot pinned (protected from retention pruner)");
+          await loadAlertsAndSnapshots();
+        } catch (err) {
+          reportErr(err);
+        }
+      };
+      row.appendChild(pinBtn);
+
+      const dismissBtn = el(
+        "button",
+        { type: "button", className: "btn btn-danger btn-sm", disabled: s.pinned },
+        "Dismiss"
+      );
+      dismissBtn.onclick = async () => {
+        try {
+          await apiFetch("/api/v1/snapshots/" + encodeURIComponent(s.alert_id), { method: "DELETE" });
+          showToast("Snapshot dismissed & encrypted file deleted");
+          await Promise.all([loadAlertsAndSnapshots(), loadOverview(), loadAudit()]);
+        } catch (err) {
+          reportErr(err);
+        }
+      };
+      row.appendChild(dismissBtn);
+
+      card.appendChild(row);
+      grid.appendChild(card);
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // VIEW 4: POLICIES & RULES + UNASSIGNED ACCOUNTS + BACKUP + AUDIT + PAIRING
+  // -------------------------------------------------------------------------
+
+  async function loadPolicyTab() {
+    await Promise.all([
+      loadPolicyAndRules(),
+      loadAccounts(),
+      loadAudit(),
+      loadOfflineTotp(),
+      loadSessions(),
+    ]);
+  }
+
+  async function loadPolicyAndRules() {
+    const [pData, rData] = await Promise.all([
+      apiFetch("/api/v1/policy"),
+      apiFetch("/api/v1/rules"),
+    ]);
+    state.policy = pData.policy;
+    state.rulesToml = rData.rules_toml;
+    $("policy-editor").value = JSON.stringify(pData.policy, null, 2);
+    $("rules-editor").value = rData.rules_toml;
+    $("rules-count-badge").textContent = String(rData.rule_count || 0) + " rules";
+
+    populateProfileSelector();
+    renderVisualPolicyForSelectedProfile();
+  }
+
+  function populateProfileSelector() {
+    const sel = $("policy-profile-select");
+    sel.textContent = "";
+    const profiles = (state.policy && state.policy.profiles) || [];
+    if (profiles.length === 0) {
+      state.selectedProfileId = null;
+      return;
+    }
+    if (!state.selectedProfileId || !profiles.some((p) => p.profile_id === state.selectedProfileId)) {
+      state.selectedProfileId = profiles[0].profile_id;
+    }
+    profiles.forEach((p) => {
+      const opt = el("option", { value: p.profile_id }, p.display_name + " (" + p.profile_id + ")");
+      if (p.profile_id === state.selectedProfileId) opt.selected = true;
+      sel.appendChild(opt);
+    });
+  }
+
+  function currentEditedProfile() {
+    if (!state.policy || !Array.isArray(state.policy.profiles)) return null;
+    return state.policy.profiles.find((p) => p.profile_id === state.selectedProfileId) || null;
+  }
+
+  function renderVisualPolicyForSelectedProfile() {
+    const prof = currentEditedProfile();
+    if (!prof) return;
+
+    const budgets = prof.budgets || {};
+    const bank = budgets.time_bank || {};
+    $("vp-weekday-mins").value = String(budgets.weekday_minutes || 0);
+    $("vp-weekend-mins").value = String(budgets.weekend_minutes || 0);
+    $("vp-bank-enabled").checked = Boolean(bank.enabled);
+    $("vp-bank-pct").value = String(bank.rollover_percent || 0);
+    $("vp-bank-max").value = String(bank.max_bank_minutes || 0);
+
+    const curfews = prof.curfews || {};
+    $("vp-curfew-wd-start").value = (curfews.weekday && curfews.weekday.allow_start) || "07:00";
+    $("vp-curfew-wd-end").value = (curfews.weekday && curfews.weekday.allow_end) || "20:00";
+    $("vp-curfew-we-start").value = (curfews.weekend && curfews.weekend.allow_start) || "07:30";
+    $("vp-curfew-we-end").value = (curfews.weekend && curfews.weekend.allow_end) || "21:30";
+
+    $("vp-trust-mode").checked = Boolean(prof.trust_mode);
+    $("vp-holiday-active").checked = Boolean(prof.holiday_override_active);
+    $("vp-homework-manual").checked = Boolean(prof.homework_mode && prof.homework_mode.enabled_manual);
+
+    const hw = prof.hardware_controls || {};
+    $("vp-hw-mic").checked = Boolean(hw.mic_curfew_disable);
+    $("vp-hw-cam").checked = Boolean(hw.webcam_curfew_disable);
+    $("vp-hw-mic-alert").checked = Boolean(hw.mic_alert_after_curfew);
+    $("vp-hw-mute").checked = Boolean(hw.night_audio_mute);
+
+    renderHolidayRows(prof);
+    renderHomeworkScheduleRows(prof);
+    renderDnsServices(prof);
+
+    const dns = prof.dns || {};
+    $("vp-dns-safesearch").checked = Boolean(dns.safe_search_enforced);
+    $("vp-dns-allow").value = (dns.custom_allow || []).join("\n");
+    $("vp-dns-block").value = (dns.custom_block || []).join("\n");
+  }
+
+  function renderHolidayRows(prof) {
+    const container = $("vp-holidays-list");
+    container.textContent = "";
+    const list = prof.holiday_date_ranges || [];
+    if (list.length === 0) {
+      container.appendChild(el("div", { className: "muted" }, "No holiday date ranges configured."));
+      return;
+    }
+    list.forEach((h, idx) => {
+      const row = el("div", { className: "list-row" });
+      const inpLabel = el("input", { type: "text", value: h.label || "", placeholder: "Label" });
+      const inpStart = el("input", { type: "date", value: h.start_date || "" });
+      const inpEnd = el("input", { type: "date", value: h.end_date || "" });
+      inpLabel.oninput = () => { h.label = inpLabel.value; syncRawPolicyTextarea(); };
+      inpStart.oninput = () => { h.start_date = inpStart.value; syncRawPolicyTextarea(); };
+      inpEnd.oninput = () => { h.end_date = inpEnd.value; syncRawPolicyTextarea(); };
+      const rmBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, "Remove");
+      rmBtn.onclick = () => {
+        prof.holiday_date_ranges.splice(idx, 1);
+        renderHolidayRows(prof);
+        syncRawPolicyTextarea();
+      };
+      row.appendChild(inpLabel);
+      row.appendChild(inpStart);
+      row.appendChild(inpEnd);
+      row.appendChild(rmBtn);
+      container.appendChild(row);
+    });
+  }
+
+  function renderHomeworkScheduleRows(prof) {
+    const container = $("vp-hw-schedules-list");
+    container.textContent = "";
+    const schedules = (prof.homework_mode && prof.homework_mode.schedules) || [];
+    if (schedules.length === 0) {
+      container.appendChild(el("div", { className: "muted" }, "No recurring homework windows configured."));
+      return;
+    }
+    schedules.forEach((s, idx) => {
+      const row = el("div", { className: "list-row" });
+      const inpDays = el("input", {
+        type: "text",
+        value: (s.days || []).join(","),
+        placeholder: "Mon,Tue,Wed,Thu",
+      });
+      const inpStart = el("input", { type: "text", value: s.start || "15:30", placeholder: "15:30" });
+      const inpEnd = el("input", { type: "text", value: s.end || "17:00", placeholder: "17:00" });
+      inpDays.oninput = () => {
+        s.days = inpDays.value.split(",").map((x) => x.trim()).filter(Boolean);
+        syncRawPolicyTextarea();
+      };
+      inpStart.oninput = () => { s.start = inpStart.value.trim(); syncRawPolicyTextarea(); };
+      inpEnd.oninput = () => { s.end = inpEnd.value.trim(); syncRawPolicyTextarea(); };
+      const rmBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, "Remove");
+      rmBtn.onclick = () => {
+        prof.homework_mode.schedules.splice(idx, 1);
+        renderHomeworkScheduleRows(prof);
+        syncRawPolicyTextarea();
+      };
+      row.appendChild(inpDays);
+      row.appendChild(inpStart);
+      row.appendChild(inpEnd);
+      row.appendChild(rmBtn);
+      container.appendChild(row);
+    });
+  }
+
+  function renderDnsServices(prof) {
+    const container = $("vp-dns-services");
+    container.textContent = "";
+    const bundles = (state.policy && state.policy.service_bundles) || {};
+    const enabledMap = (prof.dns && prof.dns.enabled_services) || {};
+    const names = Array.from(new Set(Object.keys(bundles).concat(Object.keys(enabledMap)))).sort();
+
+    names.forEach((svc) => {
+      const lbl = el("label", { className: "service-pill" });
+      const cb = el("input", { type: "checkbox", checked: enabledMap[svc] !== false });
+      cb.onchange = () => {
+        if (!prof.dns) prof.dns = { safe_search_enforced: true, enabled_services: {}, custom_allow: [], custom_block: [] };
+        if (!prof.dns.enabled_services) prof.dns.enabled_services = {};
+        prof.dns.enabled_services[svc] = cb.checked;
+        syncRawPolicyTextarea();
+      };
+      lbl.appendChild(cb);
+      lbl.appendChild(el("span", null, svc));
+      container.appendChild(lbl);
+    });
+  }
+
+  function applyVisualInputsToProfile() {
+    const prof = currentEditedProfile();
+    if (!prof) return;
+    prof.budgets.weekday_minutes = Math.max(0, Number($("vp-weekday-mins").value) || 0);
+    prof.budgets.weekend_minutes = Math.max(0, Number($("vp-weekend-mins").value) || 0);
+    prof.budgets.time_bank.enabled = $("vp-bank-enabled").checked;
+    prof.budgets.time_bank.rollover_percent = Math.min(100, Math.max(0, Number($("vp-bank-pct").value) || 0));
+    prof.budgets.time_bank.max_bank_minutes = Math.max(0, Number($("vp-bank-max").value) || 0);
+
+    prof.curfews.weekday.allow_start = $("vp-curfew-wd-start").value.trim();
+    prof.curfews.weekday.allow_end = $("vp-curfew-wd-end").value.trim();
+    prof.curfews.weekend.allow_start = $("vp-curfew-we-start").value.trim();
+    prof.curfews.weekend.allow_end = $("vp-curfew-we-end").value.trim();
+
+    prof.trust_mode = $("vp-trust-mode").checked;
+    prof.holiday_override_active = $("vp-holiday-active").checked;
+    prof.homework_mode.enabled_manual = $("vp-homework-manual").checked;
+
+    prof.hardware_controls.mic_curfew_disable = $("vp-hw-mic").checked;
+    prof.hardware_controls.webcam_curfew_disable = $("vp-hw-cam").checked;
+    prof.hardware_controls.mic_alert_after_curfew = $("vp-hw-mic-alert").checked;
+    prof.hardware_controls.night_audio_mute = $("vp-hw-mute").checked;
+
+    prof.dns.safe_search_enforced = $("vp-dns-safesearch").checked;
+    prof.dns.custom_allow = $("vp-dns-allow")
+      .value.split(/[\n,]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    prof.dns.custom_block = $("vp-dns-block")
+      .value.split(/[\n,]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    syncRawPolicyTextarea();
+  }
+
+  function syncRawPolicyTextarea() {
+    if (state.policy) {
+      $("policy-editor").value = JSON.stringify(state.policy, null, 2);
+    }
+  }
+
+  async function savePolicyObject(policyObj) {
+    const res = await apiFetch("/api/v1/policy", {
+      method: "PUT",
+      body: JSON.stringify({ policy: policyObj }),
+    });
+    showToast("Policy saved (" + res.revision_id + ") & pushed to " + res.pushed_machines.length + " agents");
+    await Promise.all([loadOverview(), loadPolicyAndRules(), loadAudit()]);
+  }
+
+  async function loadAccounts() {
+    const data = await apiFetch("/api/v1/accounts");
+    state.accounts = data.accounts || [];
+    renderAccountsBindingTable();
+    renderAgentsList();
+  }
+
+  function buildBindControlCell(acct) {
+    const td = el("td");
+    if (acct.is_admin || acct.status === "exempt_admin") {
+      td.appendChild(el("span", { className: "badge ok" }, "Protected (Never Bound)"));
+      return td;
+    }
+
+    const wrap = el("div", { className: "inline-cluster" });
+    if (acct.bound_profile_id) {
+      const btnUnbind = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, "Unbind");
+      btnUnbind.onclick = async () => {
+        try {
+          await apiFetch("/api/v1/accounts/unbind", {
+            method: "POST",
+            body: JSON.stringify({ machine_id: acct.machine_id, windows_sid: acct.windows_sid }),
+          });
+          showToast("Unbound " + acct.username + " (" + acct.windows_sid + ")");
+          await Promise.all([loadAccounts(), loadOverview(), loadPolicyAndRules(), loadAudit()]);
+        } catch (err) {
+          reportErr(err);
+        }
+      };
+      wrap.appendChild(btnUnbind);
+    } else {
+      const profiles = (state.policy && state.policy.profiles) || (state.overview && state.overview.profiles) || [];
+      if (profiles.length === 0) {
+        wrap.appendChild(el("span", { className: "muted" }, "Add a kid profile first"));
+      } else {
+        const sel = el("select");
+        profiles.forEach((p) => {
+          sel.appendChild(el("option", { value: p.profile_id }, p.display_name));
+        });
+        const btnBind = el("button", { type: "button", className: "btn btn-primary btn-sm" }, "1-Click Bind");
+        btnBind.onclick = async () => {
+          try {
+            await apiFetch("/api/v1/accounts/bind", {
+              method: "POST",
+              body: JSON.stringify({
+                machine_id: acct.machine_id,
+                windows_sid: acct.windows_sid,
+                profile_id: sel.value,
+                username: acct.username,
+              }),
+            });
+            showToast("Bound " + acct.username + " -> " + sel.value + " & pushed policy");
+            await Promise.all([loadAccounts(), loadOverview(), loadPolicyAndRules(), loadAudit()]);
+          } catch (err) {
+            reportErr(err);
+          }
+        };
+        wrap.appendChild(sel);
+        wrap.appendChild(btnBind);
+      }
+    }
+    td.appendChild(wrap);
+    return td;
+  }
+
+  function renderAccountsBindingTable() {
+    const tbody = $("accounts-binding-tbody");
+    tbody.textContent = "";
+
+    // Sort unassigned first, then bound, then exempt_admin.
+    const rank = { unassigned: 0, bound: 1, exempt_admin: 2 };
+    const sorted = state.accounts.slice().sort((a, b) => (rank[a.status] || 9) - (rank[b.status] || 9));
+
+    if (sorted.length === 0) {
+      const tr = el("tr");
+      const td = el("td", { colspan: "5", className: "muted" }, "No Windows accounts reported by agents yet.");
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+
+    sorted.forEach((a) => {
+      const tr = el("tr");
+      tr.appendChild(el("td", null, a.machine_id));
+      tr.appendChild(el("td", null, a.username + (a.display_name && a.display_name !== a.username ? " (" + a.display_name + ")" : "")));
+      tr.appendChild(el("td", { className: "mono-inline" }, a.windows_sid));
+
+      const tdStatus = el("td");
+      if (a.status === "exempt_admin") {
+        tdStatus.appendChild(el("span", { className: "badge ok" }, "Exempt Admin"));
+      } else if (a.status === "bound") {
+        tdStatus.appendChild(el("span", { className: "badge info" }, "Bound -> " + a.bound_profile_id));
+      } else {
+        tdStatus.appendChild(el("span", { className: "badge warn" }, "Unassigned"));
+      }
+      tr.appendChild(tdStatus);
+      tr.appendChild(buildBindControlCell(a));
+      tbody.appendChild(tr);
+    });
+  }
+
+  async function loadAudit() {
+    const data = await apiFetch("/api/v1/audit?limit=120");
+    $("audit-chain-pill").textContent = data.chain_valid ? "Chain: Verified" : "Chain: TAMPERED";
+    const tbody = $("audit-tbody");
+    tbody.textContent = "";
+    (data.entries || []).forEach((e) => {
+      const tr = el("tr");
+      [
+        String(e.seq),
+        formatEpoch(e.ts_epoch),
+        e.actor_name + " (" + e.actor_parent_id + ")",
+        e.action,
+        e.target,
+        e.entry_hash.slice(0, 16) + "...",
+      ].forEach((val, idx) => {
+        tr.appendChild(el("td", idx === 5 ? { className: "mono-inline" } : null, val));
+      });
+      tbody.appendChild(tr);
+    });
+  }
+
+  async function loadOfflineTotp() {
+    const data = await apiFetch("/api/v1/offline-totp");
+    renderSvgSafe($("offline-totp-qr"), data.qr_svg);
+    $("offline-totp-secret").textContent = "Secret: " + data.secret_base32 + "\nURI: " + data.otpauth_uri;
+  }
+
+  async function loadSessions() {
+    const data = await apiFetch("/api/v1/auth/sessions");
+    state.sessions = data.sessions || [];
+    const tbody = $("sessions-tbody");
+    tbody.textContent = "";
+    const active = state.sessions.filter((s) => !s.revoked);
+    if (active.length === 0) {
+      const tr = el("tr");
+      tr.appendChild(el("td", { colspan: "4", className: "muted" }, "No active parent sessions."));
+      tbody.appendChild(tr);
+      return;
+    }
+    active.forEach((s) => {
+      const tr = el("tr");
+      tr.appendChild(el("td", null, s.parent_id));
+      tr.appendChild(el("td", null, s.device_label));
+      tr.appendChild(el("td", null, formatEpoch(s.expires_at)));
+      const tdAct = el("td");
+      const btn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, "Revoke");
+      btn.onclick = async () => {
+        try {
+          await apiFetch("/api/v1/auth/sessions/" + encodeURIComponent(s.token_sha256) + "/revoke", {
+            method: "POST",
+          });
+          showToast("Revoked session on " + s.device_label);
+          await Promise.all([loadSessions(), loadAudit()]);
+        } catch (err) {
+          reportErr(err);
+        }
+      };
+      tdAct.appendChild(btn);
+      tr.appendChild(tdAct);
+      tbody.appendChild(tr);
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // VIEW 5: AGENTS, ACCOUNTS PER PC, TAMPER/OFFLINE HISTORY, SIGNED UPDATES
+  // -------------------------------------------------------------------------
+
+  async function loadAgentsTab() {
+    const [machinesData, accountsData, updatesData] = await Promise.all([
+      apiFetch("/api/v1/machines"),
+      apiFetch("/api/v1/accounts"),
+      apiFetch("/api/v1/updates"),
+    ]);
+    state.machinesData = machinesData;
+    state.accounts = accountsData.accounts || [];
+    state.updatesData = updatesData;
+    renderAgentsList();
+    renderTamperHistory();
+    renderUpdates();
+    renderAccountsBindingTable();
+  }
+
+  function renderAgentsList() {
+    const container = $("agents-list");
+    if (!container || !state.machinesData) return;
+    container.textContent = "";
+
+    const keys = state.machinesData.keys || [];
+    const machines = state.machinesData.machines || [];
+    const byCert = {};
+    machines.forEach((m) => {
+      byCert[m.cert_sha256] = m;
+    });
+
+    if (keys.length === 0 && machines.length === 0) {
+      container.appendChild(
+        el("div", { className: "muted" }, "No machines enrolled yet. Use the form above to mint a .tethercfg profile.")
+      );
+      return;
+    }
+
+    keys.forEach((k) => {
+      const live = byCert[k.cert_sha256];
+      const machineId = live ? live.machine_id : k.device_name;
+      const card = el("div", { className: "agent-card" });
+
+      const head = el("div", { className: "row-between" });
+      const titleWrap = el("div", { className: "inline-cluster" });
+      titleWrap.appendChild(el("strong", null, machineId));
+      titleWrap.appendChild(el("span", { className: "muted" }, k.label + " · Key " + k.id));
+      if (k.revoked) {
+        titleWrap.appendChild(el("span", { className: "badge sev-critical" }, "Revoked"));
+      } else if (live && live.online) {
+        titleWrap.appendChild(el("span", { className: "status-pill online" }, "Online"));
+      } else {
+        titleWrap.appendChild(el("span", { className: "status-pill offline" }, "Offline"));
+      }
+      head.appendChild(titleWrap);
+
+      const right = el("div", { className: "inline-cluster" });
+      right.appendChild(el("span", { className: "badge" }, "v" + ((live && live.agent_version) || "—")));
+      right.appendChild(el("span", { className: "badge" }, "rev: " + ((live && live.active_revision_id) || "—")));
+      right.appendChild(el("span", { className: "muted" }, "Seen: " + formatEpoch(live ? live.last_seen_epoch : k.last_seen_epoch)));
+      if (!k.revoked) {
+        const revBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, "Revoke Key");
+        revBtn.onclick = async () => {
+          try {
+            await apiFetch("/api/v1/machines/" + encodeURIComponent(k.id) + "/revoke", { method: "POST" });
+            showToast("Revoked key " + k.id);
+            await Promise.all([loadAgentsTab(), loadOverview(), loadAudit()]);
+          } catch (err) {
+            reportErr(err);
+          }
+        };
+        right.appendChild(revBtn);
+      }
+      head.appendChild(right);
+      card.appendChild(head);
+
+      // Nested discovered accounts for this PC
+      const pcAccounts = state.accounts.filter((a) => a.machine_id === machineId);
+      if (pcAccounts.length === 0) {
+        card.appendChild(el("div", { className: "muted" }, "No local accounts reported by this agent yet."));
+      } else {
+        const wrap = el("div", { className: "table-wrap" });
+        const tbl = el("table");
+        const thead = el("thead");
+        const htr = el("tr");
+        ["Account", "Windows SID", "Status", "Action"].forEach((h) => htr.appendChild(el("th", null, h)));
+        thead.appendChild(htr);
+        tbl.appendChild(thead);
+
+        const tb = el("tbody");
+        pcAccounts.forEach((acct) => {
+          const tr = el("tr");
+          tr.appendChild(el("td", null, acct.username));
+          tr.appendChild(el("td", { className: "mono-inline" }, acct.windows_sid));
+          const tdS = el("td");
+          if (acct.status === "exempt_admin") tdS.appendChild(el("span", { className: "badge ok" }, "Exempt Admin"));
+          else if (acct.status === "bound") tdS.appendChild(el("span", { className: "badge info" }, "Bound -> " + acct.bound_profile_id));
+          else tdS.appendChild(el("span", { className: "badge warn" }, "Unassigned"));
+          tr.appendChild(tdS);
+          tr.appendChild(buildBindControlCell(acct));
+          tb.appendChild(tr);
+        });
+        tbl.appendChild(tb);
+        wrap.appendChild(tbl);
+        card.appendChild(wrap);
+      }
+
+      container.appendChild(card);
+    });
+  }
+
+  function renderTamperHistory() {
+    const tbody = $("tamper-tbody");
+    if (!tbody) return;
+    tbody.textContent = "";
+
+    const rows = state.alerts.filter(
+      (a) => a.event_kind === "TamperDetected" || a.event_kind === "ClientOffline"
+    );
+    if (rows.length === 0) {
+      const tr = el("tr");
+      tr.appendChild(el("td", { colspan: "6", className: "muted" }, "No tamper or offline events recorded."));
+      tbody.appendChild(tr);
+      return;
+    }
+
+    rows.forEach((a) => {
+      const p = a.payload_json || {};
+      const tr = el("tr");
+      tr.appendChild(el("td", null, formatEpoch(a.created_at)));
+      tr.appendChild(el("td", null, a.machine_id));
+      tr.appendChild(el("td", null, a.event_kind));
+      const tdSev = el("td");
+      tdSev.appendChild(el("span", { className: "badge sev-" + String(a.severity).toLowerCase() }, a.severity));
+      tr.appendChild(tdSev);
+      tr.appendChild(el("td", null, p.summary || p.reason || JSON.stringify(p)));
+
+      const tdAct = el("td");
+      if (!a.acknowledged) {
+        const btn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, "Acknowledge");
+        btn.onclick = async () => {
+          try {
+            await apiFetch("/api/v1/alerts/" + a.id + "/ack", { method: "POST" });
+            showToast("Event #" + a.id + " acknowledged");
+            await Promise.all([loadAlertsAndSnapshots(), loadOverview()]);
+          } catch (err) {
+            reportErr(err);
+          }
+        };
+        tdAct.appendChild(btn);
+      } else {
+        tdAct.textContent = a.acked_by || "Acked";
+      }
+      tr.appendChild(tdAct);
+      tbody.appendChild(tr);
+    });
+  }
+
+  function renderUpdates() {
+    if (!state.updatesData) return;
+    const pk = state.updatesData.signing_pubkey_hex || "";
+    $("updates-pubkey-badge").textContent = "Ed25519 PubKey: " + (pk ? pk.slice(0, 16) + "..." : "—");
+
+    const tbody = $("updates-tbody");
+    tbody.textContent = "";
+    const updates = state.updatesData.updates || [];
+    if (updates.length === 0) {
+      const tr = el("tr");
+      tr.appendChild(el("td", { colspan: "6", className: "muted" }, "No signed agent updates published yet."));
+      tbody.appendChild(tr);
+      return;
+    }
+
+    const machines = (state.machinesData && state.machinesData.machines) || [];
+    updates.forEach((u) => {
+      const tr = el("tr");
+      tr.appendChild(el("td", null, u.version));
+      tr.appendChild(el("td", null, u.target));
+      tr.appendChild(el("td", { className: "mono-inline" }, u.sha256_hex.slice(0, 16) + "..."));
+      tr.appendChild(el("td", null, formatBytes(u.size_bytes)));
+      tr.appendChild(el("td", null, u.release_notes || "—"));
+
+      const tdPush = el("td");
+      const wrap = el("div", { className: "inline-cluster" });
+      const targetSel = el("select");
+      targetSel.appendChild(el("option", { value: "" }, "All Online Agents"));
+      machines.forEach((m) => {
+        targetSel.appendChild(el("option", { value: m.machine_id }, m.machine_id + (m.online ? " (online)" : " (offline)")));
+      });
+      const pushBtn = el("button", { type: "button", className: "btn btn-primary btn-sm" }, "Push Signed Update");
+      pushBtn.onclick = async () => {
+        try {
+          const res = await apiFetch("/api/v1/updates/" + encodeURIComponent(u.version) + "/push", {
+            method: "POST",
+            body: JSON.stringify({
+              machine_id: targetSel.value || null,
+              inline_payload: true,
+            }),
+          });
+          showToast(
+            "Pushed signed update v" + u.version + " to " + res.delivered_machines.length + " online agent(s)"
+          );
+          await loadAudit();
+        } catch (err) {
+          reportErr(err);
+        }
+      };
+      wrap.appendChild(targetSel);
+      wrap.appendChild(pushBtn);
+      tdPush.appendChild(wrap);
+      tr.appendChild(tdPush);
+      tbody.appendChild(tr);
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Event Wiring
+  // -------------------------------------------------------------------------
+
+  function readFileAsBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = String(reader.result || "");
+        const idx = res.indexOf(",");
+        resolve(idx >= 0 ? res.slice(idx + 1) : res);
+      };
+      reader.onerror = () => reject(new Error("Failed to read file"));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function wireEvents() {
+    // Sidebar tabs
+    document.querySelectorAll(".nav-item").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    });
+
+    // Approval queue filter chips
+    document.querySelectorAll("[data-approval-filter]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        state.approvalFilter = chip.dataset.approvalFilter;
+        document.querySelectorAll("[data-approval-filter]").forEach((c) => c.classList.toggle("active", c === chip));
+        renderApprovals();
+      });
+    });
+
+    // Severity filter chips
+    document.querySelectorAll("[data-sev-filter]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        state.severityFilter = chip.dataset.sevFilter;
+        document.querySelectorAll("[data-sev-filter]").forEach((c) => c.classList.toggle("active", c === chip));
+        renderAlerts();
+      });
+    });
+
+    $("alert-kind-filter").addEventListener("change", (ev) => {
+      state.kindFilter = ev.target.value;
+      renderAlerts();
+    });
+
+    $("alert-unacked-only").addEventListener("change", (ev) => {
+      state.unackedOnly = ev.target.checked;
+      renderAlerts();
+    });
+
+    $("btn-refresh").addEventListener("click", () => {
+      refreshAll().then(() => showToast("Refreshed")).catch(reportErr);
+    });
+
+    $("btn-logout").addEventListener("click", async () => {
+      closeWebSocket(true);
+      await apiFetch("/api/v1/auth/logout", { method: "POST" }).catch(() => {});
+      showAuthGate(false);
+    });
+
+    // Setup & login forms
+    $("setup-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      $("setup-error").classList.add("hidden");
+      try {
+        const res = await apiFetch("/api/v1/auth/setup", {
+          method: "POST",
+          body: JSON.stringify({
+            id: $("setup-id").value.trim(),
+            display_name: $("setup-name").value.trim(),
+            password: $("setup-password").value,
+            enable_mfa: $("setup-mfa").checked,
+          }),
+        });
+        if (res.qr_svg) {
+          $("setup-form").classList.add("hidden");
+          renderSvgSafe($("setup-qr-box"), res.qr_svg);
+          $("setup-otpauth").textContent = res.otpauth_uri || "";
+          $("setup-mfa-result").classList.remove("hidden");
+        } else {
+          await enterDashboard();
+        }
+      } catch (err) {
+        $("setup-error").textContent = err.message;
+        $("setup-error").classList.remove("hidden");
+      }
+    });
+
+    $("btn-continue-after-setup").addEventListener("click", () => {
+      enterDashboard().catch(reportErr);
+    });
+
+    $("login-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      $("login-error").classList.add("hidden");
+      try {
+        await apiFetch("/api/v1/auth/login", {
+          method: "POST",
+          body: JSON.stringify({
+            id: $("login-id").value.trim(),
+            password: $("login-password").value,
+            totp_code: $("login-totp").value.trim() || null,
+            device_label: "Web Dashboard",
+          }),
+        });
+        await enterDashboard();
+      } catch (err) {
+        $("login-error").textContent = err.message;
+        $("login-error").classList.remove("hidden");
+      }
+    });
+
+    // Install Mode modal
+    $("btn-close-install-modal").addEventListener("click", () => {
+      $("install-modal").classList.add("hidden");
+    });
+
+    $("allow-installs-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      try {
+        const pid = $("allow-profile").value;
+        const res = await apiFetch("/api/v1/kids/" + encodeURIComponent(pid) + "/actions", {
+          method: "POST",
+          body: JSON.stringify({
+            action: "allow_installs",
+            machine_id: $("allow-machine").value.trim(),
+            duration_minutes: Number($("allow-duration").value) || 30,
+            reason: $("allow-reason").value.trim(),
+            allowed_sha256: $("allow-sha256").value.trim() || null,
+          }),
+        });
+        const out = $("allow-token-output");
+        out.textContent = JSON.stringify(res, null, 2);
+        out.classList.remove("hidden");
+        showToast("Signed Install Mode token issued" + (res.delivered ? " & pushed live" : ""));
+        await loadAudit();
+      } catch (err) {
+        reportErr(err);
+      }
+    });
+
+    // Visual Policy Editor controls
+    $("policy-profile-select").addEventListener("change", (ev) => {
+      applyVisualInputsToProfile();
+      state.selectedProfileId = ev.target.value;
+      renderVisualPolicyForSelectedProfile();
+    });
+
+    [
+      "vp-weekday-mins", "vp-weekend-mins", "vp-bank-enabled", "vp-bank-pct", "vp-bank-max",
+      "vp-curfew-wd-start", "vp-curfew-wd-end", "vp-curfew-we-start", "vp-curfew-we-end",
+      "vp-trust-mode", "vp-holiday-active", "vp-homework-manual",
+      "vp-hw-mic", "vp-hw-cam", "vp-hw-mic-alert", "vp-hw-mute",
+      "vp-dns-safesearch", "vp-dns-allow", "vp-dns-block",
+    ].forEach((id) => {
+      const node = $(id);
+      if (node) {
+        node.addEventListener("change", applyVisualInputsToProfile);
+      }
+    });
+
+    $("btn-add-holiday").addEventListener("click", () => {
+      const prof = currentEditedProfile();
+      if (!prof) return;
+      if (!Array.isArray(prof.holiday_date_ranges)) prof.holiday_date_ranges = [];
+      prof.holiday_date_ranges.push({ label: "School Break", start_date: "2026-12-24", end_date: "2026-12-31" });
+      renderHolidayRows(prof);
+      syncRawPolicyTextarea();
+    });
+
+    $("btn-add-hw-sched").addEventListener("click", () => {
+      const prof = currentEditedProfile();
+      if (!prof) return;
+      if (!prof.homework_mode) prof.homework_mode = { enabled_manual: false, schedules: [], allowed_apps: [], allowed_service_bundles: [], allowed_domains: [] };
+      if (!Array.isArray(prof.homework_mode.schedules)) prof.homework_mode.schedules = [];
+      prof.homework_mode.schedules.push({ days: ["Mon", "Tue", "Wed", "Thu"], start: "15:30", end: "17:00" });
+      renderHomeworkScheduleRows(prof);
+      syncRawPolicyTextarea();
+    });
+
+    $("btn-save-visual-policy").addEventListener("click", async () => {
+      try {
+        applyVisualInputsToProfile();
+        await savePolicyObject(state.policy);
+      } catch (err) {
+        showToast("Policy validation failed: " + err.message);
+      }
+    });
+
+    $("btn-save-raw-policy").addEventListener("click", async () => {
+      try {
+        const parsed = JSON.parse($("policy-editor").value);
+        await savePolicyObject(parsed);
+      } catch (err) {
+        showToast("Policy validation failed: " + err.message);
+      }
+    });
+
+    // Rules hot-reload
+    $("btn-save-rules").addEventListener("click", async () => {
+      try {
+        const res = await apiFetch("/api/v1/rules", {
+          method: "PUT",
+          body: JSON.stringify({ rules_toml: $("rules-editor").value }),
+        });
+        $("rules-count-badge").textContent = String(res.rule_count || 0) + " rules";
+        showToast("Rules hot-reloaded (" + res.rule_count + " rules) & pushed to " + res.pushed_machines.length + " agents");
+        await loadAudit();
+      } catch (err) {
+        showToast("Rules validation failed: " + err.message);
+      }
+    });
+
+    // Backup Export & Import
+    $("btn-backup-export").addEventListener("click", async () => {
+      try {
+        const pass = $("backup-export-pass").value;
+        const res = await apiFetch("/api/v1/backup/export", {
+          method: "POST",
+          body: JSON.stringify({ passphrase: pass ? pass : null }),
+        });
+        const blob = new Blob([JSON.stringify(res.backup, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "tetherguard-backup-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        showToast("Encrypted backup exported (" + res.backup.kdf + ")");
+        await loadAudit();
+      } catch (err) {
+        reportErr(err);
+      }
+    });
+
+    $("btn-backup-import").addEventListener("click", async () => {
+      try {
+        const fileInput = $("backup-import-file");
+        const file = fileInput.files && fileInput.files[0];
+        if (!file) {
+          showToast("Select a TetherGuard backup .json file first");
+          return;
+        }
+        const text = await file.text();
+        const bundle = JSON.parse(text);
+        const pass = $("backup-import-pass").value;
+        const res = await apiFetch("/api/v1/backup/import", {
+          method: "POST",
+          body: JSON.stringify({ backup: bundle, passphrase: pass ? pass : null }),
+        });
+        fileInput.value = "";
+        showToast("Backup restored (" + res.policy_revision_id + ", " + res.restored_accounts + " accounts)");
+        await refreshAll();
+      } catch (err) {
+        showToast("Backup restore failed: " + err.message);
+      }
+    });
+
+    // Offline TOTP & Mobile Pairing (/api/v1/auth/pair) & Add Parent
+    $("btn-rotate-totp").addEventListener("click", async () => {
+      try {
+        const res = await apiFetch("/api/v1/offline-totp/rotate", { method: "POST" });
+        renderSvgSafe($("offline-totp-qr"), res.qr_svg);
+        $("offline-totp-secret").textContent = "Secret: " + res.secret_base32 + "\nURI: " + res.otpauth_uri;
+        showToast("Offline TOTP rotated & pushed to " + res.pushed_machines.length + " agents");
+        await loadAudit();
+      } catch (err) {
+        reportErr(err);
+      }
+    });
+
+    $("btn-start-pairing").addEventListener("click", async () => {
+      try {
+        const res = await apiFetch("/api/v1/auth/pair", { method: "POST", body: JSON.stringify({}) });
+        renderSvgSafe($("pairing-qr"), res.qr_svg);
+        $("pairing-uri").textContent = res.pairing_uri;
+        showToast("Generated single-use mobile pairing QR");
+        await loadAudit();
+      } catch (err) {
+        reportErr(err);
+      }
+    });
+
+    $("add-parent-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      try {
+        await apiFetch("/api/v1/auth/parents", {
+          method: "POST",
+          body: JSON.stringify({
+            id: $("new-parent-id").value.trim(),
+            display_name: $("new-parent-name").value.trim(),
+            password: $("new-parent-pass").value,
+          }),
+        });
+        $("new-parent-id").value = "";
+        $("new-parent-name").value = "";
+        $("new-parent-pass").value = "";
+        showToast("Added secondary parent account");
+        await loadAudit();
+      } catch (err) {
+        reportErr(err);
+      }
+    });
+
+    // Machine enrollment & Copy URI
+    $("enroll-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      try {
+        const res = await apiFetch("/api/v1/machines/enroll", {
+          method: "POST",
+          body: JSON.stringify({
+            device_name: $("enroll-device").value.trim(),
+            label: $("enroll-label").value.trim(),
+            server_addr: $("enroll-addr").value.trim() || null,
+          }),
+        });
+        $("enroll-uri-out").value = res.profile_uri;
+        $("enroll-result").classList.remove("hidden");
+        showToast("Minted mTLS profile for " + res.key_record.device_name);
+        await Promise.all([loadAgentsTab(), loadOverview(), loadAudit()]);
+      } catch (err) {
+        reportErr(err);
+      }
+    });
+
+    $("btn-copy-enroll").addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText($("enroll-uri-out").value);
+        showToast("Copied .tethercfg URI to clipboard");
+      } catch (_) {
+        $("enroll-uri-out").select();
+        showToast("Selected URI for copying");
+      }
+    });
+
+    // Publish signed agent update
+    $("publish-update-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      try {
+        const fileInput = $("upd-file");
+        const file = fileInput.files && fileInput.files[0];
+        if (!file) {
+          showToast("Select an agent binary file first");
+          return;
+        }
+        const b64 = await readFileAsBase64(file);
+        const res = await apiFetch("/api/v1/updates/publish", {
+          method: "POST",
+          body: JSON.stringify({
+            version: $("upd-version").value.trim(),
+            target: $("upd-target").value.trim(),
+            release_notes: $("upd-notes").value.trim(),
+            binary_base64: b64,
+          }),
+        });
+        $("upd-version").value = "";
+        $("upd-notes").value = "";
+        fileInput.value = "";
+        showToast("Signed & published update v" + res.update.version + " (" + formatBytes(res.update.size_bytes) + ")");
+        await Promise.all([loadAgentsTab(), loadAudit()]);
+      } catch (err) {
+        reportErr(err);
+      }
+    });
+
+    // Snapshot lightbox
+    $("btn-close-lightbox").addEventListener("click", () => {
+      $("lightbox").classList.add("hidden");
+      $("lightbox-img").removeAttribute("src");
+    });
+  }
+
+  async function boot() {
+    wireEvents();
+    try {
+      const health = await apiFetch("/api/v1/health");
+      if (health.setup_required) {
+        showAuthGate(true);
+        return;
+      }
+      try {
+        await enterDashboard();
+      } catch (_) {
+        showAuthGate(false);
+      }
+    } catch (err) {
+      showToast("Server unreachable: " + err.message);
+    }
+  }
+
+  document.addEventListener("DOMContentLoaded", boot);
+})();

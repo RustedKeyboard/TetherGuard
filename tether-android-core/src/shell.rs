@@ -1,4 +1,4 @@
-use tether_common::{ClientMessage, ScriptShell, WireFrame};
+use tether_core::{ClientMessage, ScriptShell, WireFrame};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;

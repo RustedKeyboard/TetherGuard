@@ -1,0 +1,1082 @@
+<#
+.SYNOPSIS
+    TetherGuard one-shot Windows SYSTEM hardening, provisioning, compliance verification,
+    and rollback script.
+
+.DESCRIPTION
+    Hardens a Windows 10/11 family PC against common kid-account bypasses while strictly
+    preserving Windows Administrator (S-1-5-32-544) access and TetherGuard agent connectivity:
+      1. UAC & MSI anti-privilege-escalation (Standard User UAC credential prompt = 1; Admins unaffected)
+      2. Microsoft Store & AppX side-load blocking
+      3. Kid Standard User role verification, built-in Guest account disablement, anonymous restriction,
+         and system-clock protection
+      4. Microsoft Edge, Google Chrome, and Mozilla Firefox machine-wide policies (DoH off/locked,
+         QUIC off, SafeSearch, YouTube Strict Restricted Mode, Private/Incognito/Guest disabled,
+         Extension blocklist, Proxy direct, DownloadRestrictions)
+      5. Windows Defender Firewall DNS/DoT/DoQ/DoH-bypass prevention (Group: "TetherGuard") blocking
+         external UDP/TCP 53 & 853 using exact IPv4 range exclusion so guard-agent.exe's loopback,
+         upstream DoH/DoT, and failsafe IPs are NEVER blocked
+      6. NTFS ACL hardening for C:\ProgramData\TetherGuard and C:\Program Files\TetherGuard,
+         TetherGuardAgent Windows service recovery + hardened SDDL, and TetherGuardHelper logon task
+
+    Supports -Mode Apply (idempotent with automatic first-run baseline backup),
+    -Revert / -Mode Revert (restores baseline backup & removes TetherGuard firewall/task artifacts),
+    -Mode Verify (read-only compliance report), and standard PowerShell -WhatIf preview.
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\scripts\windows-lockdown.ps1 -Mode Apply -ServerHost 192.168.1.10 -KidAccounts Leo,Maya -WhatIf
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\scripts\windows-lockdown.ps1 -Mode Apply -ServerHost 192.168.1.10 -KidAccounts Leo,Maya
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\scripts\windows-lockdown.ps1 -Mode Verify -KidAccounts Leo,Maya
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\scripts\windows-lockdown.ps1 -Revert
+#>
+
+[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
+param(
+    [ValidateSet('Apply', 'Revert', 'Verify')]
+    [string]$Mode = 'Apply',
+
+    [switch]$Revert,
+
+    [string]$DataDir = 'C:\ProgramData\TetherGuard',
+
+    [string]$BinDir = 'C:\Program Files\TetherGuard',
+
+    [string]$ServiceName = 'TetherGuardAgent',
+
+    [string]$AgentBinaryPath = '',
+
+    [string]$HelperBinaryPath = '',
+
+    [string]$ServerHost = '',
+
+    [ValidateRange(1, 65535)]
+    [int]$ServerTunnelPort = 9443,
+
+    [string[]]$UpstreamDnsIps = @('94.140.14.15', '94.140.15.16', '1.1.1.3', '1.0.0.3'),
+
+    [string[]]$KidAccounts = @(),
+
+    [switch]$AllowLanDns,
+
+    [switch]$BlockAllDownloads,
+
+    [switch]$AutoDenyStandardUserUac,
+
+    [switch]$SkipFirewall,
+
+    [switch]$SkipBrowserPolicies,
+
+    [switch]$SkipAccountHardening,
+
+    [switch]$SkipServiceSetup,
+
+    [switch]$LoadFunctionsOnly
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$script:FirewallGroup = 'TetherGuard'
+$script:HelperTaskFolder = '\TetherGuard\'
+$script:HelperTaskName = 'TetherGuardHelper'
+$script:ServiceHardenedSddl = 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;AU)(A;;CCLCSWLOCRRC;;;IU)S:(AU;FA;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)'
+
+# ---------------------------------------------------------------------------
+# Pure Helper Functions (Dot-sourceable via -LoadFunctionsOnly for unit tests)
+# ---------------------------------------------------------------------------
+
+function Test-IsAdministrator {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    return (
+        $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
+        $identity.User.Value -eq 'S-1-5-18'
+    )
+}
+
+function ConvertTo-Ipv4UInt64 {
+    param([Parameter(Mandatory = $true)][string]$IpAddress)
+
+    $trimmed = $IpAddress.Trim()
+    $parts = $trimmed.Split('.')
+    if ($parts.Count -ne 4) {
+        throw "Invalid IPv4 address: '$IpAddress'"
+    }
+    [uint64]$acc = 0
+    foreach ($p in $parts) {
+        $octet = 0
+        if (-not [int]::TryParse($p, [ref]$octet) -or $octet -lt 0 -or $octet -gt 255) {
+            throw "Invalid IPv4 octet '$p' in '$IpAddress'"
+        }
+        $acc = ($acc * 256) + [uint64]$octet
+    }
+    return $acc
+}
+
+function ConvertFrom-Ipv4UInt64 {
+    param([Parameter(Mandatory = $true)][uint64]$Value)
+
+    if ($Value -gt [uint64]4294967295) {
+        throw "IPv4 integer out of range: $Value"
+    }
+    $a = [int]([math]::Floor($Value / 16777216) % 256)
+    $b = [int]([math]::Floor($Value / 65536) % 256)
+    $c = [int]([math]::Floor($Value / 256) % 256)
+    $d = [int]($Value % 256)
+    return "$a.$b.$c.$d"
+}
+
+function Test-IsIpv4Address {
+    param([string]$Candidate)
+    if ([string]::IsNullOrWhiteSpace($Candidate)) { return $false }
+    try {
+        $null = ConvertTo-Ipv4UInt64 -IpAddress $Candidate
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Convert-CidrToInterval {
+    param([Parameter(Mandatory = $true)][string]$CidrOrIp)
+
+    $trimmed = $CidrOrIp.Trim()
+    $prefix = 32
+    $ipPart = $trimmed
+    if ($trimmed.Contains('/')) {
+        $split = $trimmed.Split('/')
+        if ($split.Count -ne 2) {
+            throw "Invalid CIDR notation: '$CidrOrIp'"
+        }
+        $ipPart = $split[0]
+        if (-not [int]::TryParse($split[1], [ref]$prefix) -or $prefix -lt 0 -or $prefix -gt 32) {
+            throw "Invalid CIDR prefix in '$CidrOrIp'"
+        }
+    }
+
+    [uint64]$ipVal = ConvertTo-Ipv4UInt64 -IpAddress $ipPart
+    if ($prefix -eq 0) {
+        return [PSCustomObject]@{ Start = [uint64]0; End = [uint64]4294967295 }
+    }
+    [uint64]$hostBits = [uint64]32 - [uint64]$prefix
+    [uint64]$blockSize = [uint64]1
+    for ($i = 0; $i -lt $hostBits; $i++) {
+        $blockSize = $blockSize * 2
+    }
+    [uint64]$start = [uint64]([math]::Floor($ipVal / $blockSize) * $blockSize)
+    [uint64]$end = $start + $blockSize - [uint64]1
+    return [PSCustomObject]@{ Start = $start; End = $end }
+}
+
+<#
+.SYNOPSIS
+    Computes exact non-overlapping IPv4 address ranges covering all public IPv4 space
+    EXCEPT loopback, link-local, multicast/reserved, configured upstream DNS IPs,
+    optional server IP, and optional RFC1918 LAN subnets.
+    Ensures Windows Defender Firewall Block rules NEVER block guard-agent's own upstream/failsafe IPs.
+#>
+function Get-ExcludedIpv4Ranges {
+    param(
+        [string[]]$ExcludeIpsOrCidrs = @(),
+        [switch]$IncludeLanExclusions
+    )
+
+    $exclusions = New-Object System.Collections.Generic.List[string]
+    # Always exclude non-routable/local/multicast/reserved ranges so loopback (127.0.0.1:53) is never blocked.
+    foreach ($base in @('0.0.0.0/8', '127.0.0.0/8', '169.254.0.0/16', '224.0.0.0/4', '240.0.0.0/4')) {
+        $exclusions.Add($base)
+    }
+    if ($IncludeLanExclusions) {
+        foreach ($lan in @('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')) {
+            $exclusions.Add($lan)
+        }
+    }
+    foreach ($item in $ExcludeIpsOrCidrs) {
+        if ([string]::IsNullOrWhiteSpace($item)) { continue }
+        $clean = $item.Trim()
+        # Skip IPv6 entries; IPv4 subtraction only processes IPv4/CIDR.
+        if ($clean.Contains(':')) { continue }
+        $exclusions.Add($clean)
+    }
+
+    $intervals = @()
+    foreach ($ex in $exclusions) {
+        $intervals += Convert-CidrToInterval -CidrOrIp $ex
+    }
+    $sorted = $intervals | Sort-Object Start, End
+
+    $merged = New-Object System.Collections.Generic.List[object]
+    foreach ($iv in $sorted) {
+        if ($merged.Count -eq 0) {
+            $merged.Add([PSCustomObject]@{ Start = [uint64]$iv.Start; End = [uint64]$iv.End })
+        } else {
+            $last = $merged[$merged.Count - 1]
+            if ($iv.Start -le ($last.End + [uint64]1)) {
+                if ($iv.End -gt $last.End) {
+                    $last.End = [uint64]$iv.End
+                }
+            } else {
+                $merged.Add([PSCustomObject]@{ Start = [uint64]$iv.Start; End = [uint64]$iv.End })
+            }
+        }
+    }
+
+    $ranges = New-Object System.Collections.Generic.List[string]
+    [uint64]$cursor = 0
+    [uint64]$maxIp = 4294967295
+
+    foreach ($ex in $merged) {
+        if ($ex.Start -gt $cursor) {
+            [uint64]$rStart = $cursor
+            [uint64]$rEnd = $ex.Start - [uint64]1
+            if ($rStart -eq $rEnd) {
+                $ranges.Add((ConvertFrom-Ipv4UInt64 -Value $rStart))
+            } else {
+                $ranges.Add("$(ConvertFrom-Ipv4UInt64 -Value $rStart)-$(ConvertFrom-Ipv4UInt64 -Value $rEnd)")
+            }
+        }
+        if ($ex.End -ge $maxIp) {
+            $cursor = $maxIp + [uint64]1
+            break
+        }
+        $cursor = $ex.End + [uint64]1
+    }
+
+    if ($cursor -le $maxIp) {
+        if ($cursor -eq $maxIp) {
+            $ranges.Add((ConvertFrom-Ipv4UInt64 -Value $cursor))
+        } else {
+            $ranges.Add("$(ConvertFrom-Ipv4UInt64 -Value $cursor)-$(ConvertFrom-Ipv4UInt64 -Value $maxIp)")
+        }
+    }
+
+    return ,$ranges.ToArray()
+}
+
+<#
+.SYNOPSIS
+    Returns known third-party public DoH/DoT bypass resolver IPs (Google, Cloudflare unfiltered,
+    Quad9, OpenDNS) strictly filtered so no configured guard-agent upstream/failsafe IP is ever included.
+#>
+function Get-PublicDohBypassIps {
+    param([string[]]$ProtectedUpstreamIps = @())
+
+    $knownBypass = @(
+        '8.8.8.8',
+        '8.8.4.4',
+        '1.1.1.1',
+        '1.0.0.1',
+        '9.9.9.9',
+        '149.112.112.112',
+        '208.67.222.222',
+        '208.67.220.220',
+        '2001:4860:4860::8888',
+        '2001:4860:4860::8844',
+        '2606:4700:4700::1111',
+        '2606:4700:4700::1001',
+        '2620:fe::fe',
+        '2620:fe::9',
+        '2620:119:35::35',
+        '2620:119:53::53'
+    )
+
+    $protectedSet = @{}
+    foreach ($p in $ProtectedUpstreamIps) {
+        if (-not [string]::IsNullOrWhiteSpace($p)) {
+            $protectedSet[$p.Trim().ToLowerInvariant()] = $true
+        }
+    }
+
+    $result = New-Object System.Collections.Generic.List[string]
+    foreach ($ip in $knownBypass) {
+        if (-not $protectedSet.ContainsKey($ip.ToLowerInvariant())) {
+            $result.Add($ip)
+        }
+    }
+    return ,$result.ToArray()
+}
+
+<#
+.SYNOPSIS
+    Normalizes a Windows username (stripping optional COMPUTERNAME\ or DOMAIN\ prefix)
+    and verifies none of the specified kid accounts belong to Administrators (S-1-5-32-544).
+#>
+function Test-KidAccountRoles {
+    param(
+        [string[]]$KidAccountNames = @(),
+        [string[]]$AdminAccountNames = @()
+    )
+
+    $adminSet = @{}
+    foreach ($a in $AdminAccountNames) {
+        if ([string]::IsNullOrWhiteSpace($a)) { continue }
+        $leaf = $a.Trim()
+        if ($leaf.Contains('\')) {
+            $leaf = $leaf.Split('\')[-1]
+        }
+        $adminSet[$leaf.ToLowerInvariant()] = $true
+    }
+
+    $violations = New-Object System.Collections.Generic.List[string]
+    foreach ($k in $KidAccountNames) {
+        if ([string]::IsNullOrWhiteSpace($k)) { continue }
+        $leaf = $k.Trim()
+        if ($leaf.Contains('\')) {
+            $leaf = $leaf.Split('\')[-1]
+        }
+        if ($adminSet.ContainsKey($leaf.ToLowerInvariant())) {
+            $violations.Add($leaf)
+        }
+    }
+
+    return [PSCustomObject]@{
+        Valid      = ($violations.Count -eq 0)
+        Violations = $violations.ToArray()
+    }
+}
+
+<#
+.SYNOPSIS
+    Returns the declarative list of registry policy entries enforced by TetherGuard hardening.
+    Every entry preserves Administrator access while blocking Standard User bypass vectors.
+#>
+function Get-LockdownRegistrySpec {
+    param(
+        [switch]$BlockAllDownloads,
+        [switch]$AutoDenyStandardUserUac,
+        [switch]$SkipBrowserPolicies,
+        [switch]$SkipAccountHardening
+    )
+
+    $entries = New-Object System.Collections.Generic.List[object]
+
+    function Add-Spec {
+        param([string]$Section, [string]$Path, [string]$Name, [string]$Type, $Value, [bool]$SafeToDeleteIfNoBackup = $true)
+        $entries.Add([PSCustomObject]@{
+            Section                = $Section
+            Path                   = $Path
+            Name                   = $Name
+            Type                   = $Type
+            Value                  = $Value
+            SafeToDeleteIfNoBackup = $SafeToDeleteIfNoBackup
+        })
+    }
+
+    # 1. UAC & MSI Anti-Privilege-Escalation (Standard User prompts for Admin credentials = 1; optional 0 via -AutoDenyStandardUserUac)
+    $uacUserBehavior = if ($AutoDenyStandardUserUac) { 0 } else { 1 }
+    $uacKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+    Add-Spec 'UAC' $uacKey 'EnableLUA' 'DWord' 1 $false
+    Add-Spec 'UAC' $uacKey 'ConsentPromptBehaviorAdmin' 'DWord' 2 $false
+    Add-Spec 'UAC' $uacKey 'ConsentPromptBehaviorUser' 'DWord' $uacUserBehavior $false
+    Add-Spec 'UAC' $uacKey 'PromptOnSecureDesktop' 'DWord' 1 $false
+    Add-Spec 'UAC' $uacKey 'FilterAdministratorToken' 'DWord' 1 $false
+
+    $msiMachineKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Installer'
+    Add-Spec 'MSI' $msiMachineKey 'DisableMSI' 'DWord' 1 $true
+    Add-Spec 'MSI' $msiMachineKey 'AlwaysInstallElevated' 'DWord' 0 $true
+
+    $msiUserKey = 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\Installer'
+    Add-Spec 'MSI' $msiUserKey 'AlwaysInstallElevated' 'DWord' 0 $true
+
+    # 2. Microsoft Store & AppX Side-Load Hardening
+    $storeKey = 'HKLM:\SOFTWARE\Policies\Microsoft\WindowsStore'
+    Add-Spec 'Store' $storeKey 'RemoveWindowsStore' 'DWord' 1 $true
+    Add-Spec 'Store' $storeKey 'AutoDownload' 'DWord' 2 $true
+
+    $appxKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Appx'
+    Add-Spec 'AppX' $appxKey 'AllowAllTrustedApps' 'DWord' 0 $true
+    Add-Spec 'AppX' $appxKey 'AllowDevelopmentWithoutDevLicense' 'DWord' 0 $true
+
+    $cloudKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent'
+    Add-Spec 'Store' $cloudKey 'DisableWindowsConsumerFeatures' 'DWord' 1 $true
+
+    # 3. Local Account Anonymous Hardening
+    if (-not $SkipAccountHardening) {
+        $lsaKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'
+        Add-Spec 'Accounts' $lsaKey 'RestrictAnonymous' 'DWord' 1 $false
+    }
+
+    # 4. Approved Browser Enterprise Policies (Edge, Chrome, and Firefox)
+    if (-not $SkipBrowserPolicies) {
+        $dlRestriction = if ($BlockAllDownloads) { 3 } else { 1 }
+
+        $edgeKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
+        Add-Spec 'Edge' $edgeKey 'DnsOverHttpsMode' 'String' 'off' $true
+        Add-Spec 'Edge' $edgeKey 'BuiltInDnsClientEnabled' 'DWord' 0 $true
+        Add-Spec 'Edge' $edgeKey 'QuicAllowed' 'DWord' 0 $true
+        Add-Spec 'Edge' $edgeKey 'InPrivateModeAvailability' 'DWord' 1 $true
+        Add-Spec 'Edge' $edgeKey 'BrowserGuestModeEnabled' 'DWord' 0 $true
+        Add-Spec 'Edge' $edgeKey 'BrowserAddPersonEnabled' 'DWord' 0 $true
+        Add-Spec 'Edge' $edgeKey 'ForceGoogleSafeSearch' 'DWord' 1 $true
+        Add-Spec 'Edge' $edgeKey 'ForceYouTubeRestrict' 'DWord' 2 $true
+        Add-Spec 'Edge' $edgeKey 'DownloadRestrictions' 'DWord' $dlRestriction $true
+        Add-Spec 'Edge' $edgeKey 'DeveloperToolsAvailability' 'DWord' 2 $true
+        Add-Spec 'Edge' $edgeKey 'ProxyMode' 'String' 'direct' $true
+        Add-Spec 'Edge' "$edgeKey\ExtensionInstallBlocklist" '1' 'String' '*' $true
+
+        $chromeKey = 'HKLM:\SOFTWARE\Policies\Google\Chrome'
+        Add-Spec 'Chrome' $chromeKey 'DnsOverHttpsMode' 'String' 'off' $true
+        Add-Spec 'Chrome' $chromeKey 'BuiltInDnsClientEnabled' 'DWord' 0 $true
+        Add-Spec 'Chrome' $chromeKey 'QuicAllowed' 'DWord' 0 $true
+        Add-Spec 'Chrome' $chromeKey 'IncognitoModeAvailability' 'DWord' 1 $true
+        Add-Spec 'Chrome' $chromeKey 'BrowserGuestModeEnabled' 'DWord' 0 $true
+        Add-Spec 'Chrome' $chromeKey 'BrowserAddPersonEnabled' 'DWord' 0 $true
+        Add-Spec 'Chrome' $chromeKey 'ForceGoogleSafeSearch' 'DWord' 1 $true
+        Add-Spec 'Chrome' $chromeKey 'ForceYouTubeRestrict' 'DWord' 2 $true
+        Add-Spec 'Chrome' $chromeKey 'DownloadRestrictions' 'DWord' $dlRestriction $true
+        Add-Spec 'Chrome' $chromeKey 'DeveloperToolsAvailability' 'DWord' 2 $true
+        Add-Spec 'Chrome' $chromeKey 'ProxyMode' 'String' 'direct' $true
+        Add-Spec 'Chrome' "$chromeKey\ExtensionInstallBlocklist" '1' 'String' '*' $true
+
+        $firefoxKey = 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox'
+        Add-Spec 'Firefox' "$firefoxKey\DNSOverHTTPS" 'Enabled' 'DWord' 0 $true
+        Add-Spec 'Firefox' "$firefoxKey\DNSOverHTTPS" 'Locked' 'DWord' 1 $true
+        Add-Spec 'Firefox' $firefoxKey 'DisablePrivateBrowsing' 'DWord' 1 $true
+        Add-Spec 'Firefox' $firefoxKey 'BlockAboutConfig' 'DWord' 1 $true
+    }
+
+    return ,$entries.ToArray()
+}
+
+function Save-LockdownBackup {
+    param(
+        [Parameter(Mandatory = $true)][string]$BackupPath,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$RegistrySpecs
+    )
+
+    # Preserve original pre-hardening baseline across idempotent re-runs of Apply.
+    if (Test-Path -LiteralPath $BackupPath) {
+        return $false
+    }
+
+    $parent = Split-Path -Path $BackupPath -Parent
+    if (-not [string]::IsNullOrWhiteSpace($parent) -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+
+    $captured = New-Object System.Collections.Generic.List[object]
+    foreach ($spec in $RegistrySpecs) {
+        $existed = $false
+        $origVal = $null
+        $origType = $spec.Type
+
+        if (Test-Path -LiteralPath $spec.Path) {
+            try {
+                $item = Get-Item -LiteralPath $spec.Path -ErrorAction Stop
+                $names = $item.GetValueNames()
+                if ($names -contains $spec.Name) {
+                    $existed = $true
+                    $origVal = $item.GetValue($spec.Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                    $origType = $item.GetValueKind($spec.Name).ToString()
+                }
+            } catch {
+                $existed = $false
+            }
+        }
+
+        $captured.Add([PSCustomObject]@{
+            Path          = $spec.Path
+            Name          = $spec.Name
+            Existed       = $existed
+            OriginalValue = $origVal
+            OriginalType  = $origType
+        })
+    }
+
+    $payload = [PSCustomObject]@{
+        SchemaVersion = 1
+        CreatedAtUtc  = (Get-Date).ToUniversalTime().ToString('o')
+        Registry      = $captured.ToArray()
+    }
+
+    $json = $payload | ConvertTo-Json -Depth 6
+    Set-Content -LiteralPath $BackupPath -Value $json -Encoding UTF8
+    return $true
+}
+
+function Read-LockdownBackup {
+    param([Parameter(Mandatory = $true)][string]$BackupPath)
+
+    if (-not (Test-Path -LiteralPath $BackupPath)) {
+        return $null
+    }
+    $raw = Get-Content -LiteralPath $BackupPath -Raw -Encoding UTF8
+    return ($raw | ConvertFrom-Json)
+}
+
+# ---------------------------------------------------------------------------
+# System Operations (All mutations guarded by $PSCmdlet.ShouldProcess)
+# ---------------------------------------------------------------------------
+
+function Test-HasEnabledLocalAdmin {
+    # Pure read-only query; suppress inherited -WhatIf so module autoloading works cleanly.
+    $WhatIfPreference = $false
+    try {
+        $members = Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop
+        foreach ($m in $members) {
+            if ($m.ObjectClass -eq 'User' -and $m.PrincipalSource -eq 'Local') {
+                $user = Get-LocalUser -SID $m.SID.Value -ErrorAction SilentlyContinue
+                if ($user -and $user.Enabled) {
+                    return $true
+                }
+            }
+        }
+    } catch {
+        # Fallback to CIM/WMI query when LocalAccounts cmdlets are unavailable.
+        try {
+            $admins = Get-CimInstance -ClassName Win32_UserAccount -Filter "LocalAccount=True AND Disabled=False" -ErrorAction Stop
+            foreach ($u in $admins) {
+                if ($u.SID -like '*-500') { return $true }
+            }
+        } catch {
+            # Fallback to current process token check (if running elevated as Administrator, an active admin exists).
+            if (Test-IsAdministrator) {
+                return $true
+            }
+            return $false
+        }
+    }
+    return $false
+}
+
+function Get-GuestAccountObject {
+    $WhatIfPreference = $false
+    try {
+        return (Get-LocalUser -ErrorAction Stop | Where-Object { $_.SID.Value -like '*-501' } | Select-Object -First 1)
+    } catch {
+        return $null
+    }
+}
+
+function Invoke-ApplyRegistrySpecs {
+    param([object[]]$Specs)
+
+    foreach ($spec in $Specs) {
+        if ($PSCmdlet.ShouldProcess("$($spec.Path)\$($spec.Name)", "Set $($spec.Type) = $($spec.Value)")) {
+            if (-not (Test-Path -LiteralPath $spec.Path)) {
+                New-Item -Path $spec.Path -Force | Out-Null
+            }
+            $propType = switch ($spec.Type) {
+                'DWord'  { 'DWord' }
+                'QWord'  { 'QWord' }
+                'String' { 'String' }
+                default  { 'String' }
+            }
+            New-ItemProperty -LiteralPath $spec.Path -Name $spec.Name -Value $spec.Value -PropertyType $propType -Force | Out-Null
+        }
+    }
+}
+
+function Invoke-RevertRegistrySpecs {
+    param(
+        [string]$BackupPath,
+        [object[]]$Specs
+    )
+
+    $backup = Read-LockdownBackup -BackupPath $BackupPath
+    if ($null -ne $backup -and $null -ne $backup.Registry) {
+        foreach ($entry in $backup.Registry) {
+            if ($entry.Existed) {
+                if ($PSCmdlet.ShouldProcess("$($entry.Path)\$($entry.Name)", "Restore original value ($($entry.OriginalValue))")) {
+                    if (-not (Test-Path -LiteralPath $entry.Path)) {
+                        New-Item -Path $entry.Path -Force | Out-Null
+                    }
+                    New-ItemProperty -LiteralPath $entry.Path -Name $entry.Name -Value $entry.OriginalValue -PropertyType $entry.OriginalType -Force | Out-Null
+                }
+            } else {
+                if (Test-Path -LiteralPath $entry.Path) {
+                    if ($PSCmdlet.ShouldProcess("$($entry.Path)\$($entry.Name)", 'Remove TetherGuard registry value')) {
+                        Remove-ItemProperty -LiteralPath $entry.Path -Name $entry.Name -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    # No backup file present: only remove safe policy values without touching core UAC keys.
+    foreach ($spec in $Specs) {
+        if ($spec.SafeToDeleteIfNoBackup -and (Test-Path -LiteralPath $spec.Path)) {
+            if ($PSCmdlet.ShouldProcess("$($spec.Path)\$($spec.Name)", 'Remove TetherGuard policy value')) {
+                Remove-ItemProperty -LiteralPath $spec.Path -Name $spec.Name -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
+
+function Get-LocalAdministratorNames {
+    $WhatIfPreference = $false
+    $names = New-Object System.Collections.Generic.List[string]
+    try {
+        $members = Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop
+        foreach ($m in $members) {
+            if (-not [string]::IsNullOrWhiteSpace($m.Name)) {
+                $names.Add($m.Name)
+            }
+        }
+    } catch {
+        # Best-effort fallback when LocalAccounts cmdlets are restricted
+    }
+    return ,$names.ToArray()
+}
+
+function Invoke-ApplyAccountHardening {
+    param([string[]]$KidAccountNames = @())
+
+    if (-not (Test-HasEnabledLocalAdmin)) {
+        if ($WhatIfPreference) {
+            Write-Warning '[WHATIF] Could not enumerate local Administrators (S-1-5-32-544) in preview context; real Apply requires an enabled local Administrator.'
+        } else {
+            throw 'Safety abort: could not verify an enabled local Administrator (S-1-5-32-544) account.'
+        }
+    }
+
+    if ($KidAccountNames.Count -gt 0) {
+        $adminNames = Get-LocalAdministratorNames
+        $roleCheck = Test-KidAccountRoles -KidAccountNames $KidAccountNames -AdminAccountNames $adminNames
+        if (-not $roleCheck.Valid) {
+            $badList = $roleCheck.Violations -join ', '
+            if ($WhatIfPreference) {
+                Write-Warning "[WHATIF] Kid account(s) [$badList] are members of local Administrators (S-1-5-32-544). Demote them to Standard Users before running Apply."
+            } else {
+                throw "Safety abort: kid account(s) [$badList] are members of local Administrators (S-1-5-32-544). Demote them to Standard Users before applying lockdown."
+            }
+        }
+    }
+
+    $guest = Get-GuestAccountObject
+    if ($guest -and $guest.Enabled) {
+        if ($PSCmdlet.ShouldProcess("LocalUser $($guest.Name) ($($guest.SID.Value))", 'Disable built-in Guest account')) {
+            Disable-LocalUser -SID $guest.SID.Value -ErrorAction Stop
+        }
+    }
+
+    # Restrict SeSystemtimePrivilege strictly to Administrators (S-1-5-32-544) and LOCAL SERVICE (S-1-5-19)
+    # so standard kid accounts cannot alter the system clock to evade curfews/budgets.
+    if ($PSCmdlet.ShouldProcess('Local Security Policy (SeSystemtimePrivilege)', 'Restrict system time change privilege to Administrators and LOCAL SERVICE')) {
+        $tmpInf = Join-Path $env:TEMP ("tg-time-" + [guid]::NewGuid().ToString('N') + '.inf')
+        $tmpSdb = Join-Path $env:TEMP ("tg-time-" + [guid]::NewGuid().ToString('N') + '.sdb')
+        try {
+            $infContent = @(
+                '[Unicode]',
+                'Unicode=yes',
+                '[Version]',
+                'signature="$CHICAGO$"',
+                'Revision=1',
+                '[Privilege Rights]',
+                'SeSystemtimePrivilege = *S-1-5-32-544,*S-1-5-19'
+            ) -join "`r`n"
+            Set-Content -LiteralPath $tmpInf -Value $infContent -Encoding Unicode
+            $proc = Start-Process -FilePath 'secedit.exe' -ArgumentList @('/configure', '/db', $tmpSdb, '/cfg', $tmpInf, '/areas', 'USER_RIGHTS', '/quiet') -Wait -PassThru -NoNewWindow
+            if ($proc.ExitCode -ne 0) {
+                Write-Warning "secedit returned exit code $($proc.ExitCode) while hardening SeSystemtimePrivilege."
+            }
+        } finally {
+            Remove-Item -LiteralPath $tmpInf -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $tmpSdb -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Invoke-ApplyFirewallRules {
+    param(
+        [string]$ResolvedAgentPath,
+        [string]$ServerHostValue,
+        [int]$TunnelPort,
+        [string[]]$ProtectedUpstreamIps,
+        [switch]$LanDnsAllowed
+    )
+
+    if (-not (Get-Command -Name 'New-NetFirewallRule' -ErrorAction SilentlyContinue)) {
+        Write-Warning 'NetSecurity PowerShell module not available; skipping Firewall configuration.'
+        return
+    }
+
+    # Clear existing TetherGuard rules first for strict idempotency.
+    if ($PSCmdlet.ShouldProcess("Windows Firewall Group '$($script:FirewallGroup)'", 'Refresh TetherGuard firewall rules')) {
+        Get-NetFirewallRule -Group $script:FirewallGroup -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+
+        $excludeForDns = New-Object System.Collections.Generic.List[string]
+        foreach ($ip in $ProtectedUpstreamIps) {
+            if (-not [string]::IsNullOrWhiteSpace($ip)) { $excludeForDns.Add($ip.Trim()) }
+        }
+        if (Test-IsIpv4Address -Candidate $ServerHostValue) {
+            $excludeForDns.Add($ServerHostValue.Trim())
+        }
+
+        $blockedExternalDnsRanges = Get-ExcludedIpv4Ranges -ExcludeIpsOrCidrs $excludeForDns.ToArray() -IncludeLanExclusions:$LanDnsAllowed
+        $publicDohBypassIps = Get-PublicDohBypassIps -ProtectedUpstreamIps $ProtectedUpstreamIps
+
+        # 1. Explicit ALLOW rules for guard-agent.exe (tunnel + upstream DoH/DoT)
+        $tunnelParams = @{
+            DisplayName = 'TetherGuard-Allow-Agent-Tunnel'
+            Group       = $script:FirewallGroup
+            Direction   = 'Outbound'
+            Action      = 'Allow'
+            Protocol    = 'TCP'
+            RemotePort  = $TunnelPort
+            Profile     = 'Any'
+            Enabled     = 'True'
+        }
+        if (-not [string]::IsNullOrWhiteSpace($ResolvedAgentPath)) {
+            $tunnelParams['Program'] = $ResolvedAgentPath
+        }
+        if (Test-IsIpv4Address -Candidate $ServerHostValue) {
+            $tunnelParams['RemoteAddress'] = $ServerHostValue.Trim()
+        }
+        New-NetFirewallRule @tunnelParams | Out-Null
+
+        $dohAllowParams = @{
+            DisplayName = 'TetherGuard-Allow-Agent-Upstream-DoH'
+            Group       = $script:FirewallGroup
+            Direction   = 'Outbound'
+            Action      = 'Allow'
+            Protocol    = 'TCP'
+            RemotePort  = @('443', '853', '53')
+            Profile     = 'Any'
+            Enabled     = 'True'
+        }
+        if (-not [string]::IsNullOrWhiteSpace($ResolvedAgentPath)) {
+            $dohAllowParams['Program'] = $ResolvedAgentPath
+        }
+        New-NetFirewallRule @dohAllowParams | Out-Null
+
+        $udpAllowParams = @{
+            DisplayName = 'TetherGuard-Allow-Agent-Upstream-UDP'
+            Group       = $script:FirewallGroup
+            Direction   = 'Outbound'
+            Action      = 'Allow'
+            Protocol    = 'UDP'
+            RemotePort  = @('53', '853')
+            Profile     = 'Any'
+            Enabled     = 'True'
+        }
+        if (-not [string]::IsNullOrWhiteSpace($ResolvedAgentPath)) {
+            $udpAllowParams['Program'] = $ResolvedAgentPath
+        }
+        New-NetFirewallRule @udpAllowParams | Out-Null
+
+        # 2. Block direct external DNS/DoT/DoQ (UDP/TCP 53 and UDP/TCP 853) outside loopback + protected upstream IPs
+        New-NetFirewallRule -DisplayName 'TetherGuard-Block-External-DNS-UDP53' `
+            -Group $script:FirewallGroup -Direction Outbound -Action Block `
+            -Protocol UDP -RemotePort 53 -RemoteAddress $blockedExternalDnsRanges `
+            -Profile Any -Enabled True | Out-Null
+
+        New-NetFirewallRule -DisplayName 'TetherGuard-Block-External-DNS-TCP53' `
+            -Group $script:FirewallGroup -Direction Outbound -Action Block `
+            -Protocol TCP -RemotePort 53 -RemoteAddress $blockedExternalDnsRanges `
+            -Profile Any -Enabled True | Out-Null
+
+        New-NetFirewallRule -DisplayName 'TetherGuard-Block-External-DoT-TCP853' `
+            -Group $script:FirewallGroup -Direction Outbound -Action Block `
+            -Protocol TCP -RemotePort 853 -RemoteAddress $blockedExternalDnsRanges `
+            -Profile Any -Enabled True | Out-Null
+
+        New-NetFirewallRule -DisplayName 'TetherGuard-Block-External-DoQ-UDP853' `
+            -Group $script:FirewallGroup -Direction Outbound -Action Block `
+            -Protocol UDP -RemotePort 853 -RemoteAddress $blockedExternalDnsRanges `
+            -Profile Any -Enabled True | Out-Null
+
+        # 3. Block well-known third-party public DoH/DoT bypass resolvers (strictly disjoint from upstream IPs)
+        if ($publicDohBypassIps.Count -gt 0) {
+            New-NetFirewallRule -DisplayName 'TetherGuard-Block-Public-DoH-TCP' `
+                -Group $script:FirewallGroup -Direction Outbound -Action Block `
+                -Protocol TCP -RemotePort @('443', '853', '53') -RemoteAddress $publicDohBypassIps `
+                -Profile Any -Enabled True | Out-Null
+
+            New-NetFirewallRule -DisplayName 'TetherGuard-Block-Public-DoH-UDP' `
+                -Group $script:FirewallGroup -Direction Outbound -Action Block `
+                -Protocol UDP -RemotePort @('443', '853', '53') -RemoteAddress $publicDohBypassIps `
+                -Profile Any -Enabled True | Out-Null
+        }
+    }
+}
+
+function Invoke-RevertFirewallRules {
+    if (-not (Get-Command -Name 'Get-NetFirewallRule' -ErrorAction SilentlyContinue)) {
+        return
+    }
+    if ($PSCmdlet.ShouldProcess("Windows Firewall Group '$($script:FirewallGroup)'", 'Remove all TetherGuard firewall rules')) {
+        Get-NetFirewallRule -Group $script:FirewallGroup -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-ApplyServiceAndAclProvisioning {
+    param(
+        [string]$TargetDataDir,
+        [string]$TargetBinDir,
+        [string]$SvcName,
+        [string]$ResolvedAgentPath,
+        [string]$ResolvedHelperPath
+    )
+
+    # 1. Harden DataDir ACL: SYSTEM + Administrators Full Control ONLY (protects master.key & guard-agent.db)
+    if ($PSCmdlet.ShouldProcess($TargetDataDir, 'Create directory and lock NTFS ACL to SYSTEM and Administrators')) {
+        if (-not (Test-Path -LiteralPath $TargetDataDir)) {
+            New-Item -ItemType Directory -Path $TargetDataDir -Force | Out-Null
+        }
+        & icacls.exe $TargetDataDir /inheritance:r /grant:r 'NT AUTHORITY\SYSTEM:(OI)(CI)F' 'BUILTIN\Administrators:(OI)(CI)F' | Out-Null
+    }
+
+    # 2. Harden BinDir ACL: SYSTEM + Administrators Full Control, Users Read & Execute ONLY (for guard-helper.exe)
+    if ($PSCmdlet.ShouldProcess($TargetBinDir, 'Create directory and set NTFS ACL (Admins Full, Users Read/Execute)')) {
+        if (-not (Test-Path -LiteralPath $TargetBinDir)) {
+            New-Item -ItemType Directory -Path $TargetBinDir -Force | Out-Null
+        }
+        & icacls.exe $TargetBinDir /inheritance:r /grant:r 'NT AUTHORITY\SYSTEM:(OI)(CI)F' 'BUILTIN\Administrators:(OI)(CI)F' 'BUILTIN\Users:(OI)(CI)RX' | Out-Null
+    }
+
+    # 3. Install & harden TetherGuardAgent Windows Service if binary exists
+    if (-not [string]::IsNullOrWhiteSpace($ResolvedAgentPath) -and (Test-Path -LiteralPath $ResolvedAgentPath)) {
+        $svc = Get-Service -Name $SvcName -ErrorAction SilentlyContinue
+        if ($null -eq $svc) {
+            if ($PSCmdlet.ShouldProcess($SvcName, "Install Windows service using $ResolvedAgentPath --install")) {
+                & $ResolvedAgentPath --install | Out-Null
+            }
+        }
+        if ($PSCmdlet.ShouldProcess($SvcName, 'Configure SCM restart-on-failure recovery and tamper-resistant service SDDL')) {
+            & sc.exe failure $SvcName reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null
+            & sc.exe failureflag $SvcName 1 | Out-Null
+            & sc.exe sdset $SvcName $script:ServiceHardenedSddl | Out-Null
+        }
+    }
+
+    # 4. Register TetherGuardHelper logon Scheduled Task if binary exists
+    if (-not [string]::IsNullOrWhiteSpace($ResolvedHelperPath) -and (Test-Path -LiteralPath $ResolvedHelperPath)) {
+        if (Get-Command -Name 'Register-ScheduledTask' -ErrorAction SilentlyContinue) {
+            if ($PSCmdlet.ShouldProcess("$($script:HelperTaskFolder)$($script:HelperTaskName)", "Register logon task for $ResolvedHelperPath")) {
+                $action = New-ScheduledTaskAction -Execute $ResolvedHelperPath
+                $trigger = New-ScheduledTaskTrigger -AtLogOn
+                $principal = New-ScheduledTaskPrincipal -GroupId 'BUILTIN\Users' -RunLevel Limited
+                $settings = New-ScheduledTaskSettingsSet `
+                    -AllowStartIfOnBatteries `
+                    -DontStopIfGoingOnBatteries `
+                    -MultipleInstances Parallel `
+                    -RestartCount 3 `
+                    -RestartInterval (New-TimeSpan -Minutes 1) `
+                    -ExecutionTimeLimit ([TimeSpan]::Zero)
+                Register-ScheduledTask -TaskPath $script:HelperTaskFolder -TaskName $script:HelperTaskName `
+                    -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+            }
+        }
+    }
+}
+
+function Invoke-RevertServiceAndHelperTask {
+    if (Get-Command -Name 'Unregister-ScheduledTask' -ErrorAction SilentlyContinue) {
+        $task = $null
+        try {
+            $savedWhatIf = $WhatIfPreference
+            $WhatIfPreference = $false
+            try {
+                $task = Get-ScheduledTask -TaskPath $script:HelperTaskFolder -TaskName $script:HelperTaskName -ErrorAction SilentlyContinue
+            } finally {
+                $WhatIfPreference = $savedWhatIf
+            }
+        } catch {
+            $task = $null
+        }
+        if ($null -ne $task) {
+            if ($PSCmdlet.ShouldProcess("$($script:HelperTaskFolder)$($script:HelperTaskName)", 'Unregister TetherGuardHelper logon scheduled task')) {
+                Unregister-ScheduledTask -TaskPath $script:HelperTaskFolder -TaskName $script:HelperTaskName -Confirm:$false -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
+
+function Invoke-VerifyCompliance {
+    param(
+        [object[]]$Specs,
+        [string]$SvcName,
+        [string[]]$KidAccountNames = @(),
+        [switch]$SkipFirewallCheck,
+        [switch]$SkipAccountCheck
+    )
+
+    $results = New-Object System.Collections.Generic.List[object]
+
+    foreach ($spec in $Specs) {
+        $actual = $null
+        $ok = $false
+        if (Test-Path -LiteralPath $spec.Path) {
+            try {
+                $props = Get-ItemProperty -LiteralPath $spec.Path -Name $spec.Name -ErrorAction Stop
+                $actual = $props.($spec.Name)
+                $ok = ("$actual" -eq "$($spec.Value)")
+            } catch {
+                $ok = $false
+            }
+        }
+        $results.Add([PSCustomObject]@{
+            Section  = $spec.Section
+            Check    = "$($spec.Path)\$($spec.Name)"
+            Expected = "$($spec.Value)"
+            Actual   = if ($null -eq $actual) { '<missing>' } else { "$actual" }
+            Passed   = $ok
+        })
+    }
+
+    if (-not $SkipAccountCheck) {
+        $guest = Get-GuestAccountObject
+        $guestDisabled = ($null -eq $guest) -or (-not $guest.Enabled)
+        $results.Add([PSCustomObject]@{
+            Section  = 'Accounts'
+            Check    = 'Built-in Guest (-501) disabled'
+            Expected = 'Disabled'
+            Actual   = if ($guestDisabled) { 'Disabled' } else { 'Enabled' }
+            Passed   = $guestDisabled
+        })
+
+        if ($KidAccountNames.Count -gt 0) {
+            $adminNames = Get-LocalAdministratorNames
+            $roleCheck = Test-KidAccountRoles -KidAccountNames $KidAccountNames -AdminAccountNames $adminNames
+            $results.Add([PSCustomObject]@{
+                Section  = 'Accounts'
+                Check    = "Kid accounts are Standard Users ($($KidAccountNames -join ', '))"
+                Expected = 'Standard Users (not in S-1-5-32-544)'
+                Actual   = if ($roleCheck.Valid) { 'Standard Users' } else { "Admins: $($roleCheck.Violations -join ', ')" }
+                Passed   = $roleCheck.Valid
+            })
+        }
+    }
+
+    if (-not $SkipFirewallCheck -and (Get-Command -Name 'Get-NetFirewallRule' -ErrorAction SilentlyContinue)) {
+        $fwRules = @(Get-NetFirewallRule -Group $script:FirewallGroup -ErrorAction SilentlyContinue)
+        $ruleNames = @($fwRules | ForEach-Object { $_.DisplayName })
+        $requiredRules = @(
+            'TetherGuard-Allow-Agent-Tunnel',
+            'TetherGuard-Allow-Agent-Upstream-DoH',
+            'TetherGuard-Allow-Agent-Upstream-UDP',
+            'TetherGuard-Block-External-DNS-UDP53',
+            'TetherGuard-Block-External-DNS-TCP53',
+            'TetherGuard-Block-External-DoT-TCP853',
+            'TetherGuard-Block-External-DoQ-UDP853'
+        )
+        $missing = @($requiredRules | Where-Object { $ruleNames -notcontains $_ })
+        $results.Add([PSCustomObject]@{
+            Section  = 'Firewall'
+            Check    = "Windows Firewall Group '$($script:FirewallGroup)' rules (Allow agent + Block UDP/TCP 53 & 853)"
+            Expected = '>= 7 required rules'
+            Actual   = if ($missing.Count -eq 0) { "$($fwRules.Count) rules (all required present)" } else { "$($fwRules.Count) rules; missing: $($missing -join ', ')" }
+            Passed   = ($missing.Count -eq 0)
+        })
+    }
+
+    $svc = Get-Service -Name $SvcName -ErrorAction SilentlyContinue
+    $results.Add([PSCustomObject]@{
+        Section  = 'Service'
+        Check    = "Windows Service '$SvcName'"
+        Expected = 'Installed'
+        Actual   = if ($null -ne $svc) { $svc.Status.ToString() } else { '<not installed>' }
+        Passed   = ($null -ne $svc)
+    })
+
+    return ,$results.ToArray()
+}
+
+# ---------------------------------------------------------------------------
+# Entrypoint Execution (Skipped when dot-sourced with -LoadFunctionsOnly)
+# ---------------------------------------------------------------------------
+
+if ($LoadFunctionsOnly) {
+    return
+}
+
+$effectiveMode = if ($Revert) { 'Revert' } else { $Mode }
+
+$resolvedAgentPath = if ([string]::IsNullOrWhiteSpace($AgentBinaryPath)) {
+    Join-Path $DataDir 'guard-agent.exe'
+} else {
+    $AgentBinaryPath
+}
+$resolvedHelperPath = if ([string]::IsNullOrWhiteSpace($HelperBinaryPath)) {
+    Join-Path $BinDir 'guard-helper.exe'
+} else {
+    $HelperBinaryPath
+}
+$backupPath = Join-Path $DataDir 'lockdown-backup.json'
+
+$registrySpecs = Get-LockdownRegistrySpec `
+    -BlockAllDownloads:$BlockAllDownloads `
+    -AutoDenyStandardUserUac:$AutoDenyStandardUserUac `
+    -SkipBrowserPolicies:$SkipBrowserPolicies `
+    -SkipAccountHardening:$SkipAccountHardening
+
+if ($effectiveMode -eq 'Verify') {
+    $report = Invoke-VerifyCompliance `
+        -Specs $registrySpecs `
+        -SvcName $ServiceName `
+        -KidAccountNames $KidAccounts `
+        -SkipFirewallCheck:$SkipFirewall `
+        -SkipAccountCheck:$SkipAccountHardening
+    $passedCount = @($report | Where-Object { $_.Passed }).Count
+    $totalCount = $report.Count
+    Write-Output "TetherGuard Lockdown Compliance: $passedCount / $totalCount checks passed."
+    $report | Format-Table Section, Passed, Expected, Actual, Check -AutoSize
+    if ($passedCount -lt $totalCount) {
+        exit 1
+    }
+    exit 0
+}
+
+# Mutating modes (Apply / Revert) require elevation unless running in -WhatIf preview mode.
+if (-not $WhatIfPreference -and -not (Test-IsAdministrator)) {
+    throw "Mode '$effectiveMode' requires an elevated Administrator or SYSTEM PowerShell session (or pass -WhatIf for a dry-run preview)."
+}
+
+if ($effectiveMode -eq 'Apply') {
+    if (-not $WhatIfPreference) {
+        $savedNew = Save-LockdownBackup -BackupPath $backupPath -RegistrySpecs $registrySpecs
+        if ($savedNew) {
+            Write-Verbose "Saved pre-hardening baseline snapshot to '$backupPath'."
+        } else {
+            Write-Verbose "Existing baseline snapshot preserved at '$backupPath'."
+        }
+    } else {
+        Write-Output "[WHATIF] Would preserve or save baseline snapshot at '$backupPath'."
+    }
+
+    Invoke-ApplyRegistrySpecs -Specs $registrySpecs
+
+    if (-not $SkipAccountHardening) {
+        Invoke-ApplyAccountHardening -KidAccountNames $KidAccounts
+    }
+
+    if (-not $SkipFirewall) {
+        Invoke-ApplyFirewallRules `
+            -ResolvedAgentPath $resolvedAgentPath `
+            -ServerHostValue $ServerHost `
+            -TunnelPort $ServerTunnelPort `
+            -ProtectedUpstreamIps $UpstreamDnsIps `
+            -LanDnsAllowed:$AllowLanDns
+    }
+
+    if (-not $SkipServiceSetup) {
+        Invoke-ApplyServiceAndAclProvisioning `
+            -TargetDataDir $DataDir `
+            -TargetBinDir $BinDir `
+            -SvcName $ServiceName `
+            -ResolvedAgentPath $resolvedAgentPath `
+            -ResolvedHelperPath $resolvedHelperPath
+    }
+
+    Write-Output "TetherGuard Windows hardening ($effectiveMode) completed."
+} elseif ($effectiveMode -eq 'Revert') {
+    Invoke-RevertRegistrySpecs -BackupPath $backupPath -Specs $registrySpecs
+
+    if (-not $SkipFirewall) {
+        Invoke-RevertFirewallRules
+    }
+
+    if (-not $SkipServiceSetup) {
+        Invoke-RevertServiceAndHelperTask
+    }
+
+    Write-Output "TetherGuard Windows hardening ($effectiveMode) completed."
+}

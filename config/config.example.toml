@@ -1,8 +1,3 @@
----
-
-## 4. `config/config.example.toml`
-
-```toml
 schema_version = 1
 
 [server]
@@ -106,6 +101,8 @@ webhook_url_env = "TETHERGUARD_DISCORD_WEBHOOK"
 min_severity = "Medium"
 send_approval_requests = true
 interactive_bot_token_env = "TETHERGUARD_DISCORD_BOT_TOKEN"
+# Ed25519 application public key (hex) used to verify interactive Approve/Deny callbacks
+interaction_public_key_env = "TETHERGUARD_DISCORD_PUBLIC_KEY"
 
 [adapters.home_assistant]
 enabled = false
@@ -125,6 +122,11 @@ base_url = "http://192.168.1.2:3000"
 username_env = "TETHERGUARD_AGH_USER"
 password_env = "TETHERGUARD_AGH_PASS"
 sync_interval_secs = 120
+# Optional per-kid LAN client mappings (IPs, MACs, or CIDRs):
+# [[adapters.adguard_home.client_mappings]]
+# profile_id = "kid_younger"
+# client_name = "Younger-iPad-Switch"
+# ids = ["192.168.1.45", "aa:bb:cc:dd:ee:01"]
 
 [adapters.push]
 # Future Android companion app push sink: "ntfy" | "unifiedpush" | "fcm"

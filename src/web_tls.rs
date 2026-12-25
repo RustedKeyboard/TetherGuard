@@ -3,7 +3,7 @@ use rcgen::{
     date_time_ymd, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
     KeyUsagePurpose, SanType,
 };
-use tether_common::{pem_to_private_key_der, sha256_hex};
+use tether_core::{pem_to_private_key_der, sha256_hex};
 #[allow(deprecated)]
 use rustls::crypto::ring::default_provider;
 use rustls::ServerConfig;

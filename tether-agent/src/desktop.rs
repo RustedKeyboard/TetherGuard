@@ -10,8 +10,8 @@ use openh264::formats::{BgraSliceU8, RgbaSliceU8, YUVBuffer};
 #[cfg(feature = "desktop")]
 use openh264::{OpenH264API, Timestamp};
 #[cfg(feature = "desktop")]
-use tether_common::{FrameType, DESKTOP_WIRE_CODEC_H264, DESKTOP_WIRE_CODEC_JPEG_TILES};
-use tether_common::{ClientMessage, DesktopCodec, MonitorInfo, WireFrame};
+use tether_core::{FrameType, DESKTOP_WIRE_CODEC_H264, DESKTOP_WIRE_CODEC_JPEG_TILES};
+use tether_core::{ClientMessage, DesktopCodec, MonitorInfo, WireFrame};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "desktop")]

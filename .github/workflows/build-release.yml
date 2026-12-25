@@ -1,4 +1,4 @@
-name: Build & Release Tether (13 Agent Targets, Android APK, 4 Server Platforms)
+name: Build & Release TetherGuard (Multi-OS Server + Windows Client Bundles)
 
 on:
   push:
@@ -19,26 +19,16 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
-  build-agent-templates:
-    name: Build Agent Templates (${{ matrix.name }})
+  test-and-verify:
+    name: Test Workspace (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: windows-x64-x86
+          - name: windows-x64
             os: windows-latest
-          - name: windows-arm64
-            os: windows-11-arm
-          - name: macos-arm64-x64
-            os: macos-15-intel
           - name: linux-x64
-            os: ubuntu-24.04
-          - name: linux-arm64
-            os: ubuntu-24.04-arm
-          - name: linux-armv7-musl
-            os: ubuntu-24.04
-          - name: freebsd-x64
             os: ubuntu-24.04
 
     steps:
@@ -51,116 +41,30 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Install Linux x64 desktop & musl dependencies
+      - name: Install Linux workspace build dependencies
         if: matrix.name == 'linux-x64'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            pkg-config build-essential nasm musl-tools \
+            pkg-config build-essential nasm \
             libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev \
             libdbus-1-dev libxdo-dev libxkbcommon-dev \
             libpipewire-0.3-dev libwayland-dev libgbm-dev libdrm-dev \
             libegl-dev libgl-dev libgles-dev libclang-dev
 
-      - name: Install Linux ARM64 desktop & musl dependencies
-        if: matrix.name == 'linux-arm64'
+      - name: Check and test Rust workspace
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            pkg-config build-essential musl-tools \
-            libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev \
-            libdbus-1-dev libxdo-dev libxkbcommon-dev \
-            libpipewire-0.3-dev libwayland-dev libgbm-dev libdrm-dev \
-            libegl-dev libgl-dev libgles-dev libclang-dev
+          cargo check --workspace --all-targets
+          cargo test --workspace -- --test-threads=4
 
-      - name: Build Windows x64 & x86 agent templates
-        if: matrix.name == 'windows-x64-x86'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist-templates | Out-Null
-          cargo build --release -p tether-agent
-          Copy-Item target\release\tether-agent.exe dist-templates\tether-agent-windows-x64.exe
-          rustup target add i686-pc-windows-msvc
-          cargo build --release -p tether-agent --target i686-pc-windows-msvc
-          Copy-Item target\i686-pc-windows-msvc\release\tether-agent.exe dist-templates\tether-agent-windows-x86.exe
+      - name: Run Windows lockdown PowerShell syntax & unit tests
+        if: matrix.name == 'windows-x64'
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-windows-lockdown.ps1
 
-      - name: Build Windows ARM64 agent template
-        if: matrix.name == 'windows-arm64'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist-templates | Out-Null
-          cargo build --release -p tether-agent
-          Copy-Item target\release\tether-agent.exe dist-templates\tether-agent-windows-arm64.exe
-
-      - name: Build macOS ARM64 & Intel x64 agent templates
-        if: matrix.name == 'macos-arm64-x64'
-        run: |
-          mkdir -p dist-templates
-          brew install nasm
-          cargo build --release -p tether-agent
-          cp target/release/tether-agent dist-templates/tether-agent-macos-x64
-          rustup target add aarch64-apple-darwin
-          cargo build --release -p tether-agent --target aarch64-apple-darwin
-          cp target/aarch64-apple-darwin/release/tether-agent dist-templates/tether-agent-macos-arm64
-          chmod +x dist-templates/tether-agent-macos-arm64 dist-templates/tether-agent-macos-x64
-
-      - name: Build Linux x64 desktop, headless & static musl agent templates
-        if: matrix.name == 'linux-x64'
-        run: |
-          mkdir -p dist-templates
-          cargo build --release -p tether-agent
-          cp target/release/tether-agent dist-templates/tether-agent-linux-x64
-          cargo build --release -p tether-agent --no-default-features --target-dir target/headless
-          cp target/headless/release/tether-agent dist-templates/tether-agent-linux-x64-headless
-          rustup target add x86_64-unknown-linux-musl
-          CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release -p tether-agent --no-default-features --target x86_64-unknown-linux-musl --target-dir target/musl
-          cp target/musl/x86_64-unknown-linux-musl/release/tether-agent dist-templates/tether-agent-linux-x64-musl
-          chmod +x dist-templates/tether-agent-linux-x64 dist-templates/tether-agent-linux-x64-headless dist-templates/tether-agent-linux-x64-musl
-
-      - name: Build Linux ARM64 desktop, headless & static musl agent templates
-        if: matrix.name == 'linux-arm64'
-        run: |
-          mkdir -p dist-templates
-          cargo build --release -p tether-agent
-          cp target/release/tether-agent dist-templates/tether-agent-linux-arm64
-          cargo build --release -p tether-agent --no-default-features --target-dir target/headless
-          cp target/headless/release/tether-agent dist-templates/tether-agent-linux-arm64-headless
-          rustup target add aarch64-unknown-linux-musl
-          CC_aarch64_unknown_linux_musl=musl-gcc cargo build --release -p tether-agent --no-default-features --target aarch64-unknown-linux-musl --target-dir target/musl
-          cp target/musl/aarch64-unknown-linux-musl/release/tether-agent dist-templates/tether-agent-linux-arm64-musl
-          chmod +x dist-templates/tether-agent-linux-arm64 dist-templates/tether-agent-linux-arm64-headless dist-templates/tether-agent-linux-arm64-musl
-
-      - name: Install cross for ARMv7 musl & FreeBSD
-        if: matrix.name == 'linux-armv7-musl' || matrix.name == 'freebsd-x64'
-        run: |
-          cargo install cross --git https://github.com/cross-rs/cross --locked
-
-      - name: Build Linux ARMv7 32-bit static musl agent template
-        if: matrix.name == 'linux-armv7-musl'
-        run: |
-          mkdir -p dist-templates
-          cross build --release -p tether-agent --no-default-features --target armv7-unknown-linux-musleabihf
-          cp target/armv7-unknown-linux-musleabihf/release/tether-agent dist-templates/tether-agent-linux-armv7-musl
-          chmod +x dist-templates/tether-agent-linux-armv7-musl
-
-      - name: Build FreeBSD x64 headless agent template
-        if: matrix.name == 'freebsd-x64'
-        run: |
-          mkdir -p dist-templates
-          cross build --release -p tether-agent --no-default-features --target x86_64-unknown-freebsd
-          cp target/x86_64-unknown-freebsd/release/tether-agent dist-templates/tether-agent-freebsd-x64
-          chmod +x dist-templates/tether-agent-freebsd-x64
-
-      - name: Upload agent template artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: agent-template-${{ matrix.name }}
-          path: dist-templates/*
-          retention-days: 14
-
-  build-and-test-servers:
-    name: Build & Test Multi-OS Server (${{ matrix.name }})
-    needs: build-agent-templates
+  build-server:
+    name: Build guard-server (${{ matrix.name }})
+    needs: test-and-verify
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -173,7 +77,7 @@ jobs:
           - name: linux-arm64
             os: ubuntu-24.04-arm
           - name: macos-arm64
-            os: macos-15-intel
+            os: macos-14
 
     steps:
       - name: Checkout repository
@@ -185,233 +89,87 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Install Linux desktop build dependencies (for workspace tests)
-        if: matrix.name == 'linux-x64' || matrix.name == 'linux-arm64'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            pkg-config build-essential \
-            libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev \
-            libdbus-1-dev libxdo-dev libxkbcommon-dev \
-            libpipewire-0.3-dev libwayland-dev libgbm-dev libdrm-dev \
-            libegl-dev libgl-dev libgles-dev libclang-dev
-          if [ "${{ matrix.name }}" = "linux-x64" ]; then
-            sudo apt-get install -y nasm
-          fi
-
-      - name: Install macOS build dependencies
-        if: matrix.name == 'macos-arm64'
-        run: |
-          brew install nasm
-          rustup target add aarch64-apple-darwin
-
-      - name: Download all 13 agent templates
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: agent-template-*
-          path: bundled-templates
-          merge-multiple: true
-
-      - name: Ensure Unix template permissions
-        if: matrix.name != 'windows-x64'
-        run: |
-          ls -la bundled-templates
-          chmod +x bundled-templates/tether-agent-macos-* \
-            bundled-templates/tether-agent-linux-* \
-            bundled-templates/tether-agent-freebsd-*
-
-      - name: Run workspace tests (Windows)
+      - name: Build & package Windows guard-server
         if: matrix.name == 'windows-x64'
         shell: pwsh
-        env:
-          TETHER_AGENT_TEMPLATE_WINDOWS_X64: ${{ github.workspace }}\bundled-templates\tether-agent-windows-x64.exe
-          TETHER_AGENT_TEMPLATE_WINDOWS_ARM64: ${{ github.workspace }}\bundled-templates\tether-agent-windows-arm64.exe
-          TETHER_AGENT_TEMPLATE_WINDOWS_X86: ${{ github.workspace }}\bundled-templates\tether-agent-windows-x86.exe
-          TETHER_AGENT_TEMPLATE_MACOS_ARM64: ${{ github.workspace }}\bundled-templates\tether-agent-macos-arm64
-          TETHER_AGENT_TEMPLATE_MACOS_X64: ${{ github.workspace }}\bundled-templates\tether-agent-macos-x64
-          TETHER_AGENT_TEMPLATE_LINUX_X64: ${{ github.workspace }}\bundled-templates\tether-agent-linux-x64
-          TETHER_AGENT_TEMPLATE_LINUX_ARM64: ${{ github.workspace }}\bundled-templates\tether-agent-linux-arm64
-          TETHER_AGENT_TEMPLATE_LINUX_X64_HEADLESS: ${{ github.workspace }}\bundled-templates\tether-agent-linux-x64-headless
-          TETHER_AGENT_TEMPLATE_LINUX_ARM64_HEADLESS: ${{ github.workspace }}\bundled-templates\tether-agent-linux-arm64-headless
-          TETHER_AGENT_TEMPLATE_LINUX_X64_MUSL: ${{ github.workspace }}\bundled-templates\tether-agent-linux-x64-musl
-          TETHER_AGENT_TEMPLATE_LINUX_ARM64_MUSL: ${{ github.workspace }}\bundled-templates\tether-agent-linux-arm64-musl
-          TETHER_AGENT_TEMPLATE_LINUX_ARMV7_MUSL: ${{ github.workspace }}\bundled-templates\tether-agent-linux-armv7-musl
-          TETHER_AGENT_TEMPLATE_FREEBSD_X64: ${{ github.workspace }}\bundled-templates\tether-agent-freebsd-x64
         run: |
-          cargo test --workspace
-          cargo check -p tether-agent --no-default-features
+          cargo build --release -p guard-server
+          New-Item -ItemType Directory -Force -Path release-pkg\config | Out-Null
+          Copy-Item target\release\guard-server.exe release-pkg\guard-server.exe
+          Copy-Item config\* release-pkg\config\
+          Copy-Item DEPLOYMENT.md release-pkg\DEPLOYMENT.md
+          Compress-Archive -Path release-pkg\* -DestinationPath tetherguard-server-windows-x64.zip -Force
 
-      - name: Run workspace tests (Unix)
+      - name: Build & package Unix guard-server
         if: matrix.name != 'windows-x64'
-        env:
-          TETHER_AGENT_TEMPLATE_WINDOWS_X64: ${{ github.workspace }}/bundled-templates/tether-agent-windows-x64.exe
-          TETHER_AGENT_TEMPLATE_WINDOWS_ARM64: ${{ github.workspace }}/bundled-templates/tether-agent-windows-arm64.exe
-          TETHER_AGENT_TEMPLATE_WINDOWS_X86: ${{ github.workspace }}/bundled-templates/tether-agent-windows-x86.exe
-          TETHER_AGENT_TEMPLATE_MACOS_ARM64: ${{ github.workspace }}/bundled-templates/tether-agent-macos-arm64
-          TETHER_AGENT_TEMPLATE_MACOS_X64: ${{ github.workspace }}/bundled-templates/tether-agent-macos-x64
-          TETHER_AGENT_TEMPLATE_LINUX_X64: ${{ github.workspace }}/bundled-templates/tether-agent-linux-x64
-          TETHER_AGENT_TEMPLATE_LINUX_ARM64: ${{ github.workspace }}/bundled-templates/tether-agent-linux-arm64
-          TETHER_AGENT_TEMPLATE_LINUX_X64_HEADLESS: ${{ github.workspace }}/bundled-templates/tether-agent-linux-x64-headless
-          TETHER_AGENT_TEMPLATE_LINUX_ARM64_HEADLESS: ${{ github.workspace }}/bundled-templates/tether-agent-linux-arm64-headless
-          TETHER_AGENT_TEMPLATE_LINUX_X64_MUSL: ${{ github.workspace }}/bundled-templates/tether-agent-linux-x64-musl
-          TETHER_AGENT_TEMPLATE_LINUX_ARM64_MUSL: ${{ github.workspace }}/bundled-templates/tether-agent-linux-arm64-musl
-          TETHER_AGENT_TEMPLATE_LINUX_ARMV7_MUSL: ${{ github.workspace }}/bundled-templates/tether-agent-linux-armv7-musl
-          TETHER_AGENT_TEMPLATE_FREEBSD_X64: ${{ github.workspace }}/bundled-templates/tether-agent-freebsd-x64
         run: |
-          cargo test --workspace
-          cargo check -p tether-agent --no-default-features
+          cargo build --release -p guard-server
+          mkdir -p release-pkg/config
+          cp target/release/guard-server release-pkg/guard-server
+          chmod +x release-pkg/guard-server
+          cp config/* release-pkg/config/
+          cp DEPLOYMENT.md release-pkg/DEPLOYMENT.md
+          tar -czf tetherguard-server-${{ matrix.name }}.tar.gz -C release-pkg .
 
-      - name: Build & package Windows multi-OS server
-        if: matrix.name == 'windows-x64'
-        shell: pwsh
-        env:
-          TETHER_AGENT_TEMPLATE_WINDOWS_X64: ${{ github.workspace }}\bundled-templates\tether-agent-windows-x64.exe
-          TETHER_AGENT_TEMPLATE_WINDOWS_ARM64: ${{ github.workspace }}\bundled-templates\tether-agent-windows-arm64.exe
-          TETHER_AGENT_TEMPLATE_WINDOWS_X86: ${{ github.workspace }}\bundled-templates\tether-agent-windows-x86.exe
-          TETHER_AGENT_TEMPLATE_MACOS_ARM64: ${{ github.workspace }}\bundled-templates\tether-agent-macos-arm64
-          TETHER_AGENT_TEMPLATE_MACOS_X64: ${{ github.workspace }}\bundled-templates\tether-agent-macos-x64
-          TETHER_AGENT_TEMPLATE_LINUX_X64: ${{ github.workspace }}\bundled-templates\tether-agent-linux-x64
-          TETHER_AGENT_TEMPLATE_LINUX_ARM64: ${{ github.workspace }}\bundled-templates\tether-agent-linux-arm64
-          TETHER_AGENT_TEMPLATE_LINUX_X64_HEADLESS: ${{ github.workspace }}\bundled-templates\tether-agent-linux-x64-headless
-          TETHER_AGENT_TEMPLATE_LINUX_ARM64_HEADLESS: ${{ github.workspace }}\bundled-templates\tether-agent-linux-arm64-headless
-          TETHER_AGENT_TEMPLATE_LINUX_X64_MUSL: ${{ github.workspace }}\bundled-templates\tether-agent-linux-x64-musl
-          TETHER_AGENT_TEMPLATE_LINUX_ARM64_MUSL: ${{ github.workspace }}\bundled-templates\tether-agent-linux-arm64-musl
-          TETHER_AGENT_TEMPLATE_LINUX_ARMV7_MUSL: ${{ github.workspace }}\bundled-templates\tether-agent-linux-armv7-musl
-          TETHER_AGENT_TEMPLATE_FREEBSD_X64: ${{ github.workspace }}\bundled-templates\tether-agent-freebsd-x64
-        run: |
-          cargo build --release --bin tether-server
-          New-Item -ItemType Directory -Force -Path release-pkg | Out-Null
-          Copy-Item target\release\tether-server.exe release-pkg\tether-server.exe
-          Copy-Item README.md release-pkg\README.md
-          Compress-Archive -Path release-pkg\* -DestinationPath tether-server-windows-x64.zip -Force
-
-      - name: Build & package Unix multi-OS server
-        if: matrix.name != 'windows-x64'
-        env:
-          TETHER_AGENT_TEMPLATE_WINDOWS_X64: ${{ github.workspace }}/bundled-templates/tether-agent-windows-x64.exe
-          TETHER_AGENT_TEMPLATE_WINDOWS_ARM64: ${{ github.workspace }}/bundled-templates/tether-agent-windows-arm64.exe
-          TETHER_AGENT_TEMPLATE_WINDOWS_X86: ${{ github.workspace }}/bundled-templates/tether-agent-windows-x86.exe
-          TETHER_AGENT_TEMPLATE_MACOS_ARM64: ${{ github.workspace }}/bundled-templates/tether-agent-macos-arm64
-          TETHER_AGENT_TEMPLATE_MACOS_X64: ${{ github.workspace }}/bundled-templates/tether-agent-macos-x64
-          TETHER_AGENT_TEMPLATE_LINUX_X64: ${{ github.workspace }}/bundled-templates/tether-agent-linux-x64
-          TETHER_AGENT_TEMPLATE_LINUX_ARM64: ${{ github.workspace }}/bundled-templates/tether-agent-linux-arm64
-          TETHER_AGENT_TEMPLATE_LINUX_X64_HEADLESS: ${{ github.workspace }}/bundled-templates/tether-agent-linux-x64-headless
-          TETHER_AGENT_TEMPLATE_LINUX_ARM64_HEADLESS: ${{ github.workspace }}/bundled-templates/tether-agent-linux-arm64-headless
-          TETHER_AGENT_TEMPLATE_LINUX_X64_MUSL: ${{ github.workspace }}/bundled-templates/tether-agent-linux-x64-musl
-          TETHER_AGENT_TEMPLATE_LINUX_ARM64_MUSL: ${{ github.workspace }}/bundled-templates/tether-agent-linux-arm64-musl
-          TETHER_AGENT_TEMPLATE_LINUX_ARMV7_MUSL: ${{ github.workspace }}/bundled-templates/tether-agent-linux-armv7-musl
-          TETHER_AGENT_TEMPLATE_FREEBSD_X64: ${{ github.workspace }}/bundled-templates/tether-agent-freebsd-x64
-        run: |
-          if [ "${{ matrix.name }}" = "macos-arm64" ]; then
-            cargo build --release --bin tether-server --target aarch64-apple-darwin
-            mkdir -p release-pkg
-            cp target/aarch64-apple-darwin/release/tether-server release-pkg/tether-server
-          else
-            cargo build --release --bin tether-server
-            mkdir -p release-pkg
-            cp target/release/tether-server release-pkg/tether-server
-          fi
-          chmod +x release-pkg/tether-server
-          cp README.md release-pkg/README.md
-          tar -czf tether-server-${{ matrix.name }}.tar.gz -C release-pkg tether-server README.md
-
-      - name: Upload server release artifact
+      - name: Upload guard-server release artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: tether-server-${{ matrix.name }}
+          name: tetherguard-server-${{ matrix.name }}
           path: |
-            tether-server-windows-x64.zip
-            tether-server-linux-x64.tar.gz
-            tether-server-linux-arm64.tar.gz
-            tether-server-macos-arm64.tar.gz
+            tetherguard-server-windows-x64.zip
+            tetherguard-server-linux-x64.tar.gz
+            tetherguard-server-linux-arm64.tar.gz
+            tetherguard-server-macos-arm64.tar.gz
           retention-days: 30
 
-  build-android-apk:
-    name: Build Android Companion APK (arm64-v8a + armeabi-v7a + x86_64)
-    runs-on: ubuntu-24.04
+  build-windows-client:
+    name: Build Windows Client Bundle (${{ matrix.name }})
+    needs: test-and-verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+          - name: windows-arm64
+            os: windows-11-arm
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up JDK 21
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: temurin
-          java-version: "21"
-
-      - name: Install Rust toolchain & Android targets
+      - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
-
-      - name: Build Rust JNI native libraries (.so)
+      - name: Build & package guard-agent, guard-helper, and lockdown script
+        shell: pwsh
         run: |
-          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT}}}"
-          echo "Using Android NDK: ${NDK_DIR}"
-          export ANDROID_NDK_HOME="${NDK_DIR}"
-          cargo ndk \
-            -t arm64-v8a \
-            -t armeabi-v7a \
-            -t x86_64 \
-            -o tether-android/app/src/main/jniLibs \
-            build --release -p tether-android-core --platform 26
-          ls -la tether-android/app/src/main/jniLibs/*
+          cargo build --release -p guard-agent -p guard-helper
+          New-Item -ItemType Directory -Force -Path release-pkg\config, release-pkg\scripts, upload-assets | Out-Null
+          Copy-Item target\release\guard-agent.exe release-pkg\guard-agent.exe
+          Copy-Item target\release\guard-helper.exe release-pkg\guard-helper.exe
+          Copy-Item scripts\windows-lockdown.ps1 release-pkg\scripts\windows-lockdown.ps1
+          Copy-Item config\* release-pkg\config\
+          Copy-Item DEPLOYMENT.md release-pkg\DEPLOYMENT.md
+          Compress-Archive -Path release-pkg\* -DestinationPath upload-assets\tetherguard-client-${{ matrix.name }}.zip -Force
+          Copy-Item target\release\guard-agent.exe upload-assets\guard-agent-${{ matrix.name }}.exe
+          Copy-Item target\release\guard-helper.exe upload-assets\guard-helper-${{ matrix.name }}.exe
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
-        with:
-          gradle-version: "9.9.4"
-
-      - name: Build Android APK & Play Store AAB
-        working-directory: tether-android
-        env:
-          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
-          TETHER_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          TETHER_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          TETHER_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          if [ -n "${ANDROID_KEYSTORE_B64}" ] && [ -n "${TETHER_KEYSTORE_PASSWORD}" ] && [ -n "${TETHER_KEY_ALIAS}" ] && [ -n "${TETHER_KEY_PASSWORD}" ]; then
-            echo "Release signing secrets detected — building signed release APK and Play Store AAB"
-            KEYSTORE_FILE="${RUNNER_TEMP}/tether-upload.jks"
-            trap 'rm -f "${KEYSTORE_FILE}"' EXIT
-            printf '%s' "${ANDROID_KEYSTORE_B64}" | base64 -d > "${KEYSTORE_FILE}"
-            export TETHER_KEYSTORE_PATH="${KEYSTORE_FILE}"
-            gradle assembleRelease bundleRelease --no-daemon
-            cp app/build/outputs/apk/release/app-release.apk ../tether-android-agent.apk
-            cp app/build/outputs/bundle/release/app-release.aab ../tether-android-agent.aab
-            rm -f "${KEYSTORE_FILE}"
-          else
-            echo "No release signing secrets configured — building debug APK and unsigned release AAB"
-            gradle assembleDebug bundleRelease --no-daemon
-            cp app/build/outputs/apk/debug/app-debug.apk ../tether-android-agent.apk
-            cp app/build/outputs/bundle/release/app-release.aab ../tether-android-agent-unsigned.aab
-          fi
-          ls -lh ../tether-android-agent*.apk ../tether-android-agent*.aab
-
-      - name: Upload Android APK artifact
+      - name: Upload Windows client release artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: tether-android-agent-apk
-          path: tether-android-agent.apk
-          retention-days: 30
-
-      - name: Upload Play Store AAB artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: android-play-store-aab
-          path: tether-android-agent*.aab
+          name: tetherguard-client-${{ matrix.name }}
+          path: upload-assets/*
           retention-days: 30
 
   publish-release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-and-test-servers, build-android-apk]
+    needs: [build-server, build-windows-client]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -421,7 +179,7 @@ jobs:
       - name: Download release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: tether-*
+          pattern: tetherguard-*
           path: release-assets
           merge-multiple: true
 
@@ -440,5 +198,6 @@ jobs:
         run: |
           gh release create "${GITHUB_REF_NAME}" release-assets/* \
             --repo "${{ github.repository }}" \
-            --title "Tether ${GITHUB_REF_NAME}" \
+            --title "TetherGuard ${GITHUB_REF_NAME}" \
+            --latest \
             --generate-notes

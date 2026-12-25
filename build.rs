@@ -285,8 +285,8 @@ fn main() {
     println!("cargo:rerun-if-changed=tether-agent/Cargo.toml");
     println!("cargo:rerun-if-changed=tether-agent/build.rs");
     println!("cargo:rerun-if-changed=tether-agent/src");
-    println!("cargo:rerun-if-changed=tether-common/Cargo.toml");
-    println!("cargo:rerun-if-changed=tether-common/src");
+    println!("cargo:rerun-if-changed=crates/tether-core/Cargo.toml");
+    println!("cargo:rerun-if-changed=crates/tether-core/src");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));

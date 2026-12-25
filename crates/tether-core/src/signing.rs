@@ -1,9 +1,9 @@
-use ring::digest;
-use ring::signature::{self, Ed25519KeyPair};
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use crate::pki::{
+    parse_group_id_from_sni, pem_to_private_key_der, pem_to_single_cert_der,
+};
+use ring::rand::SystemRandom;
+use ring::signature::{self, Ed25519KeyPair, KeyPair as RingKeyPair};
 use serde::{Deserialize, Serialize};
-use std::io::Cursor;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Magic footer appended to the very end of every server-generated client executable.
 pub const TRAILER_MAGIC: &[u8; 8] = b"TTHCFG01";
@@ -13,10 +13,120 @@ pub const TRAILER_FIXED_LEN: usize = SIGNATURE_LEN + LEN_FIELD_BYTES + TRAILER_M
 pub const MAX_PAYLOAD_LEN: usize = 128 * 1024;
 pub const STAMPED_CONFIG_VERSION: u32 = 1;
 
-/// Maximum binary wire frame payload (4 MiB — supports high-res keyframes & chunked files).
-pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
-/// File transfer chunk size (128 KiB).
-pub const FILE_CHUNK_SIZE: usize = 128 * 1024;
+/// Prefix for compact gzip + base64url mobile pairing URIs (fits in a single QR code).
+pub const PROFILE_URI_PREFIX: &str = "tethercfg1:";
+
+/// Reusable Ed25519 signing keypair backed by `ring` PKCS#8 DER material.
+/// Used for detached signatures (binary updates, `AllowInstalls` tokens, and client profiles).
+pub struct Ed25519SigningKey {
+    pkcs8_der: Vec<u8>,
+    key_pair: Ed25519KeyPair,
+}
+
+impl Ed25519SigningKey {
+    /// Generate a fresh random Ed25519 signing keypair.
+    pub fn generate() -> Result<Self, String> {
+        let rng = SystemRandom::new();
+        let doc = Ed25519KeyPair::generate_pkcs8(&rng)
+            .map_err(|_| "Failed to generate Ed25519 signing keypair".to_string())?;
+        Self::from_pkcs8_der(doc.as_ref())
+    }
+
+    /// Load an Ed25519 signing keypair from PKCS#8 DER bytes.
+    pub fn from_pkcs8_der(pkcs8_der: &[u8]) -> Result<Self, String> {
+        let key_pair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(pkcs8_der)
+            .map_err(|e| format!("Failed to load Ed25519 PKCS#8 DER key: {}", e))?;
+        Ok(Self {
+            pkcs8_der: pkcs8_der.to_vec(),
+            key_pair,
+        })
+    }
+
+    /// Load an Ed25519 signing keypair from PKCS#8 PEM text.
+    pub fn from_pkcs8_pem(pem: &str) -> Result<Self, String> {
+        let key_der = pem_to_private_key_der(pem)?;
+        Self::from_pkcs8_der(key_der.secret_der())
+    }
+
+    /// Return the underlying PKCS#8 DER bytes (keep secret!).
+    pub fn to_pkcs8_der(&self) -> &[u8] {
+        &self.pkcs8_der
+    }
+
+    /// Return the raw 32-byte Ed25519 public key.
+    pub fn public_key_bytes(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(self.key_pair.public_key().as_ref());
+        out
+    }
+
+    /// Return lowercase hex of the 32-byte Ed25519 public key.
+    pub fn public_key_hex(&self) -> String {
+        hex::encode(self.public_key_bytes())
+    }
+
+    /// Produce a detached 64-byte Ed25519 signature over `payload`.
+    pub fn sign(&self, payload: &[u8]) -> [u8; SIGNATURE_LEN] {
+        let sig = self.key_pair.sign(payload);
+        let mut out = [0u8; SIGNATURE_LEN];
+        out.copy_from_slice(sig.as_ref());
+        out
+    }
+
+    /// Produce a lowercase hex-encoded Ed25519 signature over `payload`.
+    pub fn sign_hex(&self, payload: &[u8]) -> String {
+        hex::encode(self.sign(payload))
+    }
+}
+
+/// Verify a detached 64-byte Ed25519 signature against a 32-byte raw public key.
+pub fn verify_ed25519_signature(
+    public_key_32: &[u8],
+    payload: &[u8],
+    signature_64: &[u8],
+) -> Result<(), String> {
+    if public_key_32.len() != 32 {
+        return Err(format!(
+            "Expected 32-byte Ed25519 public key, got {} bytes",
+            public_key_32.len()
+        ));
+    }
+    if signature_64.len() != SIGNATURE_LEN {
+        return Err(format!(
+            "Expected 64-byte Ed25519 signature, got {} bytes",
+            signature_64.len()
+        ));
+    }
+    let verifier = signature::UnparsedPublicKey::new(&signature::ED25519, public_key_32);
+    verifier
+        .verify(payload, signature_64)
+        .map_err(|_| "Ed25519 signature verification failed".to_string())
+}
+
+/// Verify a hex-encoded Ed25519 signature against a 32-byte raw public key.
+pub fn verify_ed25519_signature_hex(
+    public_key_32: &[u8],
+    payload: &[u8],
+    signature_hex: &str,
+) -> Result<(), String> {
+    let sig_bytes = hex::decode(signature_hex.trim())
+        .map_err(|e| format!("Invalid Ed25519 signature hex: {}", e))?;
+    verify_ed25519_signature(public_key_32, payload, &sig_bytes)
+}
+
+/// Extract the raw Ed25519 public key bytes from a DER-encoded X.509 certificate.
+pub fn extract_ed25519_pubkey_from_cert_der(cert_der: &[u8]) -> Result<Vec<u8>, String> {
+    let (_, cert) = x509_parser::parse_x509_certificate(cert_der)
+        .map_err(|e| format!("Failed to parse X.509 certificate: {}", e))?;
+    let pubkey = cert.public_key().subject_public_key.data.as_ref();
+    if pubkey.len() != 32 {
+        return Err(format!(
+            "Expected 32-byte Ed25519 public key in certificate, got {} bytes",
+            pubkey.len()
+        ));
+    }
+    Ok(pubkey.to_vec())
+}
 
 /// Desktop video codec preference selectable in the Client Generator and live toolbar.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -249,14 +359,23 @@ impl ClientTarget {
     pub fn download_filename(&self, safe_device: &str, short_key_id: &str) -> String {
         match self {
             Self::WindowsX64 => format!("tether-agent-{}-{}.exe", safe_device, short_key_id),
-            Self::WindowsArm64 => format!("tether-agent-{}-{}-arm64.exe", safe_device, short_key_id),
+            Self::WindowsArm64 => {
+                format!("tether-agent-{}-{}-arm64.exe", safe_device, short_key_id)
+            }
             Self::WindowsX86 => format!("tether-agent-{}-{}-x86.exe", safe_device, short_key_id),
-            Self::MacosArm64 => format!("tether-agent-{}-{}-macos-arm64", safe_device, short_key_id),
+            Self::MacosArm64 => {
+                format!("tether-agent-{}-{}-macos-arm64", safe_device, short_key_id)
+            }
             Self::MacosX64 => format!("tether-agent-{}-{}-macos-x64", safe_device, short_key_id),
             Self::LinuxX64 => format!("tether-agent-{}-{}-linux-x64", safe_device, short_key_id),
-            Self::LinuxArm64 => format!("tether-agent-{}-{}-linux-arm64", safe_device, short_key_id),
+            Self::LinuxArm64 => {
+                format!("tether-agent-{}-{}-linux-arm64", safe_device, short_key_id)
+            }
             Self::LinuxX64Headless => {
-                format!("tether-agent-{}-{}-linux-x64-headless", safe_device, short_key_id)
+                format!(
+                    "tether-agent-{}-{}-linux-x64-headless",
+                    safe_device, short_key_id
+                )
             }
             Self::LinuxArm64Headless => format!(
                 "tether-agent-{}-{}-linux-arm64-headless",
@@ -266,10 +385,16 @@ impl ClientTarget {
                 format!("tether-agent-{}-{}-linux-x64-musl", safe_device, short_key_id)
             }
             Self::LinuxArm64Musl => {
-                format!("tether-agent-{}-{}-linux-arm64-musl", safe_device, short_key_id)
+                format!(
+                    "tether-agent-{}-{}-linux-arm64-musl",
+                    safe_device, short_key_id
+                )
             }
             Self::LinuxArmv7Musl => {
-                format!("tether-agent-{}-{}-linux-armv7-musl", safe_device, short_key_id)
+                format!(
+                    "tether-agent-{}-{}-linux-armv7-musl",
+                    safe_device, short_key_id
+                )
             }
             Self::FreebsdX64 => {
                 format!("tether-agent-{}-{}-freebsd-x64", safe_device, short_key_id)
@@ -278,7 +403,7 @@ impl ClientTarget {
     }
 }
 
-/// Configuration stamped by `tether-server` into each generated client executable.
+/// Configuration stamped by the server into each generated client executable.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StampedClientConfig {
     pub version: u32,
@@ -300,741 +425,6 @@ pub struct StampedClientConfig {
     pub ca_cert_pem: String,
     pub client_cert_pem: String,
     pub client_key_pem: String,
-}
-
-/// Multiplexed binary wire frame types over the mTLS 1.3 connection AND browser WebSockets.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FrameType {
-    ControlJson = 0x01,
-    DesktopFrame = 0x02,
-    TerminalData = 0x03,
-    FileChunk = 0x04,
-    Thumbnail = 0x05,
-    UpdateChunk = 0x06,
-}
-
-impl FrameType {
-    pub fn from_u8(v: u8) -> Result<Self, String> {
-        match v {
-            0x01 => Ok(Self::ControlJson),
-            0x02 => Ok(Self::DesktopFrame),
-            0x03 => Ok(Self::TerminalData),
-            0x04 => Ok(Self::FileChunk),
-            0x05 => Ok(Self::Thumbnail),
-            0x06 => Ok(Self::UpdateChunk),
-            other => Err(format!("Unknown wire frame type: 0x{:02x}", other)),
-        }
-    }
-}
-
-/// Binary desktop frame codec byte inside `FrameType::DesktopFrame` payload.
-pub const DESKTOP_WIRE_CODEC_JPEG_TILES: u8 = 1;
-pub const DESKTOP_WIRE_CODEC_H264: u8 = 2;
-
-/// Flags inside `FrameType::FileChunk` payload.
-pub const FILE_FLAG_DATA: u8 = 0;
-pub const FILE_FLAG_EOF: u8 = 1;
-pub const FILE_FLAG_CANCEL: u8 = 2;
-
-#[derive(Clone, Debug)]
-pub struct WireFrame {
-    pub frame_type: FrameType,
-    pub payload: Vec<u8>,
-}
-
-impl WireFrame {
-    pub fn control<T: Serialize>(msg: &T) -> Result<Self, String> {
-        let payload =
-            serde_json::to_vec(msg).map_err(|e| format!("Serialize control JSON failed: {}", e))?;
-        if payload.len() > MAX_FRAME_BYTES {
-            return Err("Control JSON exceeds maximum frame size".to_string());
-        }
-        Ok(Self {
-            frame_type: FrameType::ControlJson,
-            payload,
-        })
-    }
-
-    pub fn terminal_data(session_id: u32, data: &[u8]) -> Self {
-        let mut payload = Vec::with_capacity(4 + data.len());
-        payload.extend_from_slice(&session_id.to_be_bytes());
-        payload.extend_from_slice(data);
-        Self {
-            frame_type: FrameType::TerminalData,
-            payload,
-        }
-    }
-
-    pub fn parse_terminal_data(payload: &[u8]) -> Result<(u32, &[u8]), String> {
-        if payload.len() < 4 {
-            return Err("Truncated terminal data frame".to_string());
-        }
-        let session_id = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-        Ok((session_id, &payload[4..]))
-    }
-
-    pub fn file_chunk(transfer_id: u32, seq: u32, flags: u8, data: &[u8]) -> Self {
-        let mut payload = Vec::with_capacity(9 + data.len());
-        payload.extend_from_slice(&transfer_id.to_be_bytes());
-        payload.extend_from_slice(&seq.to_be_bytes());
-        payload.push(flags);
-        payload.extend_from_slice(data);
-        Self {
-            frame_type: FrameType::FileChunk,
-            payload,
-        }
-    }
-
-    pub fn parse_file_chunk(payload: &[u8]) -> Result<(u32, u32, u8, &[u8]), String> {
-        if payload.len() < 9 {
-            return Err("Truncated file chunk frame".to_string());
-        }
-        let transfer_id = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-        let seq = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
-        let flags = payload[8];
-        Ok((transfer_id, seq, flags, &payload[9..]))
-    }
-
-    pub fn update_chunk(update_id: u32, seq: u32, flags: u8, data: &[u8]) -> Self {
-        let mut payload = Vec::with_capacity(9 + data.len());
-        payload.extend_from_slice(&update_id.to_be_bytes());
-        payload.extend_from_slice(&seq.to_be_bytes());
-        payload.push(flags);
-        payload.extend_from_slice(data);
-        Self {
-            frame_type: FrameType::UpdateChunk,
-            payload,
-        }
-    }
-
-    pub fn parse_update_chunk(payload: &[u8]) -> Result<(u32, u32, u8, &[u8]), String> {
-        Self::parse_file_chunk(payload)
-    }
-
-    /// Encode into `[frame_type: u8][payload_len: u32 BE][payload]` for mTLS stream.
-    pub fn to_wire_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(5 + self.payload.len());
-        out.push(self.frame_type as u8);
-        out.extend_from_slice(&(self.payload.len() as u32).to_be_bytes());
-        out.extend_from_slice(&self.payload);
-        out
-    }
-
-    /// Encode into `[frame_type: u8][payload]` for WebSocket binary messages (WS is already framed).
-    pub fn to_ws_binary(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(1 + self.payload.len());
-        out.push(self.frame_type as u8);
-        out.extend_from_slice(&self.payload);
-        out
-    }
-
-    pub fn from_ws_binary(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.is_empty() {
-            return Err("Empty WebSocket binary frame".to_string());
-        }
-        let frame_type = FrameType::from_u8(bytes[0])?;
-        if bytes.len() - 1 > MAX_FRAME_BYTES {
-            return Err("WebSocket binary frame exceeds maximum allowed size".to_string());
-        }
-        Ok(Self {
-            frame_type,
-            payload: bytes[1..].to_vec(),
-        })
-    }
-}
-
-pub async fn write_frame<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    frame: &WireFrame,
-) -> Result<(), String> {
-    if frame.payload.len() > MAX_FRAME_BYTES {
-        return Err(format!(
-            "Outbound frame payload {} exceeds max {}",
-            frame.payload.len(),
-            MAX_FRAME_BYTES
-        ));
-    }
-    let mut header = [0u8; 5];
-    header[0] = frame.frame_type as u8;
-    header[1..5].copy_from_slice(&(frame.payload.len() as u32).to_be_bytes());
-    if frame.payload.is_empty() {
-        writer
-            .write_all(&header)
-            .await
-            .map_err(|e| format!("Write frame header failed: {}", e))?;
-    } else if frame.payload.len() <= 4091 {
-        // Coalesce small frames (control JSON, input events, acks) into one single write
-        // so TLS/TCP never emits a separate 5-byte header record.
-        let mut stack_buf = [0u8; 4096];
-        let total = 5 + frame.payload.len();
-        stack_buf[..5].copy_from_slice(&header);
-        stack_buf[5..total].copy_from_slice(&frame.payload);
-        writer
-            .write_all(&stack_buf[..total])
-            .await
-            .map_err(|e| format!("Write frame failed: {}", e))?;
-    } else {
-        writer
-            .write_all(&header)
-            .await
-            .map_err(|e| format!("Write frame header failed: {}", e))?;
-        writer
-            .write_all(&frame.payload)
-            .await
-            .map_err(|e| format!("Write frame payload failed: {}", e))?;
-    }
-    writer
-        .flush()
-        .await
-        .map_err(|e| format!("Flush frame failed: {}", e))?;
-    Ok(())
-}
-
-pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<WireFrame>, String> {
-    let mut header = [0u8; 5];
-    match reader.read_exact(&mut header).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(format!("Read frame header failed: {}", e)),
-    }
-    let frame_type = FrameType::from_u8(header[0])?;
-    let payload_len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
-    if payload_len > MAX_FRAME_BYTES {
-        return Err(format!(
-            "Incoming frame length {} exceeds limit {}",
-            payload_len, MAX_FRAME_BYTES
-        ));
-    }
-    let mut payload = vec![0u8; payload_len];
-    if payload_len > 0 {
-        reader
-            .read_exact(&mut payload)
-            .await
-            .map_err(|e| format!("Read frame payload failed: {}", e))?;
-    }
-    Ok(Some(WireFrame {
-        frame_type,
-        payload,
-    }))
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MonitorInfo {
-    pub index: usize,
-    pub name: String,
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-    pub is_primary: bool,
-    pub scale_factor: f32,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MouseButtonKind {
-    Left,
-    Right,
-    Middle,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum RemoteInput {
-    MouseMove {
-        /// Normalized [0.0, 1.0] X within the active monitor
-        nx: f64,
-        /// Normalized [0.0, 1.0] Y within the active monitor
-        ny: f64,
-    },
-    MouseDown {
-        nx: f64,
-        ny: f64,
-        button: MouseButtonKind,
-    },
-    MouseUp {
-        nx: f64,
-        ny: f64,
-        button: MouseButtonKind,
-    },
-    MouseWheel {
-        dx: i32,
-        dy: i32,
-    },
-    KeyDown {
-        code: String,
-        #[serde(default)]
-        key: String,
-    },
-    KeyUp {
-        code: String,
-        #[serde(default)]
-        key: String,
-    },
-    Text {
-        text: String,
-    },
-    Shortcut {
-        /// e.g. "win", "alt_tab", "ctrl_shift_esc", "ctrl_c", "ctrl_v", "esc"
-        name: String,
-    },
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct FsEntry {
-    pub name: String,
-    pub path: String,
-    pub is_dir: bool,
-    pub size: u64,
-    pub modified_epoch: u64,
-    pub readonly: bool,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct FsShortcut {
-    pub label: String,
-    pub path: String,
-}
-
-/// Live host telemetry reported alongside periodic client heartbeats.
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
-pub struct SystemTelemetry {
-    pub cpu_percent: f32,
-    pub mem_used_bytes: u64,
-    pub mem_total_bytes: u64,
-    pub disk_used_bytes: u64,
-    pub disk_total_bytes: u64,
-    pub system_uptime_secs: u64,
-    #[serde(default)]
-    pub local_ips: Vec<String>,
-    #[serde(default)]
-    pub os_version: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ProcessInfo {
-    pub pid: u32,
-    pub name: String,
-    pub cpu_percent: f32,
-    pub mem_bytes: u64,
-    pub status: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ServiceInfo {
-    pub name: String,
-    pub display_name: String,
-    pub state: String,
-    #[serde(default)]
-    pub start_type: String,
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ServiceAction {
-    Start,
-    Stop,
-    Restart,
-}
-
-impl ServiceAction {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Start => "start",
-            Self::Stop => "stop",
-            Self::Restart => "restart",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum PowerCommand {
-    Reboot,
-    Shutdown,
-    Lock,
-}
-
-impl PowerCommand {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Reboot => "reboot",
-            Self::Shutdown => "shutdown",
-            Self::Lock => "lock",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ScriptShell {
-    Powershell,
-    Cmd,
-    Bash,
-    Sh,
-}
-
-impl ScriptShell {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Powershell => "powershell",
-            Self::Cmd => "cmd",
-            Self::Bash => "bash",
-            Self::Sh => "sh",
-        }
-    }
-}
-
-/// Control messages sent from `tether-agent` to `tether-server` (or relayed to browser viewer).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ClientMessage {
-    Hello {
-        hostname: String,
-        os: String,
-        arch: String,
-        agent_version: String,
-        #[serde(default)]
-        desktop_codec: DesktopCodec,
-        #[serde(default)]
-        persistence_installed: bool,
-        #[serde(default)]
-        target_id: Option<String>,
-        #[serde(default)]
-        machine_id: Option<String>,
-    },
-    Heartbeat {
-        uptime_secs: u64,
-        #[serde(default)]
-        telemetry: Option<SystemTelemetry>,
-    },
-    PersistenceStatus {
-        installed: bool,
-        detail: String,
-    },
-    ProcListResult {
-        req_id: u32,
-        processes: Vec<ProcessInfo>,
-        #[serde(default)]
-        error: Option<String>,
-    },
-    SvcListResult {
-        req_id: u32,
-        services: Vec<ServiceInfo>,
-        #[serde(default)]
-        error: Option<String>,
-    },
-    SystemOpResult {
-        req_id: u32,
-        ok: bool,
-        detail: String,
-    },
-    ScriptResult {
-        job_id: String,
-        exit_code: Option<i32>,
-        stdout: String,
-        stderr: String,
-        duration_ms: u64,
-        timed_out: bool,
-    },
-    AgentUpdateStatus {
-        update_id: u32,
-        stage: String,
-        ok: bool,
-        detail: String,
-    },
-    ClipboardData {
-        req_id: u32,
-        text: String,
-        #[serde(default)]
-        error: Option<String>,
-    },
-    DesktopMonitors {
-        session_id: u32,
-        monitors: Vec<MonitorInfo>,
-        active_monitor: usize,
-        active_codec: DesktopCodec,
-    },
-    DesktopError {
-        session_id: u32,
-        error: String,
-    },
-    FsDrivesResult {
-        req_id: u32,
-        drives: Vec<String>,
-        shortcuts: Vec<FsShortcut>,
-    },
-    FsDirResult {
-        req_id: u32,
-        path: String,
-        entries: Vec<FsEntry>,
-        error: Option<String>,
-    },
-    FsOpResult {
-        req_id: u32,
-        ok: bool,
-        error: Option<String>,
-    },
-    FsDownloadMeta {
-        transfer_id: u32,
-        filename: String,
-        total_size: u64,
-    },
-    FsTransferComplete {
-        transfer_id: u32,
-        bytes: u64,
-        sha256: String,
-    },
-    FsTransferError {
-        transfer_id: u32,
-        error: String,
-    },
-    TermOpened {
-        session_id: u32,
-        shell: String,
-    },
-    TermClosed {
-        session_id: u32,
-        reason: String,
-    },
-    TermError {
-        session_id: u32,
-        error: String,
-    },
-}
-
-/// Control messages sent from `tether-server` (or browser viewer via WebSocket) to `tether-agent`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ServerMessage {
-    Welcome {
-        client_key_id: String,
-        group_id: String,
-        group_name: String,
-        permissions: Vec<String>,
-        heartbeat_interval_secs: u64,
-        #[serde(default = "default_thumbnail_interval")]
-        thumbnail_interval_secs: u64,
-    },
-    /// Issued when an agent connects using a reusable "Use Computer Name" fleet enrollment key.
-    /// The agent saves this unique per-machine mTLS identity locally and reconnects immediately.
-    EnrollIdentity {
-        client_key_id: String,
-        device_name: String,
-        client_cert_pem: String,
-        client_key_pem: String,
-    },
-    ThumbnailConfig {
-        interval_secs: u64,
-    },
-    SetPersistence {
-        enabled: bool,
-    },
-    HeartbeatAck {
-        server_time: u64,
-    },
-    Revoked {
-        reason: String,
-    },
-    Error {
-        message: String,
-    },
-    DesktopStart {
-        session_id: u32,
-        #[serde(default)]
-        monitor_index: usize,
-        #[serde(default)]
-        codec: DesktopCodec,
-        #[serde(default = "default_quality")]
-        quality: u8,
-        #[serde(default = "default_fps")]
-        fps: u8,
-        #[serde(default)]
-        max_width: Option<u16>,
-    },
-    DesktopUpdate {
-        session_id: u32,
-        #[serde(default)]
-        monitor_index: Option<usize>,
-        #[serde(default)]
-        codec: Option<DesktopCodec>,
-        #[serde(default)]
-        quality: Option<u8>,
-        #[serde(default)]
-        fps: Option<u8>,
-        #[serde(default)]
-        max_width: Option<u16>,
-    },
-    DesktopRequestKeyframe {
-        session_id: u32,
-    },
-    DesktopStop {
-        session_id: u32,
-    },
-    DesktopListMonitors {
-        session_id: u32,
-    },
-    ClipboardGet {
-        req_id: u32,
-    },
-    ClipboardSet {
-        req_id: u32,
-        text: String,
-    },
-    InputEvent {
-        session_id: u32,
-        event: RemoteInput,
-    },
-    FsListDrives {
-        req_id: u32,
-    },
-    FsListDir {
-        req_id: u32,
-        path: String,
-    },
-    FsMkdir {
-        req_id: u32,
-        path: String,
-    },
-    FsRename {
-        req_id: u32,
-        from: String,
-        to: String,
-    },
-    FsDelete {
-        req_id: u32,
-        path: String,
-        #[serde(default)]
-        recursive: bool,
-    },
-    FsDownloadStart {
-        transfer_id: u32,
-        path: String,
-    },
-    FsUploadStart {
-        transfer_id: u32,
-        dir: String,
-        filename: String,
-        total_size: u64,
-    },
-    FsTransferCancel {
-        transfer_id: u32,
-    },
-    TermOpen {
-        session_id: u32,
-        #[serde(default)]
-        shell: Option<String>,
-        #[serde(default = "default_cols")]
-        cols: u16,
-        #[serde(default = "default_rows")]
-        rows: u16,
-    },
-    TermResize {
-        session_id: u32,
-        cols: u16,
-        rows: u16,
-    },
-    TermClose {
-        session_id: u32,
-    },
-    ProcList {
-        req_id: u32,
-    },
-    ProcKill {
-        req_id: u32,
-        pid: u32,
-    },
-    SvcList {
-        req_id: u32,
-    },
-    SvcAction {
-        req_id: u32,
-        name: String,
-        action: ServiceAction,
-    },
-    PowerAction {
-        req_id: u32,
-        action: PowerCommand,
-    },
-    RunScript {
-        job_id: String,
-        shell: ScriptShell,
-        script: String,
-        #[serde(default = "default_script_timeout")]
-        timeout_secs: u64,
-    },
-    AgentUpdateStart {
-        update_id: u32,
-        target_version: String,
-        total_size: u64,
-        sha256: String,
-    },
-}
-
-fn default_script_timeout() -> u64 {
-    60
-}
-
-fn default_quality() -> u8 {
-    70
-}
-fn default_fps() -> u8 {
-    15
-}
-fn default_cols() -> u16 {
-    100
-}
-fn default_rows() -> u16 {
-    30
-}
-fn default_thumbnail_interval() -> u64 {
-    15
-}
-
-/// Compute lowercase hex SHA-256 digest.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let d = digest::digest(&digest::SHA256, bytes);
-    hex::encode(d.as_ref())
-}
-
-/// Parse a single X.509 certificate from PEM text into DER bytes.
-pub fn pem_to_single_cert_der(pem: &str) -> Result<CertificateDer<'static>, String> {
-    let mut cursor = Cursor::new(pem.as_bytes());
-    let mut certs = Vec::new();
-    for item in rustls_pemfile::certs(&mut cursor) {
-        let cert = item.map_err(|e| format!("Invalid certificate PEM: {}", e))?;
-        certs.push(cert);
-    }
-    if certs.len() != 1 {
-        return Err(format!(
-            "Expected exactly 1 certificate in PEM, found {}",
-            certs.len()
-        ));
-    }
-    Ok(certs.remove(0))
-}
-
-/// Parse a private key from PEM text into `PrivateKeyDer`.
-pub fn pem_to_private_key_der(pem: &str) -> Result<PrivateKeyDer<'static>, String> {
-    let mut cursor = Cursor::new(pem.as_bytes());
-    rustls_pemfile::private_key(&mut cursor)
-        .map_err(|e| format!("Invalid private key PEM: {}", e))?
-        .ok_or_else(|| "No private key found in PEM".to_string())
-}
-
-/// Extract the raw Ed25519 public key bytes from a DER-encoded X.509 certificate.
-pub fn extract_ed25519_pubkey_from_cert_der(cert_der: &[u8]) -> Result<Vec<u8>, String> {
-    let (_, cert) = x509_parser::parse_x509_certificate(cert_der)
-        .map_err(|e| format!("Failed to parse X.509 certificate: {}", e))?;
-    let pubkey = cert.public_key().subject_public_key.data.as_ref();
-    if pubkey.len() != 32 {
-        return Err(format!(
-            "Expected 32-byte Ed25519 public key in certificate, got {} bytes",
-            pubkey.len()
-        ));
-    }
-    Ok(pubkey.to_vec())
 }
 
 /// Strip an existing `TTHCFG01` trailer if present (safe idempotent template handling).
@@ -1063,7 +453,7 @@ pub fn strip_existing_trailer(exe_bytes: &[u8]) -> &[u8] {
     &exe_bytes[..exe_bytes.len() - total_trailer]
 }
 
-/// Stamp a `StampedClientConfig` onto the end of a `tether-agent` template binary,
+/// Stamp a `StampedClientConfig` onto the end of a client template binary,
 /// signed with the Key Group CA's Ed25519 private key (PKCS#8 DER).
 pub fn stamp_client_binary(
     template_bytes: &[u8],
@@ -1107,7 +497,9 @@ pub fn stamp_client_binary(
 /// Extract and cryptographically verify the stamped `StampedClientConfig` from a client binary.
 pub fn extract_and_verify_config(exe_bytes: &[u8]) -> Result<StampedClientConfig, String> {
     if exe_bytes.len() < TRAILER_FIXED_LEN {
-        return Err("Binary does not contain a valid server-stamped Tether configuration".to_string());
+        return Err(
+            "Binary does not contain a valid server-stamped Tether configuration".to_string(),
+        );
     }
 
     let magic_start = exe_bytes.len() - TRAILER_MAGIC.len();
@@ -1158,21 +550,15 @@ pub fn extract_and_verify_config(exe_bytes: &[u8]) -> Result<StampedClientConfig
 
     let ca_cert_der = pem_to_single_cert_der(&config.ca_cert_pem)?;
     let ca_pub_key = extract_ed25519_pubkey_from_cert_der(ca_cert_der.as_ref())?;
-    let verifier = signature::UnparsedPublicKey::new(&signature::ED25519, &ca_pub_key);
-    verifier
-        .verify(payload, sig_bytes)
-        .map_err(|_| {
-            "Stamped configuration signature verification failed (binary tampered)".to_string()
-        })?;
+    verify_ed25519_signature(&ca_pub_key, payload, sig_bytes).map_err(|_| {
+        "Stamped configuration signature verification failed (binary tampered)".to_string()
+    })?;
 
     let _ = pem_to_single_cert_der(&config.client_cert_pem)?;
     let _ = pem_to_private_key_der(&config.client_key_pem)?;
 
     Ok(config)
 }
-
-/// Prefix for compact gzip + base64url mobile pairing URIs (fits in a single QR code).
-pub const PROFILE_URI_PREFIX: &str = "tethercfg1:";
 
 /// Ed25519-signed portable client profile (`.tethercfg`) for mobile platforms (e.g. Android)
 /// where raw binary trailer stamping (`TTHCFG01`) does not apply.
@@ -1313,12 +699,9 @@ pub fn verify_signed_profile(profile: &SignedClientProfile) -> Result<StampedCli
     }
     let ca_cert_der = pem_to_single_cert_der(&config.ca_cert_pem)?;
     let ca_pub_key = extract_ed25519_pubkey_from_cert_der(ca_cert_der.as_ref())?;
-    let verifier = signature::UnparsedPublicKey::new(&signature::ED25519, &ca_pub_key);
-    verifier
-        .verify(profile.payload_json.as_bytes(), &sig_bytes)
-        .map_err(|_| {
-            "Profile signature verification failed (tampered or forged .tethercfg)".to_string()
-        })?;
+    verify_ed25519_signature(&ca_pub_key, profile.payload_json.as_bytes(), &sig_bytes).map_err(
+        |_| "Profile signature verification failed (tampered or forged .tethercfg)".to_string(),
+    )?;
     let _ = pem_to_single_cert_der(&config.client_cert_pem)?;
     let _ = pem_to_private_key_der(&config.client_key_pem)?;
     Ok(config)
@@ -1373,41 +756,29 @@ pub fn verify_profile_input(input: &str) -> Result<StampedClientConfig, String> 
     verify_signed_profile(&profile)
 }
 
-/// Derive the canonical SNI name for a Key Group ID.
-pub fn group_sni(group_id: &str) -> String {
-    format!("{}.tether.internal", group_id)
-}
-
-/// Extract the Key Group ID from a canonical SNI name (`<group_id>.tether.internal`).
-pub fn parse_group_id_from_sni(sni: &str) -> Option<&str> {
-    let id = sni.strip_suffix(".tether.internal")?;
-    if id.is_empty() || id.len() > 64 {
-        return None;
-    }
-    if id
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        Some(id)
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn sni_round_trip_and_rejection() {
-        assert_eq!(group_sni("grp_abc123"), "grp_abc123.tether.internal");
-        assert_eq!(
-            parse_group_id_from_sni("grp_abc123.tether.internal"),
-            Some("grp_abc123")
-        );
-        assert_eq!(parse_group_id_from_sni("evil.example.com"), None);
-        assert_eq!(parse_group_id_from_sni(".tether.internal"), None);
-        assert_eq!(parse_group_id_from_sni("../bad.tether.internal"), None);
+    fn detached_ed25519_sign_and_verify() {
+        let key = Ed25519SigningKey::generate().unwrap();
+        let pub_bytes = key.public_key_bytes();
+        let payload = b"allow-installs:kid-pc:expires=1798000000";
+
+        let sig = key.sign(payload);
+        assert!(verify_ed25519_signature(&pub_bytes, payload, &sig).is_ok());
+
+        let sig_hex = key.sign_hex(payload);
+        assert!(verify_ed25519_signature_hex(&pub_bytes, payload, &sig_hex).is_ok());
+
+        // Tampered payload fails.
+        assert!(verify_ed25519_signature(&pub_bytes, b"tampered", &sig).is_err());
+
+        // Reloading from PKCS#8 DER reproduces identical public key and valid verification.
+        let reloaded = Ed25519SigningKey::from_pkcs8_der(key.to_pkcs8_der()).unwrap();
+        assert_eq!(reloaded.public_key_bytes(), pub_bytes);
+        assert!(verify_ed25519_signature(&reloaded.public_key_bytes(), payload, &sig).is_ok());
     }
 
     #[test]
@@ -1418,21 +789,6 @@ mod tests {
     }
 
     #[test]
-    fn binary_frame_round_trip_and_ws_encoding() {
-        let term = WireFrame::terminal_data(42, b"hello\r\n");
-        let ws = term.to_ws_binary();
-        let parsed = WireFrame::from_ws_binary(&ws).unwrap();
-        assert_eq!(parsed.frame_type, FrameType::TerminalData);
-        let (sid, data) = WireFrame::parse_terminal_data(&parsed.payload).unwrap();
-        assert_eq!(sid, 42);
-        assert_eq!(data, b"hello\r\n");
-
-        let chunk = WireFrame::file_chunk(7, 3, FILE_FLAG_EOF, b"abc");
-        let (tid, seq, flags, bytes) = WireFrame::parse_file_chunk(&chunk.payload).unwrap();
-        assert_eq!((tid, seq, flags, bytes), (7, 3, FILE_FLAG_EOF, &b"abc"[..]));
-    }
-
-    #[test]
     fn base64url_round_trip_and_invalid_profile_rejected() {
         for sample in [b"".as_slice(), b"a", b"ab", b"abc", b"Tether-Android!"] {
             let enc = b64url_encode(sample);
@@ -1440,6 +796,9 @@ mod tests {
             assert_eq!(dec, sample);
         }
         assert!(verify_profile_input("tethercfg1:not_valid_gzip").is_err());
-        assert!(verify_profile_input(r#"{"format":"wrong","version":1,"payload_json":"{}","signature_hex":"00"}"#).is_err());
+        assert!(verify_profile_input(
+            r#"{"format":"wrong","version":1,"payload_json":"{}","signature_hex":"00"}"#
+        )
+        .is_err());
     }
 }

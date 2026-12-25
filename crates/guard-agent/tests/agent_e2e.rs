@@ -1,0 +1,845 @@
+use guard_agent::{
+    dispatch_server_command, read_ipc_message, serve_ipc_stream, write_ipc_message, ActiveSession,
+    AgentConfig, AgentStore, AgentToHelper, DnsProxyConfig, DnsProxyEvent, DnsRuntimeState,
+    DnsSinkholeMode, EnforcementEngine, GuardServerCommand, HelperToAgent, HostPlatform,
+    MockHostPlatform, MockUpstreamResolver, RunningDnsProxy, RunningProcess, UpstreamResolver,
+    VerifiedIpcPeer,
+};
+use guard_policy::{
+    AccountResolution, AllowInstallsClaims, BudgetState, DiscoveredAccount, LocalDate,
+    LocalDateTime, LocalTime, OfflineTotpConfig, OfflineTotpVerifier, PolicyDocument,
+    RulesDocument, Severity, SignedAllowInstallsToken, ADMIN_GROUP_SID,
+};
+use hickory_proto::op::{Message, MessageType, OpCode, Query};
+use hickory_proto::rr::{Name, RData, RecordType};
+use serde_json::json;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::str::FromStr;
+use std::sync::{Arc, RwLock};
+use tether_core::{Ed25519SigningKey, MasterKey, MasterKeySource};
+use tokio::io::BufReader;
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, Mutex};
+
+const EXAMPLE_POLICY_JSON: &str = include_str!("../../../config/policy.example.json");
+const EXAMPLE_RULES_TOML: &str = include_str!("../../../config/rules.example.toml");
+
+fn load_example_policy() -> PolicyDocument {
+    PolicyDocument::from_json_str(EXAMPLE_POLICY_JSON).expect("valid example policy.json")
+}
+
+fn load_example_rules() -> RulesDocument {
+    RulesDocument::from_toml_str(EXAMPLE_RULES_TOML).expect("valid example rules.toml")
+}
+
+fn test_master_key() -> MasterKey {
+    MasterKey::from_raw_bytes([0x42u8; 32], MasterKeySource::EnvVar("TEST_KEY".to_string()))
+}
+
+fn make_account(sid: &str, username: &str, is_admin: bool) -> DiscoveredAccount {
+    DiscoveredAccount {
+        sid: sid.to_string(),
+        username: username.to_string(),
+        machine_id: "KIDS-PC-01".to_string(),
+        is_admin,
+        group_sids: if is_admin {
+            vec![ADMIN_GROUP_SID.to_string()]
+        } else {
+            vec!["S-1-5-32-545".to_string()]
+        },
+    }
+}
+
+async fn send_udp_dns_query(server_addr: SocketAddr, domain: &str, rtype: RecordType) -> Message {
+    let sock = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind test udp client");
+    let mut msg = Message::new(0xBEEF, MessageType::Query, OpCode::Query);
+    msg.metadata.recursion_desired = true;
+    let fqdn = format!("{}.", domain.trim_end_matches('.'));
+    msg.add_query(Query::query(Name::from_str(&fqdn).unwrap(), rtype));
+    let wire = msg.to_vec().expect("encode dns query");
+
+    sock.send_to(&wire, server_addr).await.expect("send dns");
+    let mut buf = vec![0u8; 4096];
+    let (n, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        sock.recv_from(&mut buf),
+    )
+    .await
+    .expect("dns response timeout")
+    .expect("recv dns");
+    Message::from_vec(&buf[..n]).expect("decode dns response")
+}
+
+#[test]
+fn encrypted_sqlite_store_persists_across_restart_without_plaintext_leakage() {
+    let dir = std::env::temp_dir().join(format!(
+        "tetherguard_sqlite_test_{}",
+        uuid::Uuid::new_v4()
+    ));
+    let db_path = dir.join("guard-agent.db");
+    let policy = load_example_policy();
+    let dns_cfg = DnsProxyConfig::default();
+    let now = 1_766_500_000u64;
+
+    {
+        let store = AgentStore::open(&db_path, test_master_key()).expect("open sqlite");
+        store.save_policy(&policy, now).expect("save policy");
+        store
+            .save_rules_toml(EXAMPLE_RULES_TOML, now)
+            .expect("save rules");
+        store
+            .save_dns_config(&dns_cfg, now)
+            .expect("save dns config");
+        store
+            .save_offline_totp_secret("JBSWY3DPEHPK3PXP", now)
+            .expect("save totp secret");
+        store
+            .save_totp_last_used_step(58_883_333, now)
+            .expect("save totp step");
+        store
+            .arm_rollback_snapshot("rev-001", now, now + 60, &policy, &dns_cfg)
+            .expect("arm rollback");
+        store
+            .enqueue_outbox(
+                now,
+                "Alert",
+                &json!({"marker": "s3lf_harm_secret_payload_xyz"}),
+            )
+            .expect("enqueue outbox");
+
+        let mut b = BudgetState::default();
+        b.banked_minutes = 25;
+        b.chore_bonus_minutes = 20;
+        store
+            .save_budget_state("S-1-5-21-1-2-3-1005", "2026-12-24", &b, 1200)
+            .expect("save budget");
+    }
+
+    // Reopen fresh from disk and verify full round-trip.
+    {
+        let store = AgentStore::open(&db_path, test_master_key()).expect("reopen sqlite");
+        assert_eq!(store.load_policy().unwrap().unwrap(), policy);
+        assert_eq!(
+            store.load_rules().unwrap().unwrap().rules.len(),
+            load_example_rules().rules.len()
+        );
+        assert_eq!(store.load_dns_config().unwrap().unwrap(), dns_cfg);
+        assert_eq!(
+            store.load_offline_totp_secret().unwrap().as_deref(),
+            Some("JBSWY3DPEHPK3PXP")
+        );
+        assert_eq!(store.load_totp_last_used_step().unwrap(), Some(58_883_333));
+        assert_eq!(
+            store.load_rollback_snapshot().unwrap().unwrap().revision_id,
+            "rev-001"
+        );
+        let outbox = store.peek_outbox(10).unwrap();
+        assert_eq!(outbox.len(), 1);
+        assert_eq!(
+            outbox[0].payload_json["marker"],
+            "s3lf_harm_secret_payload_xyz"
+        );
+        let (loaded_budget, secs) = store
+            .load_budget_state("S-1-5-21-1-2-3-1005", "2026-12-24")
+            .unwrap();
+        assert_eq!(secs, 1200);
+        assert_eq!(loaded_budget.used_minutes, 20);
+        assert_eq!(loaded_budget.banked_minutes, 25);
+        assert_eq!(loaded_budget.chore_bonus_minutes, 20);
+    }
+
+    // Inspect raw bytes of the SQLite file (and WAL if present) to confirm sensitive data is encrypted at rest.
+    let mut raw_bytes = std::fs::read(&db_path).expect("read sqlite file");
+    let wal_path = dir.join("guard-agent.db-wal");
+    if wal_path.exists() {
+        raw_bytes.extend_from_slice(&std::fs::read(&wal_path).unwrap());
+    }
+    let raw_lossy = String::from_utf8_lossy(&raw_bytes);
+    assert!(
+        !raw_lossy.contains("JBSWY3DPEHPK3PXP"),
+        "TOTP secret must never appear in plaintext on disk"
+    );
+    assert!(
+        !raw_lossy.contains("s3lf_harm_secret_payload_xyz"),
+        "Alert outbox payload must never appear in plaintext on disk"
+    );
+    assert!(
+        !raw_lossy.contains("home-default-v1"),
+        "Policy JSON must never appear in plaintext on disk"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn embedded_hickory_dns_proxy_enforces_per_sid_rules_safesearch_homework_and_failsafe() {
+    let policy = load_example_policy();
+    let rules = load_example_rules();
+    let mut cfg = AgentConfig::default();
+    cfg.dns_proxy.sinkhole_mode = DnsSinkholeMode::ZeroIp;
+    cfg.dns_proxy.always_exempt_domains = vec!["family.adguard-dns.com".to_string()];
+
+    // Normal daytime slot (Mon 2026-12-07 12:00 — outside homework 15:30..17:00).
+    let clock_slot = Arc::new(RwLock::new(LocalDateTime::new(
+        LocalDate::new(2026, 12, 7).unwrap(),
+        LocalTime::new(12, 0).unwrap(),
+    )));
+    let clock_ref = Arc::clone(&clock_slot);
+
+    let mut rt_state = DnsRuntimeState::new(
+        policy,
+        Some(&rules),
+        cfg.self_protection_scope(),
+        DnsSinkholeMode::ZeroIp,
+    )
+    .expect("init dns runtime state");
+    rt_state.clock = Arc::new(move || *clock_ref.read().unwrap());
+    rt_state.active_console_resolution = AccountResolution::MatchedBound {
+        profile_id: "kid_younger".to_string(),
+    };
+    let shared_state = Arc::new(RwLock::new(rt_state));
+
+    let upstream = Arc::new(MockUpstreamResolver::new());
+    upstream.insert_a("cdn.discord.com", Ipv4Addr::new(162, 159, 135, 232));
+    upstream.insert_a("forcesafesearch.google.com", Ipv4Addr::new(216, 239, 38, 120));
+    upstream.insert_a("en.wikipedia.org", Ipv4Addr::new(208, 80, 154, 224));
+    upstream.insert_a("youtube.com", Ipv4Addr::new(142, 250, 190, 78));
+    upstream.insert_a("family.adguard-dns.com", Ipv4Addr::new(94, 140, 14, 15));
+
+    let mock_platform = Arc::new(MockHostPlatform::new());
+    let fallback_dns = vec![IpAddr::from([1, 1, 1, 3]), IpAddr::from([1, 0, 0, 3])];
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+
+    let proxy = RunningDnsProxy::start(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&shared_state),
+        Arc::clone(&upstream) as Arc<dyn UpstreamResolver>,
+        Some(ev_tx),
+        Some((
+            Arc::clone(&mock_platform) as Arc<dyn HostPlatform>,
+            fallback_dns.clone(),
+        )),
+    )
+    .await
+    .expect("start embedded hickory dns proxy");
+
+    assert_eq!(
+        mock_platform.state.lock().unwrap().configured_dns_history,
+        vec![vec![IpAddr::from([127, 0, 0, 1])]]
+    );
+
+    // 1. kid_younger has Discord disabled -> sinkholed to 0.0.0.0 (TTL 60s).
+    let resp = send_udp_dns_query(proxy.udp_addr, "cdn.discord.com", RecordType::A).await;
+    assert_eq!(resp.answers.len(), 1);
+    assert_eq!(resp.answers[0].ttl, 60);
+    assert_eq!(
+        resp.answers[0].data,
+        RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::UNSPECIFIED))
+    );
+    match ev_rx.try_recv().expect("blocked event") {
+        DnsProxyEvent::Blocked {
+            profile_id, domain, ..
+        } => {
+            assert_eq!(profile_id, "kid_younger");
+            assert_eq!(domain, "cdn.discord.com");
+        }
+        other => panic!("Expected Blocked event, got {:?}", other),
+    }
+
+    // 2. Switch active console to ExemptAdmin -> cdn.discord.com immediately resolves upstream!
+    shared_state.write().unwrap().active_console_resolution = AccountResolution::ExemptAdmin {
+        reason: "Windows Administrator",
+    };
+    let admin_resp = send_udp_dns_query(proxy.udp_addr, "cdn.discord.com", RecordType::A).await;
+    assert_eq!(admin_resp.answers.len(), 1);
+    assert_eq!(
+        admin_resp.answers[0].data,
+        RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(
+            162, 159, 135, 232
+        )))
+    );
+
+    // 3. Switch to kid_older (Discord enabled) -> cdn.discord.com resolves upstream!
+    shared_state.write().unwrap().active_console_resolution = AccountResolution::MatchedBound {
+        profile_id: "kid_older".to_string(),
+    };
+    let older_resp = send_udp_dns_query(proxy.udp_addr, "cdn.discord.com", RecordType::A).await;
+    assert_eq!(
+        older_resp.answers[0].data,
+        RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(
+            162, 159, 135, 232
+        )))
+    );
+
+    // 4. Switch back to kid_younger -> www.google.com gets SafeSearch CNAME + A record.
+    shared_state.write().unwrap().active_console_resolution = AccountResolution::MatchedBound {
+        profile_id: "kid_younger".to_string(),
+    };
+    let ss_resp = send_udp_dns_query(proxy.udp_addr, "www.google.com", RecordType::A).await;
+    assert_eq!(ss_resp.answers.len(), 2);
+    assert!(matches!(ss_resp.answers[0].data, RData::CNAME(ref c) if c.0.to_utf8().contains("forcesafesearch.google.com")));
+    assert_eq!(
+        ss_resp.answers[1].data,
+        RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(
+            216, 239, 38, 120
+        )))
+    );
+
+    // 5. Move clock into Homework Mode (Mon 16:00): Wikipedia & always_exempt_domains allowed, YouTube sinkholed.
+    *clock_slot.write().unwrap() = LocalDateTime::new(
+        LocalDate::new(2026, 12, 7).unwrap(),
+        LocalTime::new(16, 0).unwrap(),
+    );
+    let wiki_resp = send_udp_dns_query(proxy.udp_addr, "en.wikipedia.org", RecordType::A).await;
+    assert_eq!(
+        wiki_resp.answers[0].data,
+        RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(
+            208, 80, 154, 224
+        )))
+    );
+    let exempt_resp =
+        send_udp_dns_query(proxy.udp_addr, "family.adguard-dns.com", RecordType::A).await;
+    assert_eq!(
+        exempt_resp.answers[0].data,
+        RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(94, 140, 14, 15)))
+    );
+    let yt_resp = send_udp_dns_query(proxy.udp_addr, "youtube.com", RecordType::A).await;
+    assert_eq!(
+        yt_resp.answers[0].data,
+        RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::UNSPECIFIED))
+    );
+
+    // 6. Clean shutdown restores failsafe fallback DNS via DnsFailsafeGuard!
+    proxy.shutdown().await;
+    assert_eq!(
+        mock_platform.state.lock().unwrap().restored_dns_history,
+        vec![fallback_dns]
+    );
+}
+
+#[test]
+fn enforcement_loop_safety_invariants_install_blocker_trust_mode_rollback_and_clock_drift() {
+    let policy = load_example_policy();
+    let rules = load_example_rules();
+    let parent_signing_key = Ed25519SigningKey::generate().expect("generate ed25519 key");
+
+    let mut cfg = AgentConfig::default();
+    cfg.machine_id = "KIDS-PC-01".to_string();
+    cfg.dead_mans_switch_ack_secs = 60;
+    cfg.max_clock_drift_secs = 120;
+    cfg.tunnel.parent_signing_pubkey_hex = Some(hex::encode(parent_signing_key.public_key_bytes()));
+
+    let store = AgentStore::open_in_memory(test_master_key()).expect("in-memory sqlite");
+    let mock_platform = Arc::new(MockHostPlatform::new());
+    let dns_state = Arc::new(RwLock::new(
+        DnsRuntimeState::new(
+            policy.clone(),
+            Some(&rules),
+            cfg.self_protection_scope(),
+            DnsSinkholeMode::ZeroIp,
+        )
+        .unwrap(),
+    ));
+
+    let mut engine = EnforcementEngine::new(
+        cfg,
+        store,
+        Arc::clone(&mock_platform) as Arc<dyn HostPlatform>,
+        policy,
+        Some(rules),
+        Arc::clone(&dns_state),
+    )
+    .expect("build enforcement engine");
+
+    let admin_acct = make_account("S-1-5-21-100-200-300-1001", "ParentAdmin", true);
+    let kid1_acct = make_account("S-1-5-21-100-200-300-1005", "kid1", false);
+    let kid2_acct = make_account("S-1-5-21-100-200-300-1006", "kid2", false);
+    let guest_acct = make_account("S-1-5-21-100-200-300-1099", "guest_friend", false);
+
+    {
+        let mut st = mock_platform.state.lock().unwrap();
+        st.local_accounts = vec![
+            admin_acct.clone(),
+            kid1_acct.clone(),
+            kid2_acct.clone(),
+            guest_acct.clone(),
+        ];
+        st.active_sessions = vec![
+            ActiveSession {
+                session_id: 1,
+                account: admin_acct.clone(),
+                is_console_active: false,
+                is_locked: false,
+            },
+            ActiveSession {
+                session_id: 2,
+                account: kid1_acct.clone(),
+                is_console_active: true,
+                is_locked: false,
+            },
+            ActiveSession {
+                session_id: 3,
+                account: kid2_acct.clone(),
+                is_console_active: false,
+                is_locked: false,
+            },
+        ];
+        st.processes = vec![
+            // Admin session processes — MUST NEVER be terminated!
+            RunningProcess {
+                pid: 1001,
+                session_id: 1,
+                owner_sid: Some(admin_acct.sid.clone()),
+                exe_path: r"C:\Program Files\Brave\brave.exe".to_string(),
+                is_removable_drive: false,
+            },
+            RunningProcess {
+                pid: 1002,
+                session_id: 1,
+                owner_sid: Some(admin_acct.sid.clone()),
+                exe_path: r"C:\Users\ParentAdmin\Downloads\setup.exe".to_string(),
+                is_removable_drive: false,
+            },
+            // Self-protection binaries — MUST NEVER be terminated even inside kid session!
+            RunningProcess {
+                pid: 2000,
+                session_id: 2,
+                owner_sid: Some(kid1_acct.sid.clone()),
+                exe_path: r"C:\ProgramData\TetherGuard\guard-agent.exe".to_string(),
+                is_removable_drive: false,
+            },
+            RunningProcess {
+                pid: 2001,
+                session_id: 2,
+                owner_sid: Some(kid1_acct.sid.clone()),
+                exe_path: r"C:\ProgramData\TetherGuard\guard-helper.exe".to_string(),
+                is_removable_drive: false,
+            },
+            // Kid 1 violations: unapproved browser, off-window Roblox (Mon 12:00), unsigned Downloads installer.
+            RunningProcess {
+                pid: 2002,
+                session_id: 2,
+                owner_sid: Some(kid1_acct.sid.clone()),
+                exe_path: r"C:\Program Files\Brave\brave.exe".to_string(),
+                is_removable_drive: false,
+            },
+            RunningProcess {
+                pid: 2003,
+                session_id: 2,
+                owner_sid: Some(kid1_acct.sid.clone()),
+                exe_path: r"C:\Users\kid1\AppData\Local\Roblox\Versions\version-1\RobloxPlayerBeta.exe".to_string(),
+                is_removable_drive: false,
+            },
+            RunningProcess {
+                pid: 2004,
+                session_id: 2,
+                owner_sid: Some(kid1_acct.sid.clone()),
+                exe_path: r"C:\Users\kid1\Downloads\free_robux_setup.exe".to_string(),
+                is_removable_drive: false,
+            },
+            // Kid 2 (trust_mode: true): PowerShell (hard blocked!) + Steam game (soft-warned when budget=0).
+            RunningProcess {
+                pid: 3001,
+                session_id: 3,
+                owner_sid: Some(kid2_acct.sid.clone()),
+                exe_path: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_string(),
+                is_removable_drive: false,
+            },
+            RunningProcess {
+                pid: 3002,
+                session_id: 3,
+                owner_sid: Some(kid2_acct.sid.clone()),
+                exe_path: r"C:\Program Files (x86)\Steam\steamapps\common\Portal\portal.exe".to_string(),
+                is_removable_drive: false,
+            },
+        ];
+        st.file_hashes.insert(
+            r"C:\Users\kid1\Downloads\free_robux_setup.exe".to_string(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        );
+    }
+
+    // Pre-exhaust kid2's weekday budget (120m) so we can verify trust_mode soft warning on Portal.exe.
+    let mon_date = LocalDate::new(2026, 12, 7).unwrap();
+    let mut exhausted = BudgetState::default();
+    exhausted.used_minutes = 120;
+    engine
+        .store()
+        .save_budget_state(&kid2_acct.sid, &mon_date.to_string(), &exhausted, 120 * 60)
+        .unwrap();
+
+    // Tick 1: Monday 12:00 (inside daytime hours, outside Roblox 16:00..19:30).
+    let now_dt = LocalDateTime::new(mon_date, LocalTime::new(12, 0).unwrap());
+    let now_epoch = 1_765_108_800u64;
+    let report = engine
+        .run_enforcement_tick(now_dt, now_epoch, 5)
+        .expect("run enforcement tick 1");
+
+    // Verify automatic SID binding & Admin exemption.
+    assert!(engine
+        .policy()
+        .profile("kid_younger")
+        .unwrap()
+        .bound_accounts
+        .iter()
+        .any(|b| b.sid == kid1_acct.sid));
+    assert!(engine
+        .policy()
+        .profile("kid_older")
+        .unwrap()
+        .bound_accounts
+        .iter()
+        .any(|b| b.sid == kid2_acct.sid));
+    // Admin MUST NEVER be bound to any profile.
+    assert!(!engine
+        .policy()
+        .profiles
+        .iter()
+        .any(|p| p.bound_accounts.iter().any(|b| b.sid == admin_acct.sid)));
+
+    // Verify exact terminated PIDs:
+    // - Admin PIDs 1001, 1002 untouched
+    // - Self-protection PIDs 2000, 2001 untouched
+    // - Kid1 violations 2002 (brave), 2003 (off-window Roblox), 2004 (unsigned Downloads installer) KILLED
+    // - Kid2 PowerShell 3001 KILLED; Portal 3002 NOT killed (trust_mode soft-warn!)
+    assert!(!report.terminated_pids.contains(&1001));
+    assert!(!report.terminated_pids.contains(&1002));
+    assert!(!report.terminated_pids.contains(&2000));
+    assert!(!report.terminated_pids.contains(&2001));
+    assert!(report.terminated_pids.contains(&2002));
+    assert!(report.terminated_pids.contains(&2003));
+    assert!(report.terminated_pids.contains(&2004));
+    assert!(report.terminated_pids.contains(&3001));
+    assert!(!report.terminated_pids.contains(&3002));
+
+    // Verify trust_mode soft warning toast & outbox event for kid2 (session 3).
+    assert!(report
+        .toasts_by_session
+        .get(&3)
+        .is_some_and(|v| !v.is_empty()));
+    let outbox = engine.store().peek_outbox(50).unwrap();
+    assert!(outbox.iter().any(|e| e.event_kind == "AppSoftWarn"));
+    assert!(outbox
+        .iter()
+        .any(|e| e.event_kind == "UnassignedAccountDiscovered"
+            && e.payload_json["sid"] == guest_acct.sid));
+
+    // Now push a valid Ed25519 SignedAllowInstallsToken for kid1 + free_robux_setup.exe and re-launch PID 2005!
+    let claims = AllowInstallsClaims {
+        token_id: "tok-001".to_string(),
+        profile_id: "kid_younger".to_string(),
+        machine_id: "KIDS-PC-01".to_string(),
+        issued_by: "parent".to_string(),
+        issued_at_epoch: now_epoch,
+        expires_at_epoch: now_epoch + 1800,
+        reason: "Approved school installer".to_string(),
+        allowed_sha256: Some(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        ),
+    };
+    let signed_token = SignedAllowInstallsToken::sign(&claims, &parent_signing_key).unwrap();
+    dispatch_server_command(
+        &mut engine,
+        GuardServerCommand::PushAllowInstallsToken {
+            token: signed_token,
+        },
+        now_dt,
+        now_epoch + 1,
+    )
+    .expect("push allow token");
+
+    mock_platform
+        .state
+        .lock()
+        .unwrap()
+        .processes
+        .push(RunningProcess {
+            pid: 2005,
+            session_id: 2,
+            owner_sid: Some(kid1_acct.sid.clone()),
+            exe_path: r"C:\Users\kid1\Downloads\free_robux_setup.exe".to_string(),
+            is_removable_drive: false,
+        });
+
+    let report2 = engine
+        .run_enforcement_tick(now_dt, now_epoch + 5, 5)
+        .expect("run tick 2 with signed install token");
+    assert!(
+        !report2.terminated_pids.contains(&2005),
+        "Signed AllowInstallsToken must allow the matching installer"
+    );
+
+    // Tick 3: Curfew hours (Mon 21:00) -> kid1 session locked & hardware curfew applied, admin session untouched!
+    let curfew_dt = LocalDateTime::new(mon_date, LocalTime::new(21, 0).unwrap());
+    let report3 = engine
+        .run_enforcement_tick(curfew_dt, now_epoch + 10, 5)
+        .expect("run curfew tick");
+    assert!(report3.locked_sessions.contains(&2));
+    assert!(!report3.locked_sessions.contains(&1));
+    assert!(mock_platform
+        .state
+        .lock()
+        .unwrap()
+        .hardware_actions
+        .iter()
+        .any(|(sid, hw)| *sid == 2 && hw.disable_mic && hw.disable_webcam && hw.mute_audio));
+
+    // Dead-Man's Switch: push a broken policy update and fail to ACK within 60s -> automatic rollback!
+    let mut bad_policy = engine.policy().clone();
+    bad_policy.policy_id = "broken-unacked-rev".to_string();
+    dispatch_server_command(
+        &mut engine,
+        GuardServerCommand::PolicyPush {
+            revision_id: "rev-bad-99".to_string(),
+            policy: bad_policy,
+            dns_config: None,
+        },
+        curfew_dt,
+        now_epoch + 20,
+    )
+    .expect("stage bad policy");
+    assert_eq!(engine.policy().policy_id, "broken-unacked-rev");
+
+    let rolled_back = engine
+        .check_dead_mans_switch(now_epoch + 85)
+        .expect("check dead-man switch");
+    assert_eq!(rolled_back.as_deref(), Some("rev-bad-99"));
+    assert_eq!(engine.policy().policy_id, "home-default-v1");
+
+    // Clock-drift tamper detection (600s skew > 120s tolerance).
+    dispatch_server_command(
+        &mut engine,
+        GuardServerCommand::ServerTimeSync {
+            server_utc_epoch: now_epoch + 700,
+        },
+        curfew_dt,
+        now_epoch + 100,
+    )
+    .expect("server time sync");
+
+    let final_outbox = engine.store().peek_outbox(100).unwrap();
+    assert!(final_outbox
+        .iter()
+        .any(|e| e.event_kind == "RollbackOccurred"));
+    assert!(final_outbox
+        .iter()
+        .any(|e| e.event_kind == "ClockDriftTamper"
+            && e.payload_json["severity"] == json!(Severity::High)));
+}
+
+#[tokio::test]
+async fn helper_ipc_duplex_uia_alerts_offline_totp_antireplay_and_chores() {
+    let mut policy = load_example_policy();
+    let rules = load_example_rules();
+    let kid1_sid = "S-1-5-21-100-200-300-1005";
+    let kid1_acct = make_account(kid1_sid, "kid1", false);
+    guard_policy::bind_discovered_account(&mut policy, &kid1_acct, "2026-12-24T12:00:00Z")
+        .expect("bind kid1");
+
+    let cfg = AgentConfig::default();
+    let store = AgentStore::open_in_memory(test_master_key()).unwrap();
+    let mock_platform = Arc::new(MockHostPlatform::new());
+    let dns_state = Arc::new(RwLock::new(
+        DnsRuntimeState::new(
+            policy.clone(),
+            Some(&rules),
+            cfg.self_protection_scope(),
+            DnsSinkholeMode::ZeroIp,
+        )
+        .unwrap(),
+    ));
+
+    let mut engine = EnforcementEngine::new(
+        cfg,
+        store,
+        Arc::clone(&mock_platform) as Arc<dyn HostPlatform>,
+        policy,
+        Some(rules),
+        dns_state,
+    )
+    .unwrap();
+
+    let totp_secret = OfflineTotpVerifier::generate_secret_base32().unwrap();
+    let now_epoch = 1_766_500_020u64;
+    let now_dt = LocalDateTime::new(
+        LocalDate::new(2026, 12, 7).unwrap(),
+        LocalTime::new(14, 0).unwrap(),
+    );
+    engine
+        .set_offline_totp_secret(&totp_secret, now_epoch)
+        .unwrap();
+
+    let valid_code = OfflineTotpVerifier::from_base32_secret(&totp_secret, OfflineTotpConfig::default())
+        .unwrap()
+        .generate_at(now_epoch)
+        .unwrap();
+
+    let shared_engine = Arc::new(Mutex::new(engine));
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+
+    let peer = VerifiedIpcPeer {
+        pid: 4444,
+        session_id: 2,
+        user_sid: kid1_sid.to_string(),
+        group_sids: vec!["S-1-5-32-545".to_string()],
+    };
+
+    let handler_engine = Arc::clone(&shared_engine);
+    let handler = Arc::new(move |p: VerifiedIpcPeer, msg: HelperToAgent| {
+        let eng = Arc::clone(&handler_engine);
+        async move {
+            let mut guard = eng.lock().await;
+            guard
+                .handle_helper_message(p, msg, now_dt, now_epoch)
+                .unwrap()
+        }
+    });
+
+    let server_task = tokio::spawn(async move {
+        serve_ipc_stream(server_stream, peer, handler)
+            .await
+            .expect("ipc server stream clean exit");
+    });
+
+    let (client_r, mut client_w) = tokio::io::split(client_stream);
+    let mut client_reader = BufReader::new(client_r);
+
+    // 1. Hello -> StatusUpdate with transparency banner required on first login.
+    write_ipc_message(
+        &mut client_w,
+        &HelperToAgent::Hello {
+            helper_version: "0.1.0".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    let reply1: AgentToHelper = read_ipc_message(&mut client_reader)
+        .await
+        .unwrap()
+        .expect("hello reply");
+    match reply1 {
+        AgentToHelper::StatusUpdate {
+            profile_id,
+            transparency_banner_required,
+            ..
+        } => {
+            assert_eq!(profile_id.as_deref(), Some("kid_younger"));
+            assert!(transparency_banner_required);
+        }
+        other => panic!("Expected StatusUpdate, got {:?}", other),
+    }
+
+    // 2. UIA text sample with leetspeak self-harm triggers Critical Alert + SnapshotTrigger.
+    write_ipc_message(
+        &mut client_w,
+        &HelperToAgent::UiaTextSample {
+            process_name: "msedge.exe".to_string(),
+            window_title: "Chat".to_string(),
+            text: "thinking about s3lf h4rm tonight".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    let reply2: AgentToHelper = read_ipc_message(&mut client_reader)
+        .await
+        .unwrap()
+        .expect("snapshot trigger");
+    match reply2 {
+        AgentToHelper::SnapshotTrigger { rule_id, .. } => {
+            assert_eq!(rule_id, "safety_self_harm");
+        }
+        other => panic!("Expected SnapshotTrigger, got {:?}", other),
+    }
+
+    // 3. Offline TOTP unlock succeeds once, then replay of the exact same code is rejected!
+    write_ipc_message(
+        &mut client_w,
+        &HelperToAgent::OfflineTotpUnlockRequest {
+            code: valid_code.clone(),
+            duration_minutes: 30,
+        },
+    )
+    .await
+    .unwrap();
+    let reply3: AgentToHelper = read_ipc_message(&mut client_reader)
+        .await
+        .unwrap()
+        .expect("unlock granted");
+    assert!(matches!(
+        reply3,
+        AgentToHelper::UnlockResult { granted: true, .. }
+    ));
+
+    write_ipc_message(
+        &mut client_w,
+        &HelperToAgent::OfflineTotpUnlockRequest {
+            code: valid_code,
+            duration_minutes: 30,
+        },
+    )
+    .await
+    .unwrap();
+    let reply4: AgentToHelper = read_ipc_message(&mut client_reader)
+        .await
+        .unwrap()
+        .expect("unlock replay rejected");
+    assert!(matches!(
+        reply4,
+        AgentToHelper::UnlockResult { granted: false, .. }
+    ));
+
+    // 4. Chore completion grants +20m once and rejects duplicate beyond max_per_day=1.
+    write_ipc_message(
+        &mut client_w,
+        &HelperToAgent::ChoreCompletedRequest {
+            chore_id: "clean_room".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    let reply5: AgentToHelper = read_ipc_message(&mut client_reader)
+        .await
+        .unwrap()
+        .expect("chore granted");
+    assert!(matches!(
+        reply5,
+        AgentToHelper::ChoreResult {
+            granted: true,
+            reward_minutes: 20,
+            ..
+        }
+    ));
+
+    write_ipc_message(
+        &mut client_w,
+        &HelperToAgent::ChoreCompletedRequest {
+            chore_id: "clean_room".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    let reply6: AgentToHelper = read_ipc_message(&mut client_reader)
+        .await
+        .unwrap()
+        .expect("chore duplicate rejected");
+    assert!(matches!(
+        reply6,
+        AgentToHelper::ChoreResult { granted: false, .. }
+    ));
+
+    drop(client_w);
+    drop(client_reader);
+    server_task.await.unwrap();
+
+    // Confirm Critical Alert, OfflineTotpUnlock, OfflineTotpFailed, and ChoreCompleted landed in SQLite outbox.
+    let guard = shared_engine.lock().await;
+    let outbox = guard.store().peek_outbox(50).unwrap();
+    assert!(outbox.iter().any(|e| e.event_kind == "Alert"
+        && e.payload_json["rule_id"] == "safety_self_harm"
+        && e.payload_json["effective_severity"] == json!(Severity::Critical)));
+    assert!(outbox.iter().any(|e| e.event_kind == "OfflineTotpUnlock"));
+    assert!(outbox.iter().any(|e| e.event_kind == "OfflineTotpFailed"));
+    assert!(outbox.iter().any(|e| e.event_kind == "ChoreCompleted"));
+}

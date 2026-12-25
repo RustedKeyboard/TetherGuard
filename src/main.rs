@@ -5,11 +5,11 @@ mod alerts;
 mod audit;
 mod auth;
 mod backup;
-mod crypto;
+pub use tether_core::crypto;
 mod device_meta;
 mod jobs;
 mod persistence;
-mod pki;
+pub use tether_core::pki;
 mod updater;
 mod web_tls;
 mod ws_bridge;
@@ -31,7 +31,7 @@ use device_meta::DeviceMetaStore;
 use jobs::{JobStore, JobTargetResult};
 use persistence::ServerRuntimeConfig;
 use pki::PkiStore;
-use tether_common::{parse_group_id_from_sni, ClientTarget, DesktopCodec, ScriptShell, SystemTelemetry};
+use tether_core::{parse_group_id_from_sni, ClientTarget, DesktopCodec, ScriptShell, SystemTelemetry};
 use rustls::server::Acceptor;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -1088,7 +1088,7 @@ fn handle_keys_cli(args: &Args, action: KeysAction) -> Result<(), String> {
             println!("  Name:        {}", group.name);
             println!("  Permissions: {}", group.permissions.join(", "));
             println!("  CA SHA-256:  {}", group.ca_fingerprint_sha256);
-            println!("  Server SNI:  {}", tether_common::group_sni(&group.id));
+            println!("  Server SNI:  {}", tether_core::group_sni(&group.id));
         }
         KeysAction::ListGroups => {
             let groups = store.list_groups_public(|_| false);
@@ -5474,7 +5474,7 @@ fn handle_create_key_group(state: &AppState, body: &str) -> (u16, &'static str, 
                     "permissions": group.permissions,
                     "created_at": group.created_at,
                     "ca_fingerprint_sha256": group.ca_fingerprint_sha256,
-                    "server_sni": tether_common::group_sni(&group.id),
+                    "server_sni": tether_core::group_sni(&group.id),
                 }
             });
             (201, "Created", public.to_string())
@@ -6036,7 +6036,7 @@ fn trigger_single_client_update(
     };
 
     let size = exe_bytes.len();
-    let sha = tether_common::sha256_hex(&exe_bytes);
+    let sha = tether_core::sha256_hex(&exe_bytes);
     let update_id = state
         .sessions
         .dispatch_agent_update(key_id, SERVER_VERSION.to_string(), exe_bytes)
@@ -6201,7 +6201,7 @@ fn handle_generate_client_profile(
                     )
                 }
             };
-            let pairing_uri = match tether_common::encode_profile_uri(&profile) {
+            let pairing_uri = match tether_core::encode_profile_uri(&profile) {
                 Ok(u) => u,
                 Err(e) => {
                     return (
@@ -7116,7 +7116,7 @@ mod tests {
     use rcgen::{
         date_time_ymd, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
     };
-    use tether_common::{
+    use tether_core::{
         extract_and_verify_config, group_sni, pem_to_single_cert_der, sha256_hex, FrameType,
         ServerMessage, WireFrame, FILE_CHUNK_SIZE, FILE_FLAG_DATA, FILE_FLAG_EOF,
     };
@@ -7449,7 +7449,7 @@ mod tests {
         assert_eq!(cfg.fallback_server_addr.as_deref(), Some("127.0.0.1:8443"));
         assert_eq!(cfg.desktop_codec, DesktopCodec::H264);
 
-        let tamper_idx = exe.len() - tether_common::TRAILER_FIXED_LEN - 5;
+        let tamper_idx = exe.len() - tether_core::TRAILER_FIXED_LEN - 5;
         exe[tamper_idx] ^= 0xFF;
         assert!(extract_and_verify_config(&exe).is_err());
 
@@ -7754,7 +7754,7 @@ mod tests {
                 .with_root_certificates(roots)
                 .with_client_auth_cert(
                     vec![rogue_cert.der().clone()],
-                    tether_common::pem_to_private_key_der(&rogue_key.serialize_pem()).unwrap(),
+                    tether_core::pem_to_private_key_der(&rogue_key.serialize_pem()).unwrap(),
                 )
                 .unwrap();
 
@@ -7802,7 +7802,7 @@ mod tests {
                 .with_root_certificates(roots)
                 .with_client_auth_cert(
                     vec![pem_to_single_cert_der(&g1_cfg.client_cert_pem).unwrap()],
-                    tether_common::pem_to_private_key_der(&g1_cfg.client_key_pem).unwrap(),
+                    tether_core::pem_to_private_key_der(&g1_cfg.client_key_pem).unwrap(),
                 )
                 .unwrap();
             let mut tcp = std::net::TcpStream::connect(srv1.agent_addr).unwrap();
@@ -9789,8 +9789,8 @@ mod tests {
             fn on_clipboard_get(&self) -> Option<String> {
                 Some(self.clipboard.lock().unwrap().clone())
             }
-            fn on_telemetry_snapshot(&self) -> Option<tether_common::SystemTelemetry> {
-                Some(tether_common::SystemTelemetry {
+            fn on_telemetry_snapshot(&self) -> Option<tether_core::SystemTelemetry> {
+                Some(tether_core::SystemTelemetry {
                     cpu_percent: 12.5,
                     mem_used_bytes: 2 * 1024 * 1024 * 1024,
                     mem_total_bytes: 8 * 1024 * 1024 * 1024,
@@ -9844,7 +9844,7 @@ mod tests {
             .as_str()
             .unwrap()
             .replace("Pixel-Field-01", "Evil-Tampered");
-        assert!(tether_common::verify_profile_input(&tampered_json).is_err());
+        assert!(tether_core::verify_profile_input(&tampered_json).is_err());
 
         // Start real tether-android-core engine using the compact tethercfg1: pairing URI!
         let host = Arc::new(MockAndroidHost {
@@ -9900,10 +9900,10 @@ mod tests {
 
         let tap_msg = serde_json::to_string(&ServerMessage::InputEvent {
             session_id: 9,
-            event: tether_common::RemoteInput::MouseDown {
+            event: tether_core::RemoteInput::MouseDown {
                 nx: 0.42,
                 ny: 0.73,
-                button: tether_common::MouseButtonKind::Left,
+                button: tether_core::MouseButtonKind::Left,
             },
         })
         .unwrap();

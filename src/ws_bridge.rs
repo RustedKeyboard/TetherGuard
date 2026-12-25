@@ -2,7 +2,7 @@ use crate::agent_listener::ActiveSessions;
 use crate::audit::AuditLog;
 use crate::auth::{is_same_origin, AuthedUser, AuthManager};
 use futures_util::{SinkExt, StreamExt};
-use tether_common::{FrameType, ServerMessage, WireFrame};
+use tether_core::{FrameType, ServerMessage, WireFrame};
 use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
