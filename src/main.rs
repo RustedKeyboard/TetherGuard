@@ -10064,7 +10064,7 @@ mod tests {
         assert!(manifest_resp.contains("application/manifest+json"));
         let manifest_body = manifest_resp.split_once("\r\n\r\n").unwrap().1;
         let manifest_json: serde_json::Value = serde_json::from_str(manifest_body).unwrap();
-        assert_eq!(manifest_json["short_name"], "Tether");
+        assert_eq!(manifest_json["short_name"], "TetherGuard");
         assert_eq!(manifest_json["start_url"], "/");
 
         let icon512 = send_raw_bytes(

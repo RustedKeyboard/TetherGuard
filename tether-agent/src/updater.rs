@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const MAX_UPDATE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
