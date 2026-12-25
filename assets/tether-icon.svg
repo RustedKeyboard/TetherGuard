@@ -1,31 +1,92 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Tether">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="TetherGuard">
   <defs>
-    <radialGradient id="tether-bg" cx="50%" cy="46%" r="60%">
-      <stop offset="0%" stop-color="#192848"/>
-      <stop offset="100%" stop-color="#0D1528"/>
+    <radialGradient id="tg-bg" cx="50%" cy="42%" r="65%">
+      <stop offset="0%" stop-color="#1B2E52"/>
+      <stop offset="60%" stop-color="#0D162A"/>
+      <stop offset="100%" stop-color="#091020"/>
     </radialGradient>
-    <linearGradient id="tether-mark" x1="15%" y1="15%" x2="85%" y2="85%">
+    <linearGradient id="tg-shield-fill" x1="20%" y1="5%" x2="80%" y2="95%">
+      <stop offset="0%" stop-color="#172B4D"/>
+      <stop offset="100%" stop-color="#0D1930"/>
+    </linearGradient>
+    <linearGradient id="tg-shield-stroke" x1="15%" y1="0%" x2="85%" y2="100%">
       <stop offset="0%" stop-color="#4ECDC4"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="tg-specular" x1="0%" y1="0%" x2="100%" y2="85%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.14"/>
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="tg-mark" x1="15%" y1="15%" x2="85%" y2="85%">
+      <stop offset="0%" stop-color="#64F0E0"/>
       <stop offset="55%" stop-color="#35D0D8"/>
       <stop offset="100%" stop-color="#1FD1F0"/>
     </linearGradient>
+    <clipPath id="tg-shield-clip">
+      <path d="
+        M 256 62
+        C 306 84 358 95 404 100
+        Q 416 102 416 114
+        L 416 244
+        C 416 338 350 408 264 446
+        Q 256 450 248 446
+        C 162 408 96 338 96 244
+        L 96 114
+        Q 96 102 108 100
+        C 154 95 206 84 256 62
+        Z
+      "/>
+    </clipPath>
   </defs>
-  <rect x="8" y="8" width="496" height="496" rx="112" fill="url(#tether-bg)" stroke="#263A60" stroke-width="8"/>
-  <path fill="url(#tether-mark)" fill-rule="evenodd" d="
-    M 162 128
-    L 350 128
-    L 363 160
-    A 35 35 0 1 1 349 188
-    L 281 188
-    L 281 306
-    A 65 65 0 1 1 231 306
-    L 231 188
-    L 163 188
-    A 35 35 0 1 1 149 160
+  <rect x="8" y="8" width="496" height="496" rx="112" fill="url(#tg-bg)" stroke="#2A4470" stroke-width="8"/>
+  <path fill="url(#tg-shield-fill)" d="
+    M 256 62
+    C 306 84 358 95 404 100
+    Q 416 102 416 114
+    L 416 244
+    C 416 338 350 408 264 446
+    Q 256 450 248 446
+    C 162 408 96 338 96 244
+    L 96 114
+    Q 96 102 108 100
+    C 154 95 206 84 256 62
     Z
-    M 110 188 A 18 18 0 1 0 146 188 A 18 18 0 1 0 110 188 Z
-    M 366 188 A 18 18 0 1 0 402 188 A 18 18 0 1 0 366 188 Z
-    M 219 366 A 37 37 0 1 0 293 366 A 37 37 0 1 0 219 366 Z
   "/>
-  <circle cx="256" cy="366" r="16" fill="url(#tether-mark)"/>
+  <g clip-path="url(#tg-shield-clip)">
+    <polygon points="80,50 280,50 185,460 80,460" fill="url(#tg-specular)"/>
+  </g>
+  <path fill="none" stroke="url(#tg-shield-stroke)" stroke-width="22" stroke-linejoin="round" d="
+    M 256 62
+    C 306 84 358 95 404 100
+    Q 416 102 416 114
+    L 416 244
+    C 416 338 350 408 264 446
+    Q 256 450 248 446
+    C 162 408 96 338 96 244
+    L 96 114
+    Q 96 102 108 100
+    C 154 95 206 84 256 62
+    Z
+  "/>
+  <g transform="translate(256, 250) scale(0.62) translate(-256, -274)">
+    <path fill="url(#tg-mark)" fill-rule="evenodd" d="
+      M 162 128
+      L 350 128
+      L 363 160
+      A 35 35 0 1 1 349 188
+      L 281 188
+      L 281 306
+      A 65 65 0 1 1 231 306
+      L 231 188
+      L 163 188
+      A 35 35 0 1 1 149 160
+      Z
+      M 110 188 A 18 18 0 1 0 146 188 A 18 18 0 1 0 110 188 Z
+      M 366 188 A 18 18 0 1 0 402 188 A 18 18 0 1 0 366 188 Z
+      M 219 366 A 37 37 0 1 0 293 366 A 37 37 0 1 0 219 366 Z
+    "/>
+    <circle cx="256" cy="366" r="16" fill="url(#tg-mark)"/>
+  </g>
 </svg>

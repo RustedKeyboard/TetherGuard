@@ -1,7 +1,7 @@
 {
-  "name": "Tether Remote Management",
-  "short_name": "Tether",
-  "description": "Zero-trust remote desktop, terminal, file transfer, and fleet management",
+  "name": "TetherGuard Parent Control Plane",
+  "short_name": "TetherGuard",
+  "description": "Self-contained, zero-trust parental control and family safety platform",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

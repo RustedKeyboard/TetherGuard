@@ -1,98 +1,163 @@
 <p align="left">
-  <img src="assets/tether-logo.svg" alt="Tether" height="56" />
+  <img src="assets/tether-logo.svg" alt="TetherGuard" height="56" />
 </p>
 
-# Tether
+# TetherGuard
 
-A single-binary, zero-trust, Ed25519-pinned fleet control and remote desktop/terminal server and agent built in Rust with an embedded web dashboard.
+A self-contained, zero-trust, Ed25519-pinned parental control and family safety platform built in Rust (forked from Tether). TetherGuard runs with zero required external cloud services: a single-executable control-plane server (`guard-server`) embeds the parent web dashboard and prebuilt client templates, managed Windows/Linux/macOS devices run a unified endpoint agent (`guard-agent` background service + user-session `--helper`) with an embedded `hickory-server` DoH/DoT DNS proxy, and parents can monitor and approve requests on the go from the Android companion app.
+
+## Architecture & Workspace Layout
+
+| Path | Description |
+| :--- | :--- |
+| `crates/guard-server` | Self-contained control-plane server (`guard-server`): Axum REST/WebSocket API (`/api/v1/*`), `rust-embed` parent web UI, ChaCha20-Poly1305 encrypted SQLite & snapshot storage, mTLS 1.3 tunnel listener, Ed25519 client stamping/OTA updates, and optional external adapters. |
+| `crates/guard-agent` | Unified cross-platform endpoint agent (`guard-agent`): privileged background daemon + user-session `--helper`, automatic `os_user_id` account discovery, offline encrypted SQLite policy/counter cache, embedded `hickory-server` DoH/DoT DNS proxy, process/install/USB/hardware enforcement, and reverse mTLS tunnel client. |
+| `crates/guard-helper` | User-session desktop companion library invoked via `guard-agent --helper`: smart idle + audio detection, toast warnings, kid tray workflow (bonus time, chore claims, blocked-item requests, Flag-to-Parent), offline TOTP unlock, scoped accessibility probe, and event-triggered single snapshots. |
+| `crates/guard-policy` | Pure-Rust, platform-independent policy engine: versioned JSON policy schema, `os_user_id` auto-matching, schedules/curfews/holidays/Time Bank, wildcard/SHA-256/publisher whitelists, `aho-corasick` + regex `rules.toml` scanner with slang/emoji glosses, escalation scoring, and RFC 6238 offline TOTP verification. |
+| `crates/tether-core` | Shared networking and security core: mTLS 1.3 transport, Ed25519 signing/verification, `TTHCFG01` binary stamping, encrypted at-rest key derivation, daemon lifecycle, IPC, and protocol framing. |
+| `android/` | Kotlin + Jetpack Compose (Material 3) Android parent companion app with QR pairing, biometric lock, live WebSocket overview, approval queue, `FLAG_SECURE` snapshot viewer, offline TOTP vault, UnifiedPush/`ntfy` inline actions, and Jetpack Glance home-screen widget. |
+| `scripts/` | Idempotent OS lockdown/hardening scripts: `windows-lockdown.ps1`, `linux-lockdown.sh`, and `macos-lockdown.sh` (all support dry-run/`-WhatIf` and revert modes). |
+| `config/` | Starter templates: `config.example.toml`, `policy.example.json`, and `rules.example.toml`. |
+
+## Key Features
+
+- **Self-Contained First:** Zero mandatory third-party cloud services. `guard-server` embeds the parent web UI via `rust-embed`, stores state and triggered snapshots encrypted at rest with ChaCha20-Poly1305 (`TETHERGUARD_MASTER_KEY`), and `guard-agent` embeds a local `hickory-server` DoH/DoT DNS proxy on `127.0.0.1:53` with `1.1.1.3` fail-safe fallback.
+- **Single-Executable Stamping & Signed OTA Updates:** `guard-server` stamps per-device Ed25519-signed `TTHCFG01` configuration trailers onto embedded `guard-agent` templates for instant single-file installers, and distributes OS/arch-aware Ed25519-signed binary updates to matching online agents.
+- **Cross-Platform Account Discovery & Safety Invariants:** Discovers local accounts automatically across Windows (SIDs), Linux (UIDs), and macOS (UIDs), scoping bindings per `(machine_id, os_user_id)` so identical UIDs on different machines never collide. Supports case-insensitive `auto_match_usernames` and 1-click binding for unassigned accounts.
+  - **Admin/Root Never Restricted:** Windows `Administrators` (`S-1-5-32-544`), built-in Administrator (`*-500`), `SYSTEM`, and Linux/macOS `root` (`UID 0`) / `sudo` / `wheel` / `admin` accounts are never auto-bound or restricted.
+  - **Agent Self-Protection:** `guard-agent`, its data directory, tunnel server host, and upstream DNS resolver are unconditionally exempt from blocking/sinkholing.
+- **Time Budgets, Schedules & Focus Modes:** Weekday/weekend budgets, curfews, custom recurrence and Holiday/School-Break overrides, Rollover Time Bank, Chore-to-Minutes credit, app Category Buckets (`AlwaysAllowed`, `Budgeted`, `Blocked`), allowlist-only **Homework / Focus Mode**, and reminder-only **Trust Mode**.
+- **Install, Browser, USB & Hardware Controls:** Blocks unapproved user-space/portable executables (default-deny paths with wildcard, SHA-256, and publisher whitelists), unapproved browsers, and non-whitelisted removable USB drives (by hardware ID/serial). Supports signed, time-limited `AllowInstalls` bypass tokens and scheduled/on-demand mic & webcam controls.
+- **Privacy-Respecting Safety Alerts:** Reloadable `rules.toml` scanner (`aho-corasick` + optional `regex`) with obfuscation, zero-width character, and leetspeak normalization, plain-English slang/emoji glosses, alert cooldowns, and sliding-window escalation scoring. Accessibility probing runs only on allowlisted browser/chat apps and skips password fields. Single compressed snapshots fire **only** on `High`/`Critical` alerts or kid-initiated **Flag Something Weird** reports — never continuous screen recording or raw keylogging.
+- **Offline Resilience & Tamper Defense:** Local encrypted SQLite policy and daily-counter cache enforces rules seamlessly offline, detects clock tampering via monotonic elapsed time (`std::time::Instant`), guards policy/DNS changes with a 60-second dead-man's switch rollback, and supports replay-protected RFC 6238 **offline parent TOTP unlocks**.
+- **Multi-Parent Web UI & Android Companion App:** Argon2id parent accounts with optional TOTP MFA, multi-parent audit logging, and encrypted backup export/import. The Android app (`android/`) pairs via `/api/v1/auth/pair` QR codes, enforces `BiometricPrompt` lock, streams live updates over WebSocket, shows `FLAG_SECURE` snapshots, generates offline TOTP codes, supports UnifiedPush/`ntfy` inline approve/deny notifications, and includes a Jetpack Glance home-screen widget.
+- **Optional External Adapters (Disabled by Default):** Opt-in integrations in `config.toml` for Discord webhooks/interactive callbacks, Home Assistant MQTT auto-discovery, AdGuard Home LAN sync for non-desktop devices, and `ntfy`/UnifiedPush notifications.
 
 ## Quick Start
 
-### Build (Windows)
+### Prebuilt Releases (GitHub Actions)
+- **Server & Embedded Agent Templates (`.github/workflows/build-release.yml`):** Publishes single-executable servers on pushes to `main` and `v*` tags: `tetherguard-server-windows-x64.exe`, `tetherguard-server-linux-x64`, `tetherguard-server-linux-arm64`, and `tetherguard-server-macos-arm64`, with embedded `guard-agent` templates for `windows-x64`, `windows-arm64`, `linux-x64`, `linux-arm64`, and `macos-arm64`, plus `SHA256SUMS.txt` and build provenance attestations.
+- **Android Parent Companion (`.github/workflows/android-release.yml`):** Runs unit tests, applies R8 shrinking, and publishes signed `tetherguard-android.apk` and `tetherguard-android.aab` artifacts on `v*` / `android-v*` tags (unsigned builds when signing secrets are absent on PRs).
+
+### Build from Source
+
+#### Windows
 ```powershell
-cargo build --release
-.\target\release\tether-server.exe
+cargo build --release -p guard-agent
+cargo build --release -p guard-server
+.\target\release\guard-server.exe --data-dir .\tetherguard-server-data
 ```
 
-### Build (Linux — Ubuntu / Debian)
-Install desktop capture/input build libraries (needed for the desktop-capable Linux agent):
+#### Linux (Ubuntu / Debian)
+Install workspace build dependencies first:
 ```bash
 sudo apt-get update
-sudo apt-get install -y pkg-config build-essential nasm \
+sudo apt-get install -y \
+  pkg-config build-essential nasm \
   libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev \
-  libdbus-1-dev libxdo-dev libxkbcommon-dev
+  libdbus-1-dev libxdo-dev libxkbcommon-dev \
+  libpipewire-0.3-dev libwayland-dev libgbm-dev libdrm-dev \
+  libegl-dev libgl-dev libgles-dev libclang-dev
 
-cargo build --release
-./target/release/tether-server --bind-addr 127.0.0.1:8443 --agent-bind-addr 0.0.0.0:8444
+cargo build --release -p guard-agent
+cargo build --release -p guard-server
+./target/release/guard-server --data-dir ./tetherguard-server-data
 ```
 
-To build a zero-X11 **headless Linux agent** (File Transfer + PTY Terminal only, for minimal Linux VPSs/servers):
+#### macOS
+On Intel (`x86_64`) Macs, install `nasm` if not already present (`brew install nasm`), then build:
 ```bash
-cargo build --release -p tether-agent --no-default-features
+cargo build --release -p guard-agent
+cargo build --release -p guard-server
+./target/release/guard-server --data-dir ./tetherguard-server-data
 ```
 
-### Cross-OS Agent Templates, Android APK & GitHub Actions Releases
-Every push to `main` (and `v*` tags) runs `.github/workflows/build-release.yml`, which publishes **`tether-server` for 4 host platforms** (`tether-server-windows-x64.zip`, `tether-server-linux-x64.tar.gz`, `tether-server-linux-arm64.tar.gz`, and `tether-server-macos-arm64.tar.gz`) with **all 13 gzip-compressed agent templates embedded** (lazily decompressed on demand), plus **`tether-android-agent.apk`**:
-- **Windows:** `windows-x64`, `windows-arm64`, `windows-x86` (Desktop + File Transfer + ConPTY + Scheduled Task)
-- **macOS:** `macos-arm64` (Apple Silicon), `macos-x64` (Intel Mac) (Desktop + File Transfer + PTY + LaunchAgent)
-- **Linux Desktop:** `linux-x64`, `linux-arm64` (X11/Wayland Desktop + File Transfer + PTY + systemd/XDG)
-- **Linux Headless (glibc):** `linux-x64-headless`, `linux-arm64-headless` (File Transfer + PTY, zero X11 libs)
-- **Linux Static (zero-glibc musl):** `linux-x64-musl`, `linux-arm64-musl`, `linux-armv7-musl` (Alpine, Docker, older Debian/CentOS/RHEL, Raspberry Pi 2/3/Zero/NAS; supports systemd, OpenRC, and `@reboot` cron)
-- **BSD Servers:** `freebsd-x64` (TrueNAS CORE, OPNsense/pfSense, FreeBSD servers — File Transfer + PTY + `rc.d`/`service`)
-- **Android Companion App (`tether-android-agent.apk`):** Built automatically for `arm64-v8a`, `armeabi-v7a`, and `x86_64` (Android 8.0+ / API 26–35) with Rust JNI mTLS 1.3 core, QR / `.tethercfg` Ed25519-signed enrollment, `MediaProjection` screen streaming, `AccessibilityService` remote touch/navigation, clipboard sync, file transfer, `/system/bin/sh` shell, and `BOOT_COMPLETED` auto-start.
+> **Note:** Open `http://127.0.0.1:8443` in a browser on first boot to complete parent account setup and configure your offline emergency override TOTP secret. See `config/config.example.toml` for custom bind addresses, retention rules, and optional adapters.
 
-For local single-OS builds, you can also drop extra prebuilt templates (raw or `.gz`) into `<data_dir>/templates/` or `<exe_dir>/templates/` (or pass `--client-templates-dir <DIR>`).
-
-On Linux/FreeBSD targets, make downloaded agents executable before running:
+#### Android Parent Companion App
 ```bash
-chmod +x ./tether-agent-MyHost-xxxx-linux-x64-musl
-./tether-agent-MyHost-xxxx-linux-x64-musl
-```
-On macOS targets, also clear Gatekeeper quarantine on downloaded binaries:
-```bash
-chmod +x ./tether-agent-MyHost-xxxx-macos-arm64
-xattr -d com.apple.quarantine ./tether-agent-MyHost-xxxx-macos-arm64
-./tether-agent-MyHost-xxxx-macos-arm64
+cd android
+./gradlew :app:assembleDebug :app:testDebugUnitTest
 ```
 
-## CLI Options
-- `--bind-addr <ADDR>` - Address and port for the web dashboard **and single-port SNI-multiplexed mTLS agents** (default: `127.0.0.1:8443`, served over HTTPS by default — e.g. `0.0.0.0:443` lets browsers and pinned agents share TCP 443)
-- `--agent-bind-addr <ADDR>` - Dedicated address and port for the mTLS 1.3 agent listener (default: `127.0.0.1:8444`, use `0.0.0.0:8444` for LAN/WAN agents)
-- `--data-dir <DIR>` - Persistent storage directory for encrypted PKI Key Groups, auth store, audit log, and settings (default: `./data`)
-- `--tls-cert <FILE>` / `--tls-key <FILE>` - Custom PEM TLS certificate and private key for HTTPS on the dashboard (defaults to auto-generated self-signed `<data_dir>/web_tls_{cert,key}.pem`; also hot-reloadable live via Settings or `POST /api/tls/upload`)
-- `--acme-domain <DOMAIN>` / `--acme-email <EMAIL>` / `--acme-http-port <PORT>` / `--acme-staging` - Built-in RFC 8555 ACME (Let's Encrypt) HTTP-01 automatic HTTPS certificate issuance and live zero-downtime renewal
-- `--no-tls` - Disable HTTPS on the dashboard (use plain HTTP, e.g. behind Caddy/Nginx or localhost testing)
-- `TETHER_MASTER_KEY` (env var) - Optional passphrase or 64-char hex key used to encrypt `pki_store.json` and stored TOTP secrets (defaults to auto-generated `<data_dir>/master.key` with `0600` permissions)
-- `--client-templates-dir <DIR>` - Optional directory containing additional OS agent templates (defaults to `<data_dir>/templates`)
-- `--background` - Detach the Windows console window when running `tether-server` in the background (used automatically by persistence tasks)
-- `service <install|uninstall|status>` - Install, remove, or check OS auto-start persistence for `tether-server` (Windows Logon Scheduled Task, macOS LaunchAgent/LaunchDaemon, or Linux `systemd` unit)
-- `backup <export|restore>` - Export or restore a passphrase-encrypted `.tetherbak` server backup archive (supports `TETHER_BACKUP_PASSPHRASE` env var)
-- `auth <reset-password|disable-2fa|revoke-sessions|status> [--user <NAME>]` - Local CLI account recovery utilities
-- `keys <SUBCOMMAND>` - CLI management for Key Groups and generating/revoking paired agent binaries (`create-group`, `list-groups`, `delete-group`, `generate-client --target <13 targets> [--fallback-addr <HOST:PORT>] [--auto-persist]`, `list-clients`, `revoke-client`, `delete-client`)
+### Deploy to Managed Devices
+In the Parent Web UI, open **Agents → Build Server-Signed Client**, enter the device name and tunnel address (`<server-host>:9443`), pick the target OS/arch, and download the signed `guard-agent` binary:
 
-### Agent CLI Options
-- `--install` / `--uninstall` / `--status` - Install, remove, or check OS auto-start persistence for `tether-agent` (Windows hidden interactive Logon Scheduled Task, macOS LaunchAgent, Linux `systemd` / OpenRC / XDG autostart, or FreeBSD `rc.d` / `@reboot` cron)
-- `--background` - Detach console window on Windows (used automatically by scheduled task launches)
+- **Windows (Elevated PowerShell):**
+  ```powershell
+  .\guard-agent-KIDS-WIN-01-windows-x64.exe --install
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-lockdown.ps1 -Mode Apply -ServerHost 192.168.1.10 -KidAccounts kid1,kid2 -WhatIf
+  ```
+  `--install` seals credentials into `C:\ProgramData\TetherGuard\enrolled.tethercfg`, registers the `TetherGuardAgent` `LocalSystem` service, and adds the `\TetherGuard\TetherGuardHelper` logon Scheduled Task.
+- **Linux (`root`):**
+  Install the binary to `/usr/local/bin/guard-agent` (with your enrolled profile at `/etc/tetherguard/enrolled.tethercfg`, mode `0600`), then preview and apply `systemd`, `nftables`, and browser DoH policies:
+  ```bash
+  sudo ./scripts/linux-lockdown.sh --dry-run
+  sudo ./scripts/linux-lockdown.sh
+  ```
+- **macOS (`root`):**
+  Install the binary to `/Library/Application Support/TetherGuard/guard-agent`, then preview and apply `launchd`, `pf`, and DoH `.mobileconfig` lockdown (and grant Accessibility / Screen Recording / Full Disk Access TCC permissions):
+  ```bash
+  sudo ./scripts/macos-lockdown.sh --dry-run
+  sudo ./scripts/macos-lockdown.sh
+  ```
 
-## Features
-- **Web Dashboard Security & Multi-User RBAC:** HTTPS TLS by default with built-in ACME (Let's Encrypt HTTP-01) & live certificate hot-reload, Argon2id multi-user accounts (`admin`, `operator`, `viewer`) with Key Group scoping, per-user TOTP 2FA + recovery codes, `HttpOnly; SameSite=Strict` session cookies, brute-force rate limiting, and SHA-256 hash-chained audit logging (`audit.jsonl`)
-- **Single-Port 443 Multiplexing & Failover:** TLS SNI routing lets web dashboard browsers and pinned mTLS 1.3 agents share a single HTTPS port (e.g. TCP 443) for firewall traversal, with optional `fallback_server_addr` automatic endpoint failover baked into agent binaries
-- **Encrypted-at-Rest PKI:** Server Key Groups (Ed25519 CA keypairs + granular permissions: `connect`, `heartbeat`, `inventory`, `desktop`, `files`, `terminal`) encrypted with ChaCha20-Poly1305 AEAD (`HKDF-SHA256`)
-- **Cross-Platform Agent Stamping & Android Companion:** Instant standalone agent binary generation for **13 OS/arch targets** (Windows x64/ARM64/x86, macOS Apple Silicon/Intel, Linux Desktop/Headless/Static musl/ARMv7, FreeBSD x64) with gzip-compressed embedded templates (`TTHCFG01` trailers), plus an **Android companion APK** enrolled via Ed25519-signed QR codes / `.tethercfg` profiles
-- **Strict Mutual TLS 1.3 Pinning:** Agents refuse any server except their issuing server/group; server refuses any agent it did not mint
-- **Remote Control:** Dirty-Tile JPEG & H.264 WebCodecs Remote Desktop (with live monitor selector/refresh, bidirectional UTF-8 clipboard sync, type-paste helper, and expanded special-key shortcuts), Explorer-style File Transfer with SHA-256 verification, PTY/ConPTY Remote Terminal (`xterm.js`), and a **System** tab for Process Manager, Service Manager, and Power Controls (Lock / Reboot / Shut Down)
-- **Live Telemetry & Webhook Alerts:** Real-time CPU, RAM, disk, and IP health bars on every Device Card with configurable offline grace period and threshold webhook alerts (Generic JSON, Discord, Slack)
-- **Bulk Scripting & Jobs:** Saved PowerShell / CMD / Bash / sh script library with parallel execution across Key Groups or selected devices and persistent per-device stdout/stderr/exit-code logs
-- **Signed Remote Agent Self-Update:** One-click or bulk over-the-mTLS agent binary upgrades with SHA-256 + Ed25519 signature verification, atomic swap/restart, and zero-downtime dual-cert promotion
-- **Dashboard UX & Migration:** Live device JPEG screenshot grid with disk-backed thumbnail persistence, instant search + status/group/OS/tag filters, custom device tags & admin notes, customizable UI color schemes, and passphrase-encrypted Argon2id + ChaCha20-Poly1305 server backup & restore (`.tetherbak`)
-- **OS Persistence:** One-click server auto-start toggle in Settings (plus `tether-server service`), optional auto-install on first run baked into paired agent binaries, live remote Enable/Disable Persistence toggles for online agents, and automatic persistence cleanup on key revocation
+See [DEPLOYMENT.md](DEPLOYMENT.md) for the full firmware hardening, `systemd-resolved`, X11/Wayland, macOS TCC/MDM, mixed-OS binding, signed OTA update, and offline recovery checklist.
+
+## CLI Reference
+
+### `guard-server`
+- `-c, --config <FILE>` — Path to TOML server config file (defaults to `<data-dir>/config.toml` if present, otherwise built-in self-contained defaults)
+- `--data-dir <DIR>` — Persistent storage directory for `master.key`, encrypted SQLite DB, snapshots, and PKI store (default: `./tetherguard-server-data`)
+- `--http-bind <ADDR>` — Override Web UI & `/api/v1/*` HTTP bind address (default: `127.0.0.1:8443`)
+- `--tunnel-bind <ADDR>` — Override mTLS 1.3 agent tunnel bind address (default: `0.0.0.0:9443`)
+
+### `guard-agent`
+Daemon & service flags:
+- `--install` / `--uninstall` — Install or remove the Windows `LocalSystem` service and per-user helper logon Scheduled Task *(Windows only; Linux uses `scripts/linux-lockdown.sh` / `systemd`, macOS uses `scripts/macos-lockdown.sh` / `launchd`)*
+- `--service <NAME>` — Internal flag passed by Windows Service Control Manager *(Windows only)*
+- `--run-foreground` — Run directly in the foreground for diagnostics or local testing
+- `--config <FILE>` — Path to `agent.toml` or `agent.json`
+- `--data-dir <DIR>` — Override data directory for encrypted SQLite DB and master key
+- `--policy <FILE>` — Initial `policy.json` file to seed into encrypted local storage
+- `--rules <FILE>` — Initial `rules.toml` file to seed into encrypted local storage
+- `--dns-listen <ADDR>` — Override embedded DNS proxy listen address (e.g. `127.0.0.1:53` or `127.0.0.1:5353`)
+- `--no-dns` — Disable the embedded DNS proxy on this run
+
+User-session helper & one-shot CLI flags:
+- `--helper` — Run as the interactive user-session desktop tray, accessibility probe, and snapshot helper
+- `--pipe <PATH>` — IPC pipe/socket path used by `--helper` or one-shot commands
+- `--activity-poll-secs <SECS>` — Activity & accessibility poll interval in seconds (default: `5`)
+- `--status-poll-secs <SECS>` — Periodic status refresh interval in seconds (default: `15`)
+- `--no-tray` — Run `--helper` without registering a system tray icon (headless logging mode)
+- `--status` — Query and print the current user's remaining budget and mode status
+- `--unlock-code <CODE>` — Submit a 6-digit offline parent TOTP unlock code
+- `--unlock-mins <MINS>` — Unlock duration in minutes used with `--unlock-code` (default: `30`)
+- `--chore <CHORE_ID>` — Report completion of a chore ID (e.g. `clean_room`)
+
+## Environment Variables
+
+- `TETHERGUARD_MASTER_KEY` — Optional key encrypting `guard-server` SQLite tables and triggered snapshot files at rest (otherwise generated automatically in `<data-dir>/master.key`)
+- `TETHERGUARD_OFFLINE_TOTP_SECRET` — RFC 6238 shared secret for offline parent TOTP unlocks
+- `GUARD_AGENT_TEMPLATE_WINDOWS_X64`, `GUARD_AGENT_TEMPLATE_WINDOWS_ARM64`, `GUARD_AGENT_TEMPLATE_LINUX_X64`, `GUARD_AGENT_TEMPLATE_LINUX_ARM64`, `GUARD_AGENT_TEMPLATE_MACOS_ARM64`, `GUARD_AGENT_TEMPLATE_MACOS_X64` — Build-time or runtime paths to prebuilt `guard-agent` templates for server stamping
+- Optional adapter secrets (used only when enabled in `config.toml`):
+  - Discord: `TETHERGUARD_DISCORD_WEBHOOK`, `TETHERGUARD_DISCORD_BOT_TOKEN`, `TETHERGUARD_DISCORD_PUBLIC_KEY`
+  - Home Assistant MQTT: `TETHERGUARD_MQTT_USER`, `TETHERGUARD_MQTT_PASS`
+  - AdGuard Home: `TETHERGUARD_AGH_USER`, `TETHERGUARD_AGH_PASS`
+  - Push (`ntfy` / UnifiedPush / FCM): `TETHERGUARD_PUSH_TOKEN`
+
+## Documentation
+
+- [DEPLOYMENT.md](DEPLOYMENT.md) — Production deployment, OS lockdown, TCC/MDM, mixed-OS binding, and recovery checklist
+- [ARCHITECTURE_PLAN.md](ARCHITECTURE_PLAN.md) — Phased architecture and build plan (core, server, agents, adapters, CI)
+- [android/ARCHITECTURE_PLAN.md](android/ARCHITECTURE_PLAN.md) — Android parent companion app architecture and build plan
+- [config/config.example.toml](config/config.example.toml), [config/policy.example.json](config/policy.example.json), [config/rules.example.toml](config/rules.example.toml) — Starter configuration templates
 
 ## License
 
 Copyright (c) 2026 RustedKeyboard.
 
-Tether is licensed under the **GNU Affero General Public License v3.0** (`AGPL-3.0-only`) — see [LICENSE](LICENSE) for the full text.
+TetherGuard is licensed under the **GNU Affero General Public License v3.0** (`AGPL-3.0-only`) — see [LICENSE](LICENSE) for the full text.
 
-- You may freely use and modify Tether for **private use** without having to publish your changes.
+- You may freely use and modify TetherGuard for **private use** without having to publish your changes.
 - If you **distribute** modified versions or **offer a modified version as a network service** to others, you must make the corresponding source code available under the AGPL-3.0.
-
