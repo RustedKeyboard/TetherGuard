@@ -19,7 +19,12 @@
       "allowlisted_processes": [
         "msedge.exe",
         "chrome.exe",
-        "Discord.exe"
+        "Discord.exe",
+        "chromium",
+        "firefox",
+        "Discord",
+        "Google Chrome",
+        "Safari"
       ]
     },
     "unapproved_browsers_blocked": [
@@ -28,7 +33,14 @@
       "brave.exe",
       "tor.exe",
       "firefox.exe",
-      "vivaldi.exe"
+      "vivaldi.exe",
+      "opera",
+      "brave-browser",
+      "tor",
+      "vivaldi-bin",
+      "Brave Browser",
+      "Opera",
+      "Tor Browser"
     ],
     "install_blocker": {
       "enabled": true,
@@ -38,7 +50,11 @@
         "C:\\Users\\*\\Downloads\\*.bat",
         "C:\\Users\\*\\Downloads\\*.ps1",
         "C:\\Users\\*\\AppData\\*\\*.exe",
-        "C:\\Windows\\Temp\\*.exe"
+        "C:\\Windows\\Temp\\*.exe",
+        "/home/*/Downloads/*",
+        "/Users/*/Downloads/*",
+        "/tmp/*",
+        "/dev/shm/*"
       ],
       "deny_removable_drive_execution": true,
       "global_whitelist": {
@@ -48,7 +64,11 @@
           "C:\\Windows\\System32\\*",
           "C:\\Users\\*\\AppData\\Local\\Roblox\\Versions\\*\\RobloxPlayerBeta.exe",
           "C:\\Users\\*\\AppData\\Local\\Discord\\app-*\\Discord.exe",
-          "C:\\Users\\*\\AppData\\Roaming\\.minecraft\\*"
+          "C:\\Users\\*\\AppData\\Roaming\\.minecraft\\*",
+          "/usr/bin/*",
+          "/usr/local/bin/*",
+          "/Applications/*",
+          "/System/Applications/*"
         ],
         "sha256_hashes": [],
         "authenticode_publishers": [
@@ -109,7 +129,15 @@
         "kid1",
         "kid1_local"
       ],
-      "bound_accounts": [],
+      "bound_accounts": [
+        {
+          "sid": "1000",
+          "username": "kid1",
+          "machine_id": "kids-linux-pc",
+          "bound_at": "2026-12-24T12:00:00Z",
+          "source": "manual"
+        }
+      ],
       "trust_mode": false,
       "holiday_override_active": false,
       "holiday_date_ranges": [
@@ -158,7 +186,10 @@
         ],
         "allowed_apps": [
           "msedge.exe",
-          "WINWORD.EXE"
+          "WINWORD.EXE",
+          "chromium",
+          "libreoffice",
+          "Safari"
         ],
         "allowed_service_bundles": [
           "wikipedia",
@@ -175,6 +206,14 @@
           {
             "name": "Microsoft Edge",
             "path_glob": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
+          },
+          {
+            "name": "Chromium (Linux)",
+            "path_glob": "/usr/bin/chromium*"
+          },
+          {
+            "name": "Safari (macOS)",
+            "path_glob": "/System/Applications/Safari.app/*"
           }
         ],
         "budgeted": [
@@ -200,6 +239,10 @@
           {
             "name": "Discord",
             "path_glob": "*\\Discord.exe"
+          },
+          {
+            "name": "Discord (Unix)",
+            "path_glob": "*/Discord"
           },
           {
             "name": "PowerShell",
@@ -268,7 +311,15 @@
         "kid2",
         "kid2_local"
       ],
-      "bound_accounts": [],
+      "bound_accounts": [
+        {
+          "sid": "501",
+          "username": "kid2",
+          "machine_id": "kids-macbook",
+          "bound_at": "2026-12-24T12:00:00Z",
+          "source": "manual"
+        }
+      ],
       "trust_mode": true,
       "holiday_override_active": false,
       "holiday_date_ranges": [
@@ -310,7 +361,9 @@
         "allowed_apps": [
           "msedge.exe",
           "chrome.exe",
-          "WINWORD.EXE"
+          "WINWORD.EXE",
+          "Google Chrome",
+          "chromium"
         ],
         "allowed_service_bundles": [
           "wikipedia",
@@ -331,6 +384,14 @@
           {
             "name": "Google Chrome",
             "path_glob": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+          },
+          {
+            "name": "Google Chrome (Linux)",
+            "path_glob": "/opt/google/chrome/chrome"
+          },
+          {
+            "name": "Google Chrome (macOS)",
+            "path_glob": "/Applications/Google Chrome.app/*"
           }
         ],
         "budgeted": [

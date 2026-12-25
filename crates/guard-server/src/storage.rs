@@ -2,8 +2,8 @@ use crate::config::RetentionConfig;
 use crate::error::ServerError;
 use argon2::Argon2;
 use guard_policy::{
-    normalize_sid, AgentUpdateManifest, DnsProxyConfig, PolicyDocument, RulesDocument, Severity,
-    SignedAgentUpdate,
+    normalize_sid, AgentUpdateManifest, DnsProxyConfig, OsFamily, PolicyDocument, RulesDocument,
+    Severity, SignedAgentUpdate,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -48,6 +48,15 @@ pub struct SessionRecord {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PushTokenRecord {
+    pub token_sha256: String,
+    pub parent_id: String,
+    pub provider: String,
+    pub endpoint: String,
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MachineRecord {
     pub machine_id: String,
     pub group_id: String,
@@ -57,6 +66,10 @@ pub struct MachineRecord {
     pub last_seen_epoch: u64,
     pub online: bool,
     pub offline_alerted: bool,
+    #[serde(default)]
+    pub os_family: Option<OsFamily>,
+    #[serde(default)]
+    pub arch: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -107,17 +120,19 @@ pub struct PruneReport {
     pub audit_deleted: usize,
 }
 
-/// Discovered Windows local/domain account persisted from `AccountInventory` messages.
+/// Discovered OS local/domain account persisted from `AccountInventory` messages.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiscoveredAccountRecord {
     pub machine_id: String,
-    pub windows_sid: String,
+    pub os_user_id: String,
     pub username: String,
     pub display_name: String,
     pub is_admin: bool,
     pub group_sids: Vec<String>,
     pub bound_profile_id: Option<String>,
     pub last_seen_epoch: u64,
+    #[serde(default)]
+    pub os_family: Option<OsFamily>,
 }
 
 /// Signed `guard-agent` binary update release metadata stored by `guard-server`.
@@ -125,6 +140,10 @@ pub struct DiscoveredAccountRecord {
 pub struct StoredAgentUpdate {
     pub version: String,
     pub target: String,
+    #[serde(default)]
+    pub os_family: OsFamily,
+    #[serde(default)]
+    pub arch: String,
     pub sha256_hex: String,
     pub size_bytes: u64,
     pub release_notes: String,
@@ -203,6 +222,24 @@ impl ServerStore {
 
     fn init_schema(&self) -> Result<(), ServerError> {
         let conn = self.lock()?;
+        
+        let mut has_windows_sid = false;
+        if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(discovered_accounts)") {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(row)) = rows.next() {
+                    if let Ok(name) = row.get::<_, String>(1) {
+                        if name == "windows_sid" {
+                            has_windows_sid = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if has_windows_sid {
+            let _ = conn.execute("ALTER TABLE discovered_accounts RENAME COLUMN windows_sid TO os_user_id", []);
+        }
+
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -233,6 +270,14 @@ impl ServerStore {
                  revoked INTEGER NOT NULL DEFAULT 0
              );
 
+             CREATE TABLE IF NOT EXISTS push_tokens (
+                 token_sha256 TEXT PRIMARY KEY,
+                 parent_id TEXT NOT NULL,
+                 provider TEXT NOT NULL,
+                 endpoint TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+
              CREATE TABLE IF NOT EXISTS pairing_tokens (
                  token_sha256 TEXT PRIMARY KEY,
                  parent_id TEXT NOT NULL,
@@ -249,7 +294,9 @@ impl ServerStore {
                  active_revision_id TEXT,
                  last_seen_epoch INTEGER NOT NULL,
                  online INTEGER NOT NULL DEFAULT 0,
-                 offline_alerted INTEGER NOT NULL DEFAULT 0
+                 offline_alerted INTEGER NOT NULL DEFAULT 0,
+                 os_family TEXT,
+                 arch TEXT
              );
 
              CREATE TABLE IF NOT EXISTS events_alerts (
@@ -294,30 +341,88 @@ impl ServerStore {
 
              CREATE TABLE IF NOT EXISTS discovered_accounts (
                  machine_id TEXT NOT NULL,
-                 windows_sid TEXT NOT NULL,
+                 os_user_id TEXT NOT NULL,
                  username TEXT NOT NULL,
                  display_name TEXT NOT NULL,
                  is_admin INTEGER NOT NULL DEFAULT 0,
                  group_sids_json TEXT NOT NULL DEFAULT '[]',
                  bound_profile_id TEXT,
                  last_seen_epoch INTEGER NOT NULL,
-                 PRIMARY KEY (machine_id, windows_sid)
+                 os_family TEXT,
+                 PRIMARY KEY (machine_id, os_user_id)
              );
              CREATE INDEX IF NOT EXISTS idx_discovered_accounts_profile
                  ON discovered_accounts(bound_profile_id);
 
              CREATE TABLE IF NOT EXISTS agent_updates (
-                 version TEXT PRIMARY KEY,
+                 version TEXT NOT NULL,
                  target TEXT NOT NULL,
+                 os_family TEXT NOT NULL DEFAULT 'windows',
+                 arch TEXT NOT NULL DEFAULT 'x86_64',
                  sha256_hex TEXT NOT NULL,
                  size_bytes INTEGER NOT NULL,
                  release_notes TEXT NOT NULL,
                  released_at_epoch INTEGER NOT NULL,
                  manifest_json TEXT NOT NULL,
                  signature_hex TEXT NOT NULL,
-                 file_name TEXT NOT NULL
+                 file_name TEXT NOT NULL,
+                 PRIMARY KEY (version, target)
              );",
         )?;
+
+        // Idempotent column & schema migrations for existing SQLite databases.
+        let machine_cols = table_columns(&conn, "machines");
+        if !machine_cols.iter().any(|(c, _)| c == "os_family") {
+            let _ = conn.execute("ALTER TABLE machines ADD COLUMN os_family TEXT", []);
+        }
+        if !machine_cols.iter().any(|(c, _)| c == "arch") {
+            let _ = conn.execute("ALTER TABLE machines ADD COLUMN arch TEXT", []);
+        }
+
+        let acct_cols = table_columns(&conn, "discovered_accounts");
+        if !acct_cols.iter().any(|(c, _)| c == "os_family") {
+            let _ = conn.execute("ALTER TABLE discovered_accounts ADD COLUMN os_family TEXT", []);
+        }
+
+        let upd_cols = table_columns(&conn, "agent_updates");
+        let has_upd_os_family = upd_cols.iter().any(|(c, _)| c == "os_family");
+        let target_is_pk = upd_cols
+            .iter()
+            .any(|(c, pk)| c == "target" && *pk > 0);
+        if !upd_cols.is_empty() && (!has_upd_os_family || !target_is_pk) {
+            let os_col_expr = if has_upd_os_family {
+                "os_family"
+            } else {
+                "'windows'"
+            };
+            let arch_col_expr = if upd_cols.iter().any(|(c, _)| c == "arch") {
+                "arch"
+            } else {
+                "'x86_64'"
+            };
+            conn.execute_batch(&format!(
+                "CREATE TABLE agent_updates_v2 (
+                     version TEXT NOT NULL,
+                     target TEXT NOT NULL,
+                     os_family TEXT NOT NULL DEFAULT 'windows',
+                     arch TEXT NOT NULL DEFAULT 'x86_64',
+                     sha256_hex TEXT NOT NULL,
+                     size_bytes INTEGER NOT NULL,
+                     release_notes TEXT NOT NULL,
+                     released_at_epoch INTEGER NOT NULL,
+                     manifest_json TEXT NOT NULL,
+                     signature_hex TEXT NOT NULL,
+                     file_name TEXT NOT NULL,
+                     PRIMARY KEY (version, target)
+                 );
+                 INSERT OR REPLACE INTO agent_updates_v2
+                 (version, target, os_family, arch, sha256_hex, size_bytes, release_notes, released_at_epoch, manifest_json, signature_hex, file_name)
+                 SELECT version, target, {os_col_expr}, {arch_col_expr}, sha256_hex, size_bytes, release_notes, released_at_epoch, manifest_json, signature_hex, file_name
+                 FROM agent_updates;
+                 DROP TABLE agent_updates;
+                 ALTER TABLE agent_updates_v2 RENAME TO agent_updates;"
+            ))?;
+        }
         Ok(())
     }
 
@@ -611,7 +716,67 @@ impl ServerStore {
             "UPDATE sessions SET revoked = 1 WHERE token_sha256 = ?1 AND revoked = 0",
             params![token_sha256],
         )?;
+        let _ = conn.execute(
+            "DELETE FROM push_tokens WHERE token_sha256 = ?1",
+            params![token_sha256],
+        );
         Ok(changed > 0)
+    }
+
+    pub fn upsert_push_token(
+        &self,
+        token_sha256: &str,
+        parent_id: &str,
+        provider: &str,
+        endpoint: &str,
+        now_epoch: u64,
+    ) -> Result<(), ServerError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO push_tokens (token_sha256, parent_id, provider, endpoint, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(token_sha256) DO UPDATE SET
+                 parent_id = excluded.parent_id,
+                 provider = excluded.provider,
+                 endpoint = excluded.endpoint,
+                 updated_at = excluded.updated_at",
+            params![token_sha256, parent_id, provider, endpoint, now_epoch as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_push_token(&self, token_sha256: &str) -> Result<bool, ServerError> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "DELETE FROM push_tokens WHERE token_sha256 = ?1",
+            params![token_sha256],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_active_push_tokens(&self, now_epoch: u64) -> Result<Vec<PushTokenRecord>, ServerError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT p.token_sha256, p.parent_id, p.provider, p.endpoint, p.updated_at
+             FROM push_tokens p
+             INNER JOIN sessions s ON p.token_sha256 = s.token_sha256
+             WHERE s.revoked = 0 AND s.expires_at > ?1
+             ORDER BY p.updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![now_epoch as i64], |r| {
+            Ok(PushTokenRecord {
+                token_sha256: r.get(0)?,
+                parent_id: r.get(1)?,
+                provider: r.get(2)?,
+                endpoint: r.get(3)?,
+                updated_at: r.get::<_, i64>(4)?.max(0) as u64,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn list_sessions(
@@ -711,9 +876,15 @@ impl ServerStore {
 
     pub fn upsert_machine(&self, m: &MachineRecord) -> Result<(), ServerError> {
         let conn = self.lock()?;
+        let os_family_str = m.os_family.as_ref().map(OsFamily::as_str);
+        let arch_clean = m
+            .arch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         conn.execute(
-            "INSERT INTO machines (machine_id, group_id, cert_sha256, agent_version, active_revision_id, last_seen_epoch, online, offline_alerted)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO machines (machine_id, group_id, cert_sha256, agent_version, active_revision_id, last_seen_epoch, online, offline_alerted, os_family, arch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(machine_id) DO UPDATE SET
                group_id = excluded.group_id,
                cert_sha256 = excluded.cert_sha256,
@@ -721,7 +892,9 @@ impl ServerStore {
                active_revision_id = excluded.active_revision_id,
                last_seen_epoch = excluded.last_seen_epoch,
                online = excluded.online,
-               offline_alerted = excluded.offline_alerted",
+               offline_alerted = excluded.offline_alerted,
+               os_family = COALESCE(excluded.os_family, machines.os_family),
+               arch = COALESCE(excluded.arch, machines.arch)",
             params![
                 m.machine_id,
                 m.group_id,
@@ -731,6 +904,8 @@ impl ServerStore {
                 m.last_seen_epoch as i64,
                 if m.online { 1i64 } else { 0i64 },
                 if m.offline_alerted { 1i64 } else { 0i64 },
+                os_family_str,
+                arch_clean,
             ],
         )?;
         Ok(())
@@ -756,9 +931,20 @@ impl ServerStore {
 
     pub fn get_machine(&self, machine_id: &str) -> Result<Option<MachineRecord>, ServerError> {
         let conn = self.lock()?;
-        let row: Option<(String, String, String, String, Option<String>, i64, i64, i64)> = conn
+        let row: Option<(
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            i64,
+            i64,
+            i64,
+            Option<String>,
+            Option<String>,
+        )> = conn
             .query_row(
-                "SELECT machine_id, group_id, cert_sha256, agent_version, active_revision_id, last_seen_epoch, online, offline_alerted
+                "SELECT machine_id, group_id, cert_sha256, agent_version, active_revision_id, last_seen_epoch, online, offline_alerted, os_family, arch
                  FROM machines WHERE machine_id = ?1",
                 params![machine_id],
                 |r| {
@@ -771,6 +957,8 @@ impl ServerStore {
                         r.get(5)?,
                         r.get(6)?,
                         r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
                     ))
                 },
             )
@@ -781,7 +969,7 @@ impl ServerStore {
     pub fn list_machines(&self) -> Result<Vec<MachineRecord>, ServerError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT machine_id, group_id, cert_sha256, agent_version, active_revision_id, last_seen_epoch, online, offline_alerted
+            "SELECT machine_id, group_id, cert_sha256, agent_version, active_revision_id, last_seen_epoch, online, offline_alerted, os_family, arch
              FROM machines ORDER BY machine_id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -794,6 +982,8 @@ impl ServerStore {
                 r.get(5)?,
                 r.get(6)?,
                 r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
             ))
         })?;
         let mut out = Vec::new();
@@ -1399,20 +1589,22 @@ impl ServerStore {
         &self,
         rec: &DiscoveredAccountRecord,
     ) -> Result<(), ServerError> {
-        let norm_sid = normalize_sid(&rec.windows_sid);
+        let norm_sid = normalize_sid(&rec.os_user_id);
         let group_sids_json = serde_json::to_string(&rec.group_sids)?;
+        let os_family_str = rec.os_family.as_ref().map(OsFamily::as_str);
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO discovered_accounts
-             (machine_id, windows_sid, username, display_name, is_admin, group_sids_json, bound_profile_id, last_seen_epoch)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(machine_id, windows_sid) DO UPDATE SET
+             (machine_id, os_user_id, username, display_name, is_admin, group_sids_json, bound_profile_id, last_seen_epoch, os_family)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(machine_id, os_user_id) DO UPDATE SET
                username = excluded.username,
                display_name = excluded.display_name,
                is_admin = excluded.is_admin,
                group_sids_json = excluded.group_sids_json,
                bound_profile_id = excluded.bound_profile_id,
-               last_seen_epoch = excluded.last_seen_epoch",
+               last_seen_epoch = excluded.last_seen_epoch,
+               os_family = COALESCE(excluded.os_family, discovered_accounts.os_family)",
             params![
                 rec.machine_id,
                 norm_sid,
@@ -1422,6 +1614,7 @@ impl ServerStore {
                 group_sids_json,
                 rec.bound_profile_id,
                 rec.last_seen_epoch as i64,
+                os_family_str,
             ],
         )?;
         Ok(())
@@ -1430,14 +1623,24 @@ impl ServerStore {
     pub fn get_discovered_account(
         &self,
         machine_id: &str,
-        windows_sid: &str,
+        os_user_id: &str,
     ) -> Result<Option<DiscoveredAccountRecord>, ServerError> {
-        let norm_sid = normalize_sid(windows_sid);
+        let norm_sid = normalize_sid(os_user_id);
         let conn = self.lock()?;
-        let row: Option<(String, String, String, String, i64, String, Option<String>, i64)> = conn
+        let row: Option<(
+            String,
+            String,
+            String,
+            String,
+            i64,
+            String,
+            Option<String>,
+            i64,
+            Option<String>,
+        )> = conn
             .query_row(
-                "SELECT machine_id, windows_sid, username, display_name, is_admin, group_sids_json, bound_profile_id, last_seen_epoch
-                 FROM discovered_accounts WHERE machine_id = ?1 AND windows_sid = ?2",
+                "SELECT machine_id, os_user_id, username, display_name, is_admin, group_sids_json, bound_profile_id, last_seen_epoch, os_family
+                 FROM discovered_accounts WHERE machine_id = ?1 AND os_user_id = ?2",
                 params![machine_id, norm_sid],
                 |r| {
                     Ok((
@@ -1449,6 +1652,7 @@ impl ServerStore {
                         r.get(5)?,
                         r.get(6)?,
                         r.get(7)?,
+                        r.get(8)?,
                     ))
                 },
             )
@@ -1463,7 +1667,7 @@ impl ServerStore {
     ) -> Result<Vec<DiscoveredAccountRecord>, ServerError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT machine_id, windows_sid, username, display_name, is_admin, group_sids_json, bound_profile_id, last_seen_epoch
+            "SELECT machine_id, os_user_id, username, display_name, is_admin, group_sids_json, bound_profile_id, last_seen_epoch, os_family
              FROM discovered_accounts
              ORDER BY machine_id ASC, username ASC",
         )?;
@@ -1477,6 +1681,7 @@ impl ServerStore {
                 r.get::<_, String>(5)?,
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, i64>(7)?,
+                r.get::<_, Option<String>>(8)?,
             ))
         })?;
         let mut out = Vec::new();
@@ -1498,14 +1703,14 @@ impl ServerStore {
     pub fn set_discovered_account_binding(
         &self,
         machine_id: &str,
-        windows_sid: &str,
+        os_user_id: &str,
         bound_profile_id: Option<&str>,
     ) -> Result<bool, ServerError> {
-        let norm_sid = normalize_sid(windows_sid);
+        let norm_sid = normalize_sid(os_user_id);
         let conn = self.lock()?;
         let changed = conn.execute(
             "UPDATE discovered_accounts SET bound_profile_id = ?3
-             WHERE machine_id = ?1 AND windows_sid = ?2",
+             WHERE machine_id = ?1 AND os_user_id = ?2",
             params![machine_id, norm_sid, bound_profile_id],
         )?;
         Ok(changed > 0)
@@ -1522,17 +1727,19 @@ impl ServerStore {
         binary_bytes: &[u8],
     ) -> Result<StoredAgentUpdate, ServerError> {
         let clean_ver = sanitize_version_filename(&manifest.version)?;
-        let file_name = format!("guard-agent-{}.bin", clean_ver);
+        let clean_target = sanitize_version_filename(&manifest.target)?;
+        let file_name = format!("guard-agent-{}-{}.bin", clean_ver, clean_target);
         let full_path = self.updates_dir.join(&file_name);
         std::fs::write(&full_path, binary_bytes)?;
 
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO agent_updates
-             (version, target, sha256_hex, size_bytes, release_notes, released_at_epoch, manifest_json, signature_hex, file_name)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(version) DO UPDATE SET
-               target = excluded.target,
+             (version, target, os_family, arch, sha256_hex, size_bytes, release_notes, released_at_epoch, manifest_json, signature_hex, file_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(version, target) DO UPDATE SET
+               os_family = excluded.os_family,
+               arch = excluded.arch,
                sha256_hex = excluded.sha256_hex,
                size_bytes = excluded.size_bytes,
                release_notes = excluded.release_notes,
@@ -1543,6 +1750,8 @@ impl ServerStore {
             params![
                 manifest.version,
                 manifest.target,
+                manifest.os_family.as_str(),
+                manifest.arch,
                 manifest.sha256_hex,
                 manifest.size_bytes as i64,
                 manifest.release_notes,
@@ -1556,6 +1765,8 @@ impl ServerStore {
         Ok(StoredAgentUpdate {
             version: manifest.version.clone(),
             target: manifest.target.clone(),
+            os_family: manifest.os_family,
+            arch: manifest.arch.clone(),
             sha256_hex: manifest.sha256_hex.clone(),
             size_bytes: manifest.size_bytes,
             release_notes: manifest.release_notes.clone(),
@@ -1568,22 +1779,25 @@ impl ServerStore {
     pub fn list_agent_updates(&self) -> Result<Vec<StoredAgentUpdate>, ServerError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT version, target, sha256_hex, size_bytes, release_notes, released_at_epoch, manifest_json, signature_hex, file_name
-             FROM agent_updates ORDER BY released_at_epoch DESC",
+            "SELECT version, target, os_family, arch, sha256_hex, size_bytes, release_notes, released_at_epoch, manifest_json, signature_hex, file_name
+             FROM agent_updates ORDER BY released_at_epoch DESC, target ASC",
         )?;
         let rows = stmt.query_map([], |r| {
+            let os_raw: String = r.get(2)?;
             Ok(StoredAgentUpdate {
                 version: r.get(0)?,
                 target: r.get(1)?,
-                sha256_hex: r.get(2)?,
-                size_bytes: r.get::<_, i64>(3)?.max(0) as u64,
-                release_notes: r.get(4)?,
-                released_at_epoch: r.get::<_, i64>(5)?.max(0) as u64,
+                os_family: OsFamily::from_str_lossy(&os_raw).unwrap_or(OsFamily::Windows),
+                arch: r.get(3)?,
+                sha256_hex: r.get(4)?,
+                size_bytes: r.get::<_, i64>(5)?.max(0) as u64,
+                release_notes: r.get(6)?,
+                released_at_epoch: r.get::<_, i64>(7)?.max(0) as u64,
                 signed: SignedAgentUpdate {
-                    manifest_json: r.get(6)?,
-                    signature_hex: r.get(7)?,
+                    manifest_json: r.get(8)?,
+                    signature_hex: r.get(9)?,
                 },
-                file_name: r.get(8)?,
+                file_name: r.get(10)?,
             })
         })?;
         let mut out = Vec::new();
@@ -1593,35 +1807,56 @@ impl ServerStore {
         Ok(out)
     }
 
-    pub fn get_agent_update(&self, version: &str) -> Result<Option<StoredAgentUpdate>, ServerError> {
+    pub fn get_agent_update(
+        &self,
+        version: &str,
+        target: Option<&str>,
+    ) -> Result<Option<StoredAgentUpdate>, ServerError> {
         let conn = self.lock()?;
-        let row = conn
-            .query_row(
-                "SELECT version, target, sha256_hex, size_bytes, release_notes, released_at_epoch, manifest_json, signature_hex, file_name
-                 FROM agent_updates WHERE version = ?1",
-                params![version],
-                |r| {
-                    Ok(StoredAgentUpdate {
-                        version: r.get(0)?,
-                        target: r.get(1)?,
-                        sha256_hex: r.get(2)?,
-                        size_bytes: r.get::<_, i64>(3)?.max(0) as u64,
-                        release_notes: r.get(4)?,
-                        released_at_epoch: r.get::<_, i64>(5)?.max(0) as u64,
-                        signed: SignedAgentUpdate {
-                            manifest_json: r.get(6)?,
-                            signature_hex: r.get(7)?,
-                        },
-                        file_name: r.get(8)?,
-                    })
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<StoredAgentUpdate> {
+            let os_raw: String = r.get(2)?;
+            Ok(StoredAgentUpdate {
+                version: r.get(0)?,
+                target: r.get(1)?,
+                os_family: OsFamily::from_str_lossy(&os_raw).unwrap_or(OsFamily::Windows),
+                arch: r.get(3)?,
+                sha256_hex: r.get(4)?,
+                size_bytes: r.get::<_, i64>(5)?.max(0) as u64,
+                release_notes: r.get(6)?,
+                released_at_epoch: r.get::<_, i64>(7)?.max(0) as u64,
+                signed: SignedAgentUpdate {
+                    manifest_json: r.get(8)?,
+                    signature_hex: r.get(9)?,
                 },
+                file_name: r.get(10)?,
+            })
+        };
+        let row = if let Some(tgt) = target.map(str::trim).filter(|s| !s.is_empty()) {
+            conn.query_row(
+                "SELECT version, target, os_family, arch, sha256_hex, size_bytes, release_notes, released_at_epoch, manifest_json, signature_hex, file_name
+                 FROM agent_updates WHERE version = ?1 AND target = ?2",
+                params![version, tgt],
+                map_row,
             )
-            .optional()?;
+            .optional()?
+        } else {
+            conn.query_row(
+                "SELECT version, target, os_family, arch, sha256_hex, size_bytes, release_notes, released_at_epoch, manifest_json, signature_hex, file_name
+                 FROM agent_updates WHERE version = ?1 ORDER BY released_at_epoch DESC LIMIT 1",
+                params![version],
+                map_row,
+            )
+            .optional()?
+        };
         Ok(row)
     }
 
-    pub fn load_agent_update_binary(&self, version: &str) -> Result<Option<(StoredAgentUpdate, Vec<u8>)>, ServerError> {
-        let Some(meta) = self.get_agent_update(version)? else {
+    pub fn load_agent_update_binary(
+        &self,
+        version: &str,
+        target: Option<&str>,
+    ) -> Result<Option<(StoredAgentUpdate, Vec<u8>)>, ServerError> {
+        let Some(meta) = self.get_agent_update(version, target)? else {
             return Ok(None);
         };
         let path = self.updates_dir.join(&meta.file_name);
@@ -1801,19 +2036,44 @@ fn derive_backup_key_argon2id(passphrase: &str, salt: &[u8]) -> Result<MasterKey
     Ok(MasterKey::from_raw_bytes(out, MasterKeySource::Memory))
 }
 
+fn table_columns(conn: &Connection, table: &str) -> Vec<(String, i64)> {
+    let mut cols = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({})", table)) {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(row)) = rows.next() {
+                if let (Ok(name), Ok(pk)) = (row.get::<_, String>(1), row.get::<_, i64>(5)) {
+                    cols.push((name, pk));
+                }
+            }
+        }
+    }
+    cols
+}
+
 fn tuple_to_discovered_account(
-    t: (String, String, String, String, i64, String, Option<String>, i64),
+    t: (
+        String,
+        String,
+        String,
+        String,
+        i64,
+        String,
+        Option<String>,
+        i64,
+        Option<String>,
+    ),
 ) -> Result<DiscoveredAccountRecord, ServerError> {
     let group_sids: Vec<String> = serde_json::from_str(&t.5).unwrap_or_default();
     Ok(DiscoveredAccountRecord {
         machine_id: t.0,
-        windows_sid: t.1,
+        os_user_id: t.1,
         username: t.2,
         display_name: t.3,
         is_admin: t.4 != 0,
         group_sids,
         bound_profile_id: t.6,
         last_seen_epoch: t.7.max(0) as u64,
+        os_family: t.8.as_deref().and_then(OsFamily::from_str_lossy),
     })
 }
 
@@ -1833,7 +2093,18 @@ fn sanitize_version_filename(version: &str) -> Result<String, ServerError> {
 }
 
 fn tuple_to_machine(
-    t: (String, String, String, String, Option<String>, i64, i64, i64),
+    t: (
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        i64,
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+    ),
 ) -> MachineRecord {
     MachineRecord {
         machine_id: t.0,
@@ -1844,6 +2115,8 @@ fn tuple_to_machine(
         last_seen_epoch: t.5.max(0) as u64,
         online: t.6 != 0,
         offline_alerted: t.7 != 0,
+        os_family: t.8.as_deref().and_then(OsFamily::from_str_lossy),
+        arch: t.9.filter(|s| !s.trim().is_empty()),
     }
 }
 

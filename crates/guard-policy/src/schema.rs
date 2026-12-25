@@ -54,6 +54,15 @@ fn default_true() -> bool {
     true
 }
 
+fn default_deny_path_globs() -> Vec<String> {
+    vec![
+        "C:\\Users\\*".to_string(),
+        "/home/*".to_string(),
+        "/Users/*".to_string(),
+        "/tmp/*".to_string(),
+    ]
+}
+
 /// UI Automation text-probe guardrails (runs in user-session `guard-helper`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UiaProbeConfig {
@@ -70,7 +79,7 @@ pub struct UiaProbeConfig {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InstallBlockerConfig {
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_deny_path_globs")]
     pub deny_path_globs: Vec<String>,
     #[serde(default = "default_true")]
     pub deny_removable_drive_execution: bool,
@@ -127,9 +136,11 @@ pub enum BindingSource {
     AutoMatch,
 }
 
-/// A discovered Windows standard account persistently bound to a kid profile by immutable SID.
+/// A discovered OS standard account persistently bound to a kid profile by immutable OS user ID
+/// (Windows SID, Linux UID, or macOS UID).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BoundAccount {
+    #[serde(alias = "os_user_id")]
     pub sid: String,
     pub username: String,
     #[serde(default)]
@@ -376,13 +387,13 @@ impl PolicyDocument {
                 });
             }
 
-            // Validate bound accounts (no admin/system SIDs, no duplicate SIDs across profiles).
+            // Validate bound accounts (no admin/system IDs, no duplicate (machine_id, os_user_id) across profiles).
             for (b_idx, bound) in profile.bound_accounts.iter().enumerate() {
                 let norm = normalize_sid(&bound.sid);
                 if norm.is_empty() {
                     return Err(PolicyError::Validation {
                         field: format!("{}.bound_accounts[{}].sid", prefix, b_idx),
-                        reason: "SID must not be empty".to_string(),
+                        reason: "OS user ID must not be empty".to_string(),
                     });
                 }
                 if let Some(reason) = is_builtin_admin_or_system_sid(&norm) {
@@ -391,10 +402,20 @@ impl PolicyDocument {
                         reason: reason.to_string(),
                     });
                 }
-                if !seen_bound_sids.insert(norm.clone()) {
+                let dedup_machine = if norm.starts_with("S-1-") {
+                    String::new()
+                } else {
+                    bound.machine_id.trim().to_ascii_lowercase()
+                };
+                let dedup_key = (dedup_machine, norm.clone());
+                if !seen_bound_sids.insert(dedup_key) {
                     return Err(PolicyError::Validation {
                         field: format!("{}.bound_accounts[{}].sid", prefix, b_idx),
-                        reason: format!("duplicate bound SID '{}'", norm),
+                        reason: format!(
+                            "duplicate bound OS user ID '{}' on machine '{}'",
+                            norm,
+                            bound.machine_id.trim()
+                        ),
                     });
                 }
             }

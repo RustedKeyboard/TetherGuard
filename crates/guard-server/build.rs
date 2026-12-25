@@ -20,15 +20,44 @@ const TARGETS: &[TargetSpec] = &[
         env_var: "GUARD_AGENT_TEMPLATE_WINDOWS_ARM64",
         filename: "guard-agent-windows-arm64.exe",
     },
+    TargetSpec {
+        env_var: "GUARD_AGENT_TEMPLATE_LINUX_X64",
+        filename: "guard-agent-linux-x64",
+    },
+    TargetSpec {
+        env_var: "GUARD_AGENT_TEMPLATE_LINUX_ARM64",
+        filename: "guard-agent-linux-arm64",
+    },
+    TargetSpec {
+        env_var: "GUARD_AGENT_TEMPLATE_MACOS_ARM64",
+        filename: "guard-agent-macos-arm64",
+    },
+    TargetSpec {
+        env_var: "GUARD_AGENT_TEMPLATE_MACOS_X64",
+        filename: "guard-agent-macos-x64",
+    },
 ];
 
-fn host_windows_filename() -> Option<&'static str> {
+fn host_agent_filename() -> Option<&'static str> {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     match (target_os.as_str(), target_arch.as_str()) {
         ("windows", "aarch64") => Some("guard-agent-windows-arm64.exe"),
         ("windows", _) => Some("guard-agent-windows-x64.exe"),
+        ("linux", "aarch64") => Some("guard-agent-linux-arm64"),
+        ("linux", "x86_64") => Some("guard-agent-linux-x64"),
+        ("macos", "aarch64") => Some("guard-agent-macos-arm64"),
+        ("macos", "x86_64") => Some("guard-agent-macos-x64"),
         _ => None,
+    }
+}
+
+fn host_agent_binary_name() -> &'static str {
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "windows" {
+        "guard-agent.exe"
+    } else {
+        "guard-agent"
     }
 }
 
@@ -127,7 +156,9 @@ fn build_host_guard_agent_template(
         );
     }
 
-    let built_path = agent_target_dir.join(profile_dir).join("guard-agent.exe");
+    let built_path = agent_target_dir
+        .join(profile_dir)
+        .join(host_agent_binary_name());
     compress_file_to_gz(&built_path, dest_gz, compression);
 }
 
@@ -260,7 +291,7 @@ fn main() {
         Compression::fast()
     };
 
-    let host_file = host_windows_filename();
+    let host_file = host_agent_filename();
     let mut host_provided = false;
 
     for spec in TARGETS {
@@ -291,11 +322,12 @@ fn main() {
             } else {
                 // In fast dev/check builds, opportunistically embed an already-built binary if present
                 // without spawning a nested cargo invocation.
+                let bin_name = host_agent_binary_name();
                 let candidates = [
-                    workspace_root.join("target/guard-agent-template/release/guard-agent.exe"),
-                    workspace_root.join("target/release/guard-agent.exe"),
-                    workspace_root.join("target/guard-agent-template/debug/guard-agent.exe"),
-                    workspace_root.join("target/debug/guard-agent.exe"),
+                    workspace_root.join("target/guard-agent-template/release").join(bin_name),
+                    workspace_root.join("target/release").join(bin_name),
+                    workspace_root.join("target/guard-agent-template/debug").join(bin_name),
+                    workspace_root.join("target/debug").join(bin_name),
                 ];
                 if let Some(existing) = candidates.into_iter().find(|p| p.exists()) {
                     compress_file_to_gz(&existing, &host_dest_gz, compression);

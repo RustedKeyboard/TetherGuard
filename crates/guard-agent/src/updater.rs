@@ -120,6 +120,8 @@ mod tests {
         let manifest = AgentUpdateManifest {
             version: "0.2.0".to_string(),
             target: "windows-x64".to_string(),
+            os_family: guard_policy::OsFamily::Windows,
+            arch: "x86_64".to_string(),
             sha256_hex: sha256_hex(new_bytes),
             size_bytes: new_bytes.len() as u64,
             download_path: "/api/v1/updates/0.2.0/binary".to_string(),
@@ -156,6 +158,8 @@ mod tests {
         let manifest = AgentUpdateManifest {
             version: "0.2.1".to_string(),
             target: "windows-x64".to_string(),
+            os_family: guard_policy::OsFamily::Windows,
+            arch: "x86_64".to_string(),
             sha256_hex: sha256_hex(payload),
             size_bytes: payload.len() as u64,
             download_path: "/api/v1/updates/0.2.1/binary".to_string(),

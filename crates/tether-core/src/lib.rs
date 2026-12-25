@@ -41,3 +41,6 @@ pub use tunnel::{
     HandshakeRateLimiter, HandshakeReject, InspectedClientHello, ReconnectBackoff,
     TunnelClientConfig,
 };
+
+pub mod daemon;
+pub mod ipc;

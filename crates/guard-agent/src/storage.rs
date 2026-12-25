@@ -68,6 +68,42 @@ impl AgentStore {
 
     fn init_schema(&self) -> Result<(), AgentError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        
+        // Migrate old 'sid' column to 'os_user_id' if present
+        let mut has_sid_budgets = false;
+        if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(daily_budgets)") {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(row)) = rows.next() {
+                    if let Ok(name) = row.get::<_, String>(1) {
+                        if name == "sid" {
+                            has_sid_budgets = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if has_sid_budgets {
+            let _ = conn.execute("ALTER TABLE daily_budgets RENAME COLUMN sid TO os_user_id", []);
+        }
+
+        let mut has_sid_app = false;
+        if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(daily_app_usage)") {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(row)) = rows.next() {
+                    if let Ok(name) = row.get::<_, String>(1) {
+                        if name == "sid" {
+                            has_sid_app = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if has_sid_app {
+            let _ = conn.execute("ALTER TABLE daily_app_usage RENAME COLUMN sid TO os_user_id", []);
+        }
+
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -90,7 +126,7 @@ impl AgentStore {
             );
 
             CREATE TABLE IF NOT EXISTS daily_budgets (
-                sid TEXT NOT NULL,
+                os_user_id TEXT NOT NULL,
                 local_date TEXT NOT NULL,
                 used_seconds INTEGER NOT NULL DEFAULT 0,
                 banked_minutes INTEGER NOT NULL DEFAULT 0,
@@ -98,15 +134,15 @@ impl AgentStore {
                 parent_bonus_minutes INTEGER NOT NULL DEFAULT 0,
                 emitted_warnings_json TEXT NOT NULL DEFAULT '[]',
                 completed_chores_json TEXT NOT NULL DEFAULT '{}',
-                PRIMARY KEY (sid, local_date)
+                PRIMARY KEY (os_user_id, local_date)
             );
 
             CREATE TABLE IF NOT EXISTS daily_app_usage (
-                sid TEXT NOT NULL,
+                os_user_id TEXT NOT NULL,
                 local_date TEXT NOT NULL,
                 app_name TEXT NOT NULL,
                 used_seconds INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (sid, local_date, app_name)
+                PRIMARY KEY (os_user_id, local_date, app_name)
             );
 
             CREATE TABLE IF NOT EXISTS install_tokens (
@@ -343,7 +379,7 @@ impl AgentStore {
             .query_row(
                 "SELECT used_seconds, banked_minutes, chore_bonus_minutes, parent_bonus_minutes,
                         emitted_warnings_json, completed_chores_json
-                 FROM daily_budgets WHERE sid = ?1 AND local_date = ?2",
+                 FROM daily_budgets WHERE os_user_id = ?1 AND local_date = ?2",
                 params![sid, local_date],
                 |r| {
                     Ok((
@@ -391,10 +427,10 @@ impl AgentStore {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         conn.execute(
             "INSERT INTO daily_budgets
-               (sid, local_date, used_seconds, banked_minutes, chore_bonus_minutes, parent_bonus_minutes,
+               (os_user_id, local_date, used_seconds, banked_minutes, chore_bonus_minutes, parent_bonus_minutes,
                 emitted_warnings_json, completed_chores_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(sid, local_date) DO UPDATE SET
+             ON CONFLICT(os_user_id, local_date) DO UPDATE SET
                used_seconds = excluded.used_seconds,
                banked_minutes = excluded.banked_minutes,
                chore_bonus_minutes = excluded.chore_bonus_minutes,
@@ -424,14 +460,14 @@ impl AgentStore {
     ) -> Result<u64, AgentError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         conn.execute(
-            "INSERT INTO daily_app_usage (sid, local_date, app_name, used_seconds)
+            "INSERT INTO daily_app_usage (os_user_id, local_date, app_name, used_seconds)
              VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(sid, local_date, app_name) DO UPDATE SET
+             ON CONFLICT(os_user_id, local_date, app_name) DO UPDATE SET
                used_seconds = daily_app_usage.used_seconds + excluded.used_seconds",
             params![sid, local_date, app_name, delta_seconds as i64],
         )?;
         let total: i64 = conn.query_row(
-            "SELECT used_seconds FROM daily_app_usage WHERE sid = ?1 AND local_date = ?2 AND app_name = ?3",
+            "SELECT used_seconds FROM daily_app_usage WHERE os_user_id = ?1 AND local_date = ?2 AND app_name = ?3",
             params![sid, local_date, app_name],
             |r| r.get(0),
         )?;
@@ -447,7 +483,7 @@ impl AgentStore {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         let secs: Option<i64> = conn
             .query_row(
-                "SELECT used_seconds FROM daily_app_usage WHERE sid = ?1 AND local_date = ?2 AND app_name = ?3",
+                "SELECT used_seconds FROM daily_app_usage WHERE os_user_id = ?1 AND local_date = ?2 AND app_name = ?3",
                 params![sid, local_date, app_name],
                 |r| r.get(0),
             )
@@ -467,7 +503,7 @@ impl AgentStore {
                 "SELECT local_date, used_seconds, banked_minutes, chore_bonus_minutes,
                         parent_bonus_minutes, emitted_warnings_json, completed_chores_json
                  FROM daily_budgets
-                 WHERE sid = ?1 AND local_date < ?2
+                 WHERE os_user_id = ?1 AND local_date < ?2
                  ORDER BY local_date DESC LIMIT 1",
                 params![sid, before_date],
                 |r| {

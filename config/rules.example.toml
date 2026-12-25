@@ -1,3 +1,5 @@
+# TetherGuard Cross-Platform Content Inspection & Safety Rules (Windows, Linux, macOS)
+# Hot-reloaded to all connected agents via GuardServerCommand::RulesPush.
 schema_version = 1
 
 [normalization]
@@ -69,11 +71,17 @@ keywords = [
   "remove admin password",
   "boot safe mode bypass",
   "reset bios password",
+  "systemctl stop tetherguard",
+  "systemctl disable tetherguard",
+  "launchctl unload",
+  "launchctl bootout",
+  "killall guard-agent",
+  "disable gatekeeper",
 ]
 whole_word = false
 cooldown_secs = 900
 trigger_snapshot = true
-gloss = "Searching for methods to disable or work around parental controls."
+gloss = "Searching for methods to disable or work around parental controls across Windows, Linux, or macOS."
 
 # ---------------------------------------------------------------------------
 # Piracy, Malware & Game Cheats

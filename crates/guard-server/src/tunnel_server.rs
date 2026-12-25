@@ -339,6 +339,8 @@ async fn handle_incoming_tunnel(
                     last_seen_epoch: now,
                     online: true,
                     offline_alerted: false,
+                    os_family: None,
+                    arch: None,
                 };
                 let _ = state.store.upsert_machine(&rec);
                 state.event_bus.publish(ServerEvent::MachineStatusChanged {
@@ -399,6 +401,8 @@ async fn handle_incoming_tunnel(
             GuardAgentEvent::AccountInventory {
                 machine_id,
                 accounts,
+                os_family,
+                arch,
             } => {
                 let effective_mid = if machine_id.trim().is_empty() {
                     bound_machine_id
@@ -407,7 +411,21 @@ async fn handle_incoming_tunnel(
                 } else {
                     machine_id
                 };
-                match process_account_inventory(&state, &effective_mid, &accounts, now_unix_epoch()) {
+                
+                if let Ok(Some(mut m)) = state.store.get_machine(&effective_mid) {
+                    m.os_family = Some(os_family);
+                    if !arch.trim().is_empty() {
+                        m.arch = Some(arch.trim().to_string());
+                    }
+                    let _ = state.store.upsert_machine(&m);
+                }
+                match process_account_inventory(
+                    &state,
+                    &effective_mid,
+                    &accounts,
+                    now_unix_epoch(),
+                    os_family,
+                ) {
                     Ok(Some((new_rev, updated_policy))) => {
                         let dns_cfg = state.current_dns_config().ok();
                         state.mark_pending_revision(&effective_mid, &new_rev);
@@ -434,6 +452,8 @@ async fn handle_incoming_tunnel(
                 local_utc_epoch,
                 active_revision_id,
                 kid_statuses,
+                os_family,
+                arch,
             } => {
                 let now = now_unix_epoch();
                 {
@@ -489,6 +509,8 @@ async fn handle_incoming_tunnel(
                     last_seen_epoch: now,
                     online: true,
                     offline_alerted: false,
+                    os_family: Some(os_family),
+                    arch: (!arch.trim().is_empty()).then(|| arch.trim().to_string()),
                 };
                 let _ = state.store.upsert_machine(&rec);
 
@@ -708,7 +730,7 @@ fn ingest_outbox_event(state: &AppState, machine_id: &str, ev: &OutboxEvent) {
 }
 
 /// Process an agent's `AccountInventory` report:
-/// - Persists `(machine_id, windows_sid, username, display_name, is_admin)` into `discovered_accounts`.
+/// - Persists `(machine_id, os_user_id, username, display_name, is_admin)` into `discovered_accounts`.
 /// - Unconditionally exempts Windows Administrators (`is_admin` / `S-1-5-32-544` / RID `-500` / SYSTEM).
 /// - Auto-binds matching non-admin accounts by case-insensitive `auto_match_usernames` into `PolicyDocument`.
 /// - Emits persisted `UnassignedAccountDetected` for newly discovered unrecognized standard accounts.
@@ -718,13 +740,14 @@ pub fn process_account_inventory(
     machine_id: &str,
     accounts: &[ReportedAccount],
     now_epoch: u64,
+    os_family: guard_policy::OsFamily,
 ) -> Result<Option<(String, PolicyDocument)>, ServerError> {
     let (mut policy, _) = state.current_policy()?;
     let mut policy_changed = false;
     let bound_at = format_utc_iso8601(now_epoch);
 
     for reported in accounts {
-        let norm_sid = normalize_sid(&reported.windows_sid);
+        let norm_sid = normalize_sid(&reported.os_user_id);
         if norm_sid.is_empty() {
             continue;
         }
@@ -735,17 +758,18 @@ pub fn process_account_inventory(
             reported.display_name.clone()
         };
 
-        // Windows Safety Invariant: Administrators & system accounts are NEVER auto-bound.
+        // Safety Invariant: Administrators & root/system accounts are NEVER auto-bound.
         if is_exempt_admin_or_system(&discovered).is_some() {
             state.store.upsert_discovered_account(&DiscoveredAccountRecord {
                 machine_id: machine_id.to_string(),
-                windows_sid: norm_sid,
+                os_user_id: norm_sid,
                 username: reported.username.clone(),
                 display_name,
                 is_admin: true,
                 group_sids: reported.group_sids.clone(),
                 bound_profile_id: None,
                 last_seen_epoch: now_epoch,
+                os_family: Some(os_family),
             })?;
             continue;
         }
@@ -763,13 +787,14 @@ pub fn process_account_inventory(
                 policy_changed = true;
                 state.store.upsert_discovered_account(&DiscoveredAccountRecord {
                     machine_id: machine_id.to_string(),
-                    windows_sid: norm_sid.clone(),
+                    os_user_id: norm_sid.clone(),
                     username: reported.username.clone(),
                     display_name,
                     is_admin: false,
                     group_sids: reported.group_sids.clone(),
                     bound_profile_id: Some(profile_id.clone()),
                     last_seen_epoch: now_epoch,
+                    os_family: Some(os_family),
                 })?;
                 state.event_bus.publish(ServerEvent::AccountDiscovered {
                     machine_id: machine_id.to_string(),
@@ -786,31 +811,34 @@ pub fn process_account_inventory(
                         "username": reported.username,
                         "profile_id": profile_id,
                         "matched_username": matched_username,
+                        "os_family": os_family.as_str(),
                     }),
                 );
             }
             Ok(BindOutcome::AlreadyBound { profile_id }) => {
                 state.store.upsert_discovered_account(&DiscoveredAccountRecord {
                     machine_id: machine_id.to_string(),
-                    windows_sid: norm_sid,
+                    os_user_id: norm_sid,
                     username: reported.username.clone(),
                     display_name,
                     is_admin: false,
                     group_sids: reported.group_sids.clone(),
                     bound_profile_id: Some(profile_id),
                     last_seen_epoch: now_epoch,
+                    os_family: Some(os_family),
                 })?;
             }
             Ok(BindOutcome::Unassigned { mode }) => {
                 state.store.upsert_discovered_account(&DiscoveredAccountRecord {
                     machine_id: machine_id.to_string(),
-                    windows_sid: norm_sid.clone(),
+                    os_user_id: norm_sid.clone(),
                     username: reported.username.clone(),
                     display_name: display_name.clone(),
                     is_admin: false,
                     group_sids: reported.group_sids.clone(),
                     bound_profile_id: None,
                     last_seen_epoch: now_epoch,
+                    os_family: Some(os_family),
                 })?;
                 if !previously_known {
                     let summary = format!(
@@ -831,6 +859,7 @@ pub fn process_account_inventory(
                             "username": reported.username,
                             "display_name": display_name,
                             "machine_id": machine_id,
+                            "os_family": os_family.as_str(),
                             "mode": mode,
                         }),
                     );
@@ -1131,21 +1160,68 @@ pub async fn send_hardware_controls(
     .await
 }
 
+fn normalize_arch_token(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "x64" | "amd64" | "x86_64" => "x86_64".to_string(),
+        "arm64" | "aarch64" => "aarch64".to_string(),
+        other => other.to_string(),
+    }
+}
+
 pub async fn push_signed_agent_update(
     state: &AppState,
     update: SignedAgentUpdate,
     payload_base64: Option<String>,
     machine_id: Option<&str>,
+    target_os: Option<guard_policy::OsFamily>,
+    target_arch: Option<&str>,
 ) -> Vec<String> {
-    send_profile_command(
-        state,
-        GuardServerCommand::AgentUpdateAvailable {
-            update,
-            payload_base64,
-        },
-        machine_id,
-    )
-    .await
+    if let Some(mid) = machine_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return send_profile_command(
+            state,
+            GuardServerCommand::AgentUpdateAvailable {
+                update,
+                payload_base64,
+            },
+            Some(mid),
+        )
+        .await;
+    }
+
+    let online = state.agents.online_machine_ids().await;
+    let req_arch = target_arch
+        .map(normalize_arch_token)
+        .filter(|s| !s.is_empty());
+    let mut delivered = Vec::new();
+    for mid in online {
+        if let Ok(Some(machine)) = state.store.get_machine(&mid) {
+            if let (Some(req_os), Some(m_os)) = (target_os, machine.os_family) {
+                if m_os != req_os {
+                    continue;
+                }
+            }
+            if let (Some(ref want_arch), Some(ref m_arch)) = (&req_arch, &machine.arch) {
+                let norm_m_arch = normalize_arch_token(m_arch);
+                if !norm_m_arch.is_empty() && norm_m_arch != *want_arch {
+                    continue;
+                }
+            }
+        }
+        if state
+            .agents
+            .send_to_machine(
+                &mid,
+                GuardServerCommand::AgentUpdateAvailable {
+                    update: update.clone(),
+                    payload_base64: payload_base64.clone(),
+                },
+            )
+            .await
+        {
+            delivered.push(mid);
+        }
+    }
+    delivered
 }
 
 async fn send_profile_command(

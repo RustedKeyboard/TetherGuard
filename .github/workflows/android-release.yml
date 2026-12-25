@@ -1,0 +1,206 @@
+name: Android Release Build & Sign
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "android-v*"
+  pull_request:
+    branches: [main]
+    paths:
+      - "android/**"
+      - ".github/workflows/android-release.yml"
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: "Optional versionName override (e.g. 0.2.0)"
+        required: false
+        type: string
+      version_code:
+        description: "Optional integer versionCode override (e.g. 200)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build-and-test:
+    name: Test, Shrink (R8) & Sign Android APK/AAB
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Resolve versionName and versionCode
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION_NAME: ${{ inputs.version_name }}
+          INPUT_VERSION_CODE: ${{ inputs.version_code }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [ -n "${INPUT_VERSION_NAME}" ]; then
+            VERSION_NAME="${INPUT_VERSION_NAME}"
+          elif [ "${REF_TYPE}" = "tag" ]; then
+            VERSION_NAME="${REF_NAME#android-v}"
+            VERSION_NAME="${VERSION_NAME#v}"
+          else
+            VERSION_NAME="0.1.0"
+          fi
+
+          if [ -n "${INPUT_VERSION_CODE}" ]; then
+            VERSION_CODE="${INPUT_VERSION_CODE}"
+          elif [[ "${VERSION_NAME}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+            MAJOR="${BASH_REMATCH[1]}"
+            MINOR="${BASH_REMATCH[2]}"
+            PATCH="${BASH_REMATCH[3]}"
+            COMPUTED=$((10#${MAJOR} * 10000 + 10#${MINOR} * 100 + 10#${PATCH}))
+            if [ "${COMPUTED}" -lt 1 ]; then
+              VERSION_CODE="1"
+            else
+              VERSION_CODE="${COMPUTED}"
+            fi
+          else
+            VERSION_CODE="1"
+          fi
+
+          echo "VERSION_NAME=${VERSION_NAME}" >> "${GITHUB_ENV}"
+          echo "VERSION_CODE=${VERSION_CODE}" >> "${GITHUB_ENV}"
+          echo "Resolved VERSION_NAME=${VERSION_NAME}, VERSION_CODE=${VERSION_CODE}"
+
+      - name: Decode Android release keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          HAS_ALL=true
+          for var_name in ANDROID_KEYSTORE_B64 ANDROID_KEY_ALIAS ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_PASSWORD; do
+            if [ -z "${!var_name}" ]; then
+              HAS_ALL=false
+            fi
+          done
+
+          if [[ "${GITHUB_REF}" == refs/tags/* ]] && [ "${HAS_ALL}" != "true" ]; then
+            echo "::error::Missing one or more required signing secrets (ANDROID_KEYSTORE_B64, ANDROID_KEY_ALIAS, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_PASSWORD) for release tag ${GITHUB_REF}."
+            exit 1
+          fi
+
+          if [ "${HAS_ALL}" = "true" ]; then
+            KEYSTORE_FILE="${RUNNER_TEMP}/tetherguard-release.jks"
+            printf '%s' "${ANDROID_KEYSTORE_B64}" | base64 --decode > "${KEYSTORE_FILE}"
+            chmod 600 "${KEYSTORE_FILE}"
+            echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_FILE}" >> "${GITHUB_ENV}"
+            echo "SIGNED_BUILD=true" >> "${GITHUB_ENV}"
+            echo "Configured release keystore for signed APK/AAB build."
+          else
+            echo "SIGNED_BUILD=false" >> "${GITHUB_ENV}"
+            echo "Signing secrets not configured; building unsigned R8 release to verify shrinking and tests."
+          fi
+
+      - name: Run unit tests and build R8 release APK & AAB
+        working-directory: android
+        env:
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest :app:assembleRelease :app:bundleRelease --stacktrace
+
+      - name: Stage and verify release artifacts
+        shell: bash
+        run: |
+          mkdir -p android-release-assets android-release-mapping
+
+          if [ "${SIGNED_BUILD}" = "true" ]; then
+            APK_SRC="android/app/build/outputs/apk/release/app-release.apk"
+            AAB_SRC="android/app/build/outputs/bundle/release/app-release.aab"
+            cp "${APK_SRC}" android-release-assets/tetherguard-android.apk
+            cp "${AAB_SRC}" android-release-assets/tetherguard-android.aab
+
+            APKSIGNER=$(find "${ANDROID_HOME}/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+            if [ -z "${APKSIGNER}" ]; then
+              echo "::error::apksigner not found in ANDROID_HOME/build-tools"
+              exit 1
+            fi
+            "${APKSIGNER}" verify --verbose --print-certs android-release-assets/tetherguard-android.apk
+            jarsigner -verify -verbose -certs android-release-assets/tetherguard-android.aab
+          else
+            cp android/app/build/outputs/apk/release/app-release-unsigned.apk android-release-assets/tetherguard-android-unsigned.apk
+            cp android/app/build/outputs/bundle/release/app-release.aab android-release-assets/tetherguard-android-unsigned.aab
+          fi
+
+          (cd android-release-assets && sha256sum * > SHA256SUMS-android.txt)
+          cp android/app/build/outputs/mapping/release/mapping.txt android-release-mapping/mapping.txt
+
+      - name: Remove temporary keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/tetherguard-release.jks"
+
+      - name: Upload Android release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tetherguard-android-release
+          path: android-release-assets/*
+          retention-days: 30
+
+      - name: Upload R8 mapping artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tetherguard-android-mapping
+          path: android-release-mapping/mapping.txt
+          retention-days: 30
+
+  publish-android-release:
+    name: Attest & Publish Android Release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [build-and-test]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Download Android release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tetherguard-android-release
+          path: android-release-assets
+
+      - name: Attest build provenance for Android artifacts
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "android-release-assets/*"
+
+      - name: Publish GitHub Release on android-v* tags
+        if: startsWith(github.ref, 'refs/tags/android-v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" android-release-assets/* \
+            --repo "${{ github.repository }}" \
+            --title "TetherGuard Android ${GITHUB_REF_NAME}" \
+            --generate-notes

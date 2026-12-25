@@ -14,8 +14,9 @@ pub use ipc::{
     MAX_SNAPSHOT_BASE64_BYTES,
 };
 pub use tunnel_proto::{
-    AgentUpdateManifest, DnsProxyConfig, DnsSinkholeMode, GuardAgentEvent, GuardServerCommand,
-    KidLiveStatus, OutboxEvent, ReportedAccount, SignedAgentUpdate, UpstreamDnsProtocol,
+    parse_update_target, AgentUpdateManifest, DnsProxyConfig, DnsSinkholeMode, GuardAgentEvent,
+    GuardServerCommand, KidLiveStatus, OsFamily, OutboxEvent, ReportedAccount, SignedAgentUpdate,
+    UpstreamDnsProtocol,
 };
 pub use rules::{
     normalize_variants, AlertEscalationEngine, AlertRule, EscalationConfig, EvaluatedAlert,
@@ -36,9 +37,10 @@ pub use schema::{
     TimeRange, UiaProbeConfig, UnassignedAccountMode, UsbWhitelistEntry, POLICY_SCHEMA_VERSION,
 };
 pub use sid_binding::{
-    bind_discovered_account, is_builtin_admin_or_system_sid, is_exempt_admin_or_system,
-    normalize_sid, normalize_windows_username, resolve_account, AccountResolution, BindOutcome,
-    DiscoveredAccount, ADMIN_GROUP_SID, LOCAL_SERVICE_SID, LOCAL_SYSTEM_SID, NETWORK_SERVICE_SID,
+    bind_discovered_account, bound_account_matches, is_builtin_admin_or_system_sid,
+    is_exempt_admin_or_system, normalize_sid, normalize_windows_username, resolve_account,
+    AccountResolution, BindOutcome, DiscoveredAccount, ADMIN_GROUP_SID, LOCAL_SERVICE_SID,
+    LOCAL_SYSTEM_SID, NETWORK_SERVICE_SID,
 };
 pub use totp::{OfflineTotpConfig, OfflineTotpVerifier};
 pub use whitelist::{

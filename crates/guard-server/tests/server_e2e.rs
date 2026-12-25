@@ -1,4 +1,4 @@
-use axum::extract::State as AxumState;
+﻿use axum::extract::State as AxumState;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::Router;
@@ -747,6 +747,8 @@ async fn optional_adapters_loopback_verification() {
             last_seen_epoch: now_unix_epoch(),
             online: true,
             offline_alerted: false,
+            os_family: Some(guard_policy::OsFamily::Windows),
+            arch: Some("x86_64".to_string()),
         })
         .expect("upsert machine");
 
@@ -1003,7 +1005,7 @@ async fn phase7_pairing_auto_sid_binding_unified_actions_audit_and_backup_e2e() 
     assert_eq!(accts_arr.len(), 3);
     let admin_entry = accts_arr
         .iter()
-        .find(|a| a["windows_sid"] == "S-1-5-21-100-200-300-1001")
+        .find(|a| a["os_user_id"] == "S-1-5-21-100-200-300-1001")
         .expect("admin present");
     assert_eq!(admin_entry["status"], "exempt_admin");
     assert!(admin_entry["bound_profile_id"].is_null());
@@ -1014,7 +1016,7 @@ async fn phase7_pairing_auto_sid_binding_unified_actions_audit_and_backup_e2e() 
         .bearer_auth(&mom_bearer)
         .json(&json!({
             "machine_id": "FAMILY-PC-P7",
-            "windows_sid": "S-1-5-21-100-200-300-1001",
+            "os_user_id": "S-1-5-21-100-200-300-1001",
             "profile_id": "kid_younger"
         }))
         .send()
@@ -1057,7 +1059,7 @@ async fn phase7_pairing_auto_sid_binding_unified_actions_audit_and_backup_e2e() 
         .bearer_auth(&mom_bearer)
         .json(&json!({
             "machine_id": "FAMILY-PC-P7",
-            "windows_sid": "S-1-5-21-100-200-300-1009",
+            "os_user_id": "S-1-5-21-100-200-300-1009",
             "profile_id": "kid_older"
         }))
         .send()
@@ -1070,7 +1072,7 @@ async fn phase7_pairing_auto_sid_binding_unified_actions_audit_and_backup_e2e() 
         .bearer_auth(&mom_bearer)
         .json(&json!({
             "machine_id": "FAMILY-PC-P7",
-            "windows_sid": "S-1-5-21-100-200-300-1009"
+            "os_user_id": "S-1-5-21-100-200-300-1009"
         }))
         .send()
         .await
@@ -2660,4 +2662,649 @@ async fn single_binary_server_stamps_ed25519_client_and_strips_on_install_e2e() 
     server.shutdown().await;
     let _ = std::fs::remove_dir_all(&srv_dir);
     let _ = std::fs::remove_dir_all(&agt_dir);
+}
+
+#[tokio::test]
+async fn phase_11d_multi_os_badges_same_uid_binding_and_os_arch_updates_e2e() {
+    use guard_policy::{GuardAgentEvent, GuardServerCommand, OsFamily, ReportedAccount};
+    use tether_core::tunnel::connect_mtls;
+    use tether_core::WireFrame;
+
+    let srv_dir = temp_test_dir("p11d-multi-os-srv");
+    let server = start_server(test_server_config(&srv_dir), srv_dir.clone())
+        .await
+        .expect("start server");
+    let base = format!("http://{}", server.http_addr);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("http client");
+
+    // 1. Setup parent account.
+    let setup: Value = client
+        .post(format!("{}/api/v1/auth/setup", base))
+        .json(&json!({
+            "id": "parent_multi",
+            "display_name": "Parent",
+            "password": "StrongPassword!1",
+            "enable_mfa": false
+        }))
+        .send()
+        .await
+        .expect("setup")
+        .json()
+        .await
+        .expect("setup json");
+    let bearer = setup["token"].as_str().expect("token").to_string();
+
+    // Helper: enroll a mocked OS agent, connect over real mTLS 1.3 tunnel, send Hello + AccountInventory + Heartbeat,
+    // and return a channel of received GuardServerCommands so we can assert OS-filtered update pushes!
+    async fn spawn_mock_os_agent(
+        client: &reqwest::Client,
+        base: &str,
+        bearer: &str,
+        tunnel_addr: &str,
+        dir: &std::path::Path,
+        machine_id: &str,
+        os_family: OsFamily,
+        arch: &str,
+        accounts: Vec<ReportedAccount>,
+    ) -> (
+        tokio::sync::mpsc::Receiver<GuardServerCommand>,
+        CancellationToken,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let enroll: Value = client
+            .post(format!("{}/api/v1/machines/enroll", base))
+            .bearer_auth(bearer)
+            .json(&json!({
+                "device_name": machine_id,
+                "server_addr": tunnel_addr,
+            }))
+            .send()
+            .await
+            .expect("enroll")
+            .json()
+            .await
+            .expect("enroll json");
+
+        let prof_path = dir.join(format!("{}.tethercfg", machine_id));
+        std::fs::write(&prof_path, enroll["profile_json"].as_str().unwrap())
+            .expect("write profile");
+
+        let mut agt_cfg = AgentConfig::default();
+        agt_cfg.machine_id = machine_id.to_string();
+        agt_cfg.data_dir = dir.join(machine_id);
+        agt_cfg.tunnel.profile_path = Some(prof_path);
+        let tunnel_cfg = load_tunnel_client_config(&agt_cfg)
+            .expect("load tunnel cfg")
+            .expect("some tunnel cfg");
+
+        let mut framed = connect_mtls(
+            &tunnel_cfg.endpoints[0],
+            &tunnel_cfg.server_sni,
+            Arc::clone(&tunnel_cfg.tls_config),
+            tunnel_cfg.connect_timeout,
+            tunnel_cfg.handshake_timeout,
+        )
+        .await
+        .expect("connect_mtls");
+
+        framed
+            .send_frame(
+                &WireFrame::control(&GuardAgentEvent::Hello {
+                    machine_id: machine_id.to_string(),
+                    agent_version: "0.2.0".to_string(),
+                    active_revision_id: Some("rev-initial".to_string()),
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("send Hello");
+
+        framed
+            .send_frame(
+                &WireFrame::control(&GuardAgentEvent::AccountInventory {
+                    machine_id: machine_id.to_string(),
+                    os_family,
+                    arch: arch.to_string(),
+                    accounts,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("send AccountInventory");
+
+        framed
+            .send_frame(
+                &WireFrame::control(&GuardAgentEvent::Heartbeat {
+                    machine_id: machine_id.to_string(),
+                    local_utc_epoch: now_unix_epoch(),
+                    os_family,
+                    arch: arch.to_string(),
+                    active_revision_id: Some("rev-initial".to_string()),
+                    kid_statuses: Vec::new(),
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("send Heartbeat");
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<GuardServerCommand>(32);
+        let cancel = CancellationToken::new();
+        let cancel_bg = cancel.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel_bg.cancelled() => break,
+                    res = framed.recv_frame() => {
+                        match res {
+                            Ok(Some(frame)) => {
+                                if let Ok(cmd) = frame.parse_control::<GuardServerCommand>() {
+                                    let _ = tx.send(cmd).await;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        });
+        (rx, cancel, handle)
+    }
+
+    let tunnel_addr = server.tunnel_addr.to_string();
+    let (mut win_rx, win_cancel, win_handle) = spawn_mock_os_agent(
+        &client,
+        &base,
+        &bearer,
+        &tunnel_addr,
+        &srv_dir,
+        "KIDS-WIN-1",
+        OsFamily::Windows,
+        "x86_64",
+        vec![
+            ReportedAccount {
+                os_user_id: "S-1-5-21-500-600-700-1001".to_string(),
+                username: "WinAdmin".to_string(),
+                display_name: "Win Admin".to_string(),
+                is_admin: true,
+                group_sids: vec![ADMIN_GROUP_SID.to_string()],
+            },
+            ReportedAccount {
+                os_user_id: "S-1-5-21-500-600-700-1010".to_string(),
+                username: "win_guest".to_string(),
+                display_name: "Win Guest".to_string(),
+                is_admin: false,
+                group_sids: vec!["S-1-5-32-545".to_string()],
+            },
+        ],
+    )
+    .await;
+
+    let (mut lin1_rx, lin1_cancel, lin1_handle) = spawn_mock_os_agent(
+        &client,
+        &base,
+        &bearer,
+        &tunnel_addr,
+        &srv_dir,
+        "KIDS-LINUX-1",
+        OsFamily::Linux,
+        "x86_64",
+        vec![
+            ReportedAccount {
+                os_user_id: "0".to_string(),
+                username: "root".to_string(),
+                display_name: "root".to_string(),
+                is_admin: true,
+                group_sids: vec!["0".to_string()],
+            },
+            ReportedAccount {
+                os_user_id: "1000".to_string(),
+                username: "alice_linux".to_string(),
+                display_name: "Alice".to_string(),
+                is_admin: false,
+                group_sids: vec!["1000".to_string()],
+            },
+        ],
+    )
+    .await;
+
+    let (mut lin2_rx, lin2_cancel, lin2_handle) = spawn_mock_os_agent(
+        &client,
+        &base,
+        &bearer,
+        &tunnel_addr,
+        &srv_dir,
+        "KIDS-LINUX-2",
+        OsFamily::Linux,
+        "x86_64",
+        vec![
+            ReportedAccount {
+                os_user_id: "0".to_string(),
+                username: "root".to_string(),
+                display_name: "root".to_string(),
+                is_admin: true,
+                group_sids: vec!["0".to_string()],
+            },
+            ReportedAccount {
+                os_user_id: "1000".to_string(),
+                username: "bob_linux".to_string(),
+                display_name: "Bob".to_string(),
+                is_admin: false,
+                group_sids: vec!["1000".to_string()],
+            },
+        ],
+    )
+    .await;
+
+    let (mut mac_rx, mac_cancel, mac_handle) = spawn_mock_os_agent(
+        &client,
+        &base,
+        &bearer,
+        &tunnel_addr,
+        &srv_dir,
+        "KIDS-MAC-1",
+        OsFamily::MacOs,
+        "aarch64",
+        vec![ReportedAccount {
+            os_user_id: "501".to_string(),
+            username: "mac_kid".to_string(),
+            display_name: "Mac Kid".to_string(),
+            is_admin: false,
+            group_sids: vec!["20".to_string()],
+        }],
+    )
+    .await;
+
+    // Wait for server to ingest all 4 machines and their OS metadata.
+    let mut machines_ready = false;
+    let mut machines_json = Value::Null;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        machines_json = client
+            .get(format!("{}/api/v1/machines", base))
+            .bearer_auth(&bearer)
+            .send()
+            .await
+            .expect("machines")
+            .json()
+            .await
+            .expect("machines json");
+        let arr = machines_json["machines"].as_array().unwrap();
+        if arr.len() == 4 && arr.iter().all(|m| !m["os_family"].is_null()) {
+            machines_ready = true;
+            break;
+        }
+    }
+    assert!(machines_ready, "All 4 cross-OS machines must report os_family: {}", machines_json);
+
+    // 2. Verify GET /api/v1/machines reports all 6 OS/arch targets and accurate per-machine OS/arch.
+    let avail_targets: Vec<&str> = machines_json["available_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    for expected in [
+        "windows-x64",
+        "windows-arm64",
+        "linux-x64",
+        "linux-arm64",
+        "macos-arm64",
+        "macos-x64",
+    ] {
+        assert!(
+            avail_targets.contains(&expected),
+            "Missing target '{}' in {:?}",
+            expected,
+            avail_targets
+        );
+    }
+
+    let find_m = |id: &str| {
+        machines_json["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["machine_id"] == id)
+            .cloned()
+            .expect("machine present")
+    };
+    assert_eq!(find_m("KIDS-WIN-1")["os_family"], "windows");
+    assert_eq!(find_m("KIDS-WIN-1")["arch"], "x86_64");
+    assert_eq!(find_m("KIDS-LINUX-1")["os_family"], "linux");
+    assert_eq!(find_m("KIDS-LINUX-2")["os_family"], "linux");
+    assert_eq!(find_m("KIDS-MAC-1")["os_family"], "mac_os");
+    assert_eq!(find_m("KIDS-MAC-1")["arch"], "aarch64");
+
+    // 3. Verify GET /api/v1/accounts returns os_family/arch, exempts root (UID 0), and allows
+    //    binding identical UID "1000" independently on KIDS-LINUX-1 and KIDS-LINUX-2!
+    let accts_before: Value = client
+        .get(format!("{}/api/v1/accounts", base))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .expect("accounts")
+        .json()
+        .await
+        .expect("accounts json");
+    let accts_arr = accts_before["accounts"].as_array().unwrap();
+    let lin1_root = accts_arr
+        .iter()
+        .find(|a| a["machine_id"] == "KIDS-LINUX-1" && a["os_user_id"] == "0")
+        .expect("linux root account");
+    assert_eq!(lin1_root["status"], "exempt_admin");
+    assert_eq!(lin1_root["os_family"], "linux");
+
+    // Binding Linux root (UID 0) MUST be refused with 400 Bad Request!
+    let bind_root = client
+        .post(format!("{}/api/v1/accounts/bind", base))
+        .bearer_auth(&bearer)
+        .json(&json!({
+            "machine_id": "KIDS-LINUX-1",
+            "os_user_id": "0",
+            "profile_id": "kid_younger",
+            "username": "root"
+        }))
+        .send()
+        .await
+        .expect("bind root");
+    assert_eq!(bind_root.status(), StatusCode::BAD_REQUEST);
+
+    // Bind UID 1000 on KIDS-LINUX-1 -> kid_younger AND UID 1000 on KIDS-LINUX-2 -> kid_older.
+    let bind_l1 = client
+        .post(format!("{}/api/v1/accounts/bind", base))
+        .bearer_auth(&bearer)
+        .json(&json!({
+            "machine_id": "KIDS-LINUX-1",
+            "os_user_id": "1000",
+            "profile_id": "kid_younger",
+            "username": "alice_linux"
+        }))
+        .send()
+        .await
+        .expect("bind lin1");
+    assert_eq!(bind_l1.status(), StatusCode::OK);
+
+    let bind_l2 = client
+        .post(format!("{}/api/v1/accounts/bind", base))
+        .bearer_auth(&bearer)
+        .json(&json!({
+            "machine_id": "KIDS-LINUX-2",
+            "os_user_id": "1000",
+            "profile_id": "kid_older",
+            "username": "bob_linux"
+        }))
+        .send()
+        .await
+        .expect("bind lin2");
+    assert_eq!(bind_l2.status(), StatusCode::OK);
+
+    let bind_mac = client
+        .post(format!("{}/api/v1/accounts/bind", base))
+        .bearer_auth(&bearer)
+        .json(&json!({
+            "machine_id": "KIDS-MAC-1",
+            "os_user_id": "501",
+            "profile_id": "kid_older",
+            "username": "mac_kid"
+        }))
+        .send()
+        .await
+        .expect("bind mac");
+    assert_eq!(bind_mac.status(), StatusCode::OK);
+
+    // Verify policy holds BOTH UID 1000 bindings simultaneously without overwriting each other!
+    let pol_after_bind: Value = client
+        .get(format!("{}/api/v1/policy", base))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .expect("get policy")
+        .json()
+        .await
+        .expect("policy json");
+    let profiles = pol_after_bind["policy"]["profiles"].as_array().unwrap();
+    let younger_bounds = profiles
+        .iter()
+        .find(|p| p["profile_id"] == "kid_younger")
+        .unwrap()["bound_accounts"]
+        .as_array()
+        .unwrap();
+    let older_bounds = profiles
+        .iter()
+        .find(|p| p["profile_id"] == "kid_older")
+        .unwrap()["bound_accounts"]
+        .as_array()
+        .unwrap();
+    assert!(younger_bounds
+        .iter()
+        .any(|b| b["sid"] == "1000" && b["machine_id"] == "KIDS-LINUX-1"));
+    assert!(older_bounds
+        .iter()
+        .any(|b| b["sid"] == "1000" && b["machine_id"] == "KIDS-LINUX-2"));
+    assert!(older_bounds
+        .iter()
+        .any(|b| b["sid"] == "501" && b["machine_id"] == "KIDS-MAC-1"));
+
+    // Unbind UID 1000 on KIDS-LINUX-2 and confirm KIDS-LINUX-1 UID 1000 stays bound!
+    let unbind_l2 = client
+        .post(format!("{}/api/v1/accounts/unbind", base))
+        .bearer_auth(&bearer)
+        .json(&json!({
+            "machine_id": "KIDS-LINUX-2",
+            "os_user_id": "1000"
+        }))
+        .send()
+        .await
+        .expect("unbind lin2");
+    assert_eq!(unbind_l2.status(), StatusCode::OK);
+
+    let pol_after_unbind: Value = client
+        .get(format!("{}/api/v1/policy", base))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .expect("get policy 2")
+        .json()
+        .await
+        .expect("policy json 2");
+    let profiles2 = pol_after_unbind["policy"]["profiles"].as_array().unwrap();
+    let younger_bounds2 = profiles2
+        .iter()
+        .find(|p| p["profile_id"] == "kid_younger")
+        .unwrap()["bound_accounts"]
+        .as_array()
+        .unwrap();
+    let older_bounds2 = profiles2
+        .iter()
+        .find(|p| p["profile_id"] == "kid_older")
+        .unwrap()["bound_accounts"]
+        .as_array()
+        .unwrap();
+    assert!(younger_bounds2
+        .iter()
+        .any(|b| b["sid"] == "1000" && b["machine_id"] == "KIDS-LINUX-1"));
+    assert!(!older_bounds2
+        .iter()
+        .any(|b| b["sid"] == "1000" && b["machine_id"] == "KIDS-LINUX-2"));
+
+    // 4. Multi-OS Signed Agent Updates: publish v0.9.0 for windows-x64, linux-x64, and macos-arm64!
+    let win_bin = b"WIN_X64_AGENT_BINARY_V0_9_0".to_vec();
+    let lin_bin = b"\x7fELFLINUX_X64_AGENT_BINARY_V0_9_0".to_vec();
+    let mac_bin = b"\xcf\xfa\xed\xfeMACOS_ARM64_AGENT_BINARY_V0_9_0".to_vec();
+
+    for (tgt, notes, bin) in [
+        ("windows-x64", "Windows x64 release", &win_bin),
+        ("linux-x64", "Linux x64 release", &lin_bin),
+        ("macos-arm64", "macOS ARM64 release", &mac_bin),
+    ] {
+        let pub_resp = client
+            .post(format!("{}/api/v1/updates/publish", base))
+            .bearer_auth(&bearer)
+            .json(&json!({
+                "version": "0.9.0",
+                "target": tgt,
+                "release_notes": notes,
+                "binary_base64": BASE64.encode(bin),
+            }))
+            .send()
+            .await
+            .expect("publish update");
+        assert_eq!(pub_resp.status(), StatusCode::OK, "publish {} failed", tgt);
+    }
+
+    let upd_list: Value = client
+        .get(format!("{}/api/v1/updates", base))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .expect("list updates")
+        .json()
+        .await
+        .expect("updates json");
+    let updates_arr = upd_list["updates"].as_array().unwrap();
+    assert_eq!(updates_arr.len(), 3, "All 3 OS/arch variants of v0.9.0 must coexist");
+
+    // Target-specific binary download returns exact bytes and x-tetherguard-target header.
+    let dl_lin = client
+        .get(format!("{}/api/v1/updates/0.9.0/binary?target=linux-x64", base))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .expect("dl linux");
+    assert_eq!(dl_lin.status(), StatusCode::OK);
+    assert_eq!(
+        dl_lin.headers().get("x-tetherguard-target").unwrap().to_str().unwrap(),
+        "linux-x64"
+    );
+    assert_eq!(dl_lin.bytes().await.unwrap().as_ref(), lin_bin.as_slice());
+
+    let dl_mac = client
+        .get(format!("{}/api/v1/updates/0.9.0/binary?target=macos-arm64", base))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .expect("dl mac");
+    assert_eq!(dl_mac.status(), StatusCode::OK);
+    assert_eq!(dl_mac.bytes().await.unwrap().as_ref(), mac_bin.as_slice());
+
+    // Explicit OS mismatch push (linux-x64 -> KIDS-WIN-1) MUST be rejected with 400 Bad Request.
+    let bad_push = client
+        .post(format!("{}/api/v1/updates/0.9.0/push", base))
+        .bearer_auth(&bearer)
+        .json(&json!({
+            "machine_id": "KIDS-WIN-1",
+            "target": "linux-x64",
+            "inline_payload": true
+        }))
+        .send()
+        .await
+        .expect("bad push");
+    assert_eq!(bad_push.status(), StatusCode::BAD_REQUEST);
+
+    // Broadcast push of linux-x64 delivers ONLY to KIDS-LINUX-1 and KIDS-LINUX-2!
+    let lin_push: Value = client
+        .post(format!("{}/api/v1/updates/0.9.0/push", base))
+        .bearer_auth(&bearer)
+        .json(&json!({
+            "machine_id": null,
+            "target": "linux-x64",
+            "inline_payload": true
+        }))
+        .send()
+        .await
+        .expect("linux broadcast push")
+        .json()
+        .await
+        .expect("linux push json");
+    let delivered: Vec<&str> = lin_push["delivered_machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(delivered.len(), 2, "Expected exactly 2 Linux agents, got {:?}", delivered);
+    assert!(delivered.contains(&"KIDS-LINUX-1"));
+    assert!(delivered.contains(&"KIDS-LINUX-2"));
+    assert!(!delivered.contains(&"KIDS-WIN-1"));
+    assert!(!delivered.contains(&"KIDS-MAC-1"));
+
+    // Confirm KIDS-LINUX-1 actually receives the signed AgentUpdateAvailable over mTLS,
+    // while KIDS-WIN-1 and KIDS-MAC-1 do NOT receive any AgentUpdateAvailable command.
+    let mut lin1_got_update = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(cmd)) = tokio::time::timeout(Duration::from_millis(200), lin1_rx.recv()).await {
+            if let GuardServerCommand::AgentUpdateAvailable { update, payload_base64 } = cmd {
+                let pubkey_hex = upd_list["signing_pubkey_hex"].as_str().unwrap();
+                let pubkey_bytes = hex::decode(pubkey_hex).expect("hex pubkey");
+                let manifest = update.verify(&pubkey_bytes).expect("valid signature");
+                assert_eq!(manifest.target, "linux-x64");
+                assert_eq!(manifest.os_family, OsFamily::Linux);
+                assert_eq!(BASE64.decode(payload_base64.unwrap()).unwrap(), lin_bin);
+                lin1_got_update = true;
+                break;
+            }
+        }
+    }
+    assert!(lin1_got_update, "KIDS-LINUX-1 must receive signed linux-x64 AgentUpdateAvailable");
+
+    // Drain any buffered commands on Windows/macOS agents and assert none are AgentUpdateAvailable.
+    while let Ok(cmd) = win_rx.try_recv() {
+        assert!(!matches!(cmd, GuardServerCommand::AgentUpdateAvailable { .. }));
+    }
+    while let Ok(cmd) = mac_rx.try_recv() {
+        assert!(!matches!(cmd, GuardServerCommand::AgentUpdateAvailable { .. }));
+    }
+    let _ = lin2_rx.try_recv();
+
+    // 5. Verify embedded Web UI serves multi-OS selectors, badges, and CSS cleanly.
+    let idx_html = client
+        .get(format!("{}/", base))
+        .send()
+        .await
+        .expect("index.html")
+        .text()
+        .await
+        .expect("index text");
+    assert!(idx_html.contains("macos-arm64"));
+    assert!(idx_html.contains("linux-arm64"));
+    assert!(idx_html.contains("select id=\"upd-target\""));
+
+    let app_js = client
+        .get(format!("{}/assets/app.js", base))
+        .send()
+        .await
+        .expect("app.js")
+        .text()
+        .await
+        .expect("app.js text");
+    assert!(app_js.contains("createOsBadge"));
+    assert!(app_js.contains("target: u.target"));
+
+    let styles_css = client
+        .get(format!("{}/assets/styles.css", base))
+        .send()
+        .await
+        .expect("styles.css")
+        .text()
+        .await
+        .expect("styles.css text");
+    assert!(styles_css.contains(".badge.os-windows"));
+    assert!(styles_css.contains(".badge.os-linux"));
+    assert!(styles_css.contains(".badge.os-macos"));
+
+    win_cancel.cancel();
+    lin1_cancel.cancel();
+    lin2_cancel.cancel();
+    mac_cancel.cancel();
+    let _ = win_handle.await;
+    let _ = lin1_handle.await;
+    let _ = lin2_handle.await;
+    let _ = mac_handle.await;
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&srv_dir);
 }

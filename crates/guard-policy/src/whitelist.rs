@@ -71,20 +71,56 @@ pub fn extract_basename(path: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
-/// Cross-platform Windows-aware case-insensitive path glob matcher (`*` and `?`).
+fn is_windows_style_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.contains('\\') {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.ends_with(".exe")
+        || lower.ends_with(".msi")
+        || lower.ends_with(".bat")
+        || lower.ends_with(".cmd")
+        || lower.ends_with(".ps1")
+}
+
+/// Cross-platform OS-aware path glob matcher (`*` and `?`).
 ///
-/// Normalizes `/` to `\`, lowercases both pattern and candidate, and matches `*` across separators.
+/// Normalizes `\` to `/`, handles case sensitivity (case-insensitive on Windows/macOS and for
+/// Windows-style paths on any host OS, case-sensitive for POSIX paths on Linux),
+/// matches macOS `.app` bundles cleanly, and matches `*` across separators.
 /// If `pattern` contains no path separator (e.g. `"msedge.exe"`), it also matches the candidate's basename.
 pub fn path_glob_matches(pattern: &str, candidate: &str) -> bool {
-    let norm_pat = pattern.trim().replace('/', "\\").to_lowercase();
-    let norm_path = candidate.trim().replace('/', "\\").to_lowercase();
+    let mut norm_pat = pattern.trim().replace('\\', "/");
+    let mut norm_path = candidate.trim().replace('\\', "/");
+
+    let case_insensitive = cfg!(any(target_os = "windows", target_os = "macos"))
+        || is_windows_style_path(pattern)
+        || is_windows_style_path(candidate);
+    if case_insensitive {
+        norm_pat = norm_pat.to_lowercase();
+        norm_path = norm_path.to_lowercase();
+    }
+
     if norm_pat.is_empty() || norm_path.is_empty() {
         return false;
     }
     if wildcard_match(&norm_pat, &norm_path) {
         return true;
     }
-    if !norm_pat.contains('\\') {
+    if norm_pat.to_ascii_lowercase().ends_with(".app")
+        || norm_pat.to_ascii_lowercase().ends_with(".app/")
+    {
+        let bundle_pat = format!("{}/*", norm_pat.trim_end_matches('/'));
+        if wildcard_match(&bundle_pat, &norm_path) {
+            return true;
+        }
+    }
+    if !norm_pat.contains('/') {
         let base = extract_basename(&norm_path);
         return wildcard_match(&norm_pat, base);
     }
@@ -782,6 +818,22 @@ mod tests {
         assert!(!path_glob_matches(
             "C:\\Program Files\\*",
             "C:\\Users\\kid1\\Downloads\\app.exe"
+        ));
+    }
+
+    #[test]
+    fn macos_app_bundle_and_posix_globs_match_cross_platform() {
+        assert!(path_glob_matches(
+            "/Applications/Safari.app",
+            "/Applications/Safari.app/Contents/MacOS/Safari"
+        ));
+        assert!(path_glob_matches(
+            "/Applications/Safari.app",
+            "/Applications/Safari.app"
+        ));
+        assert!(path_glob_matches(
+            "/home/*/Downloads/*",
+            "/home/kid1/Downloads/game.AppImage"
         ));
     }
 

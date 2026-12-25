@@ -1092,7 +1092,7 @@ impl EnforcementEngine {
 
             statuses.push(KidLiveStatus {
                 profile_id,
-                windows_sid: norm_sid,
+                os_user_id: norm_sid,
                 remaining_minutes: budget_eval.remaining_minutes,
                 time_bank_minutes: budget_state.banked_minutes,
                 used_minutes: budget_state.used_minutes,

@@ -170,102 +170,6 @@ impl HostPlatform for MockHostPlatform {
     }
 }
 
-/// Non-Windows fallback `HostPlatform` using `sysinfo` for cross-platform compilation and local dev.
-#[cfg(not(windows))]
-#[derive(Clone, Debug)]
-pub struct NativeHostPlatform {
-    machine_id: String,
-}
-
-#[cfg(not(windows))]
-impl NativeHostPlatform {
-    pub fn new(machine_id: impl Into<String>) -> Self {
-        Self {
-            machine_id: machine_id.into(),
-        }
-    }
-}
-
-#[cfg(not(windows))]
-impl HostPlatform for NativeHostPlatform {
-    fn list_local_accounts(&self) -> Result<Vec<DiscoveredAccount>, AgentError> {
-        let _ = &self.machine_id;
-        Ok(Vec::new())
-    }
-
-    fn list_active_sessions(&self) -> Result<Vec<ActiveSession>, AgentError> {
-        Ok(Vec::new())
-    }
-
-    fn list_processes(&self) -> Result<Vec<RunningProcess>, AgentError> {
-        let mut sys = sysinfo::System::new().map_err(|e| AgentError::Platform(e.to_string()))?;
-        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-        let mut out = Vec::new();
-        for (pid, proc_info) in sys.processes() {
-            if let Some(exe) = proc_info.exe() {
-                out.push(RunningProcess {
-                    pid: pid.as_u32(),
-                    session_id: 0,
-                    owner_sid: None,
-                    exe_path: exe.to_string_lossy().into_owned(),
-                    is_removable_drive: false,
-                });
-            }
-        }
-        Ok(out)
-    }
-
-    fn compute_file_sha256(&self, path: &Path) -> Result<Option<String>, AgentError> {
-        compute_file_sha256_streaming(path)
-    }
-
-    fn verify_authenticode_publisher(&self, _path: &Path) -> Option<String> {
-        None
-    }
-
-    fn terminate_process(&self, pid: u32) -> Result<(), AgentError> {
-        if pid == std::process::id() {
-            return Err(AgentError::Platform(
-                "Refusing to terminate self process".to_string(),
-            ));
-        }
-        let mut sys = sysinfo::System::new().map_err(|e| AgentError::Platform(e.to_string()))?;
-        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-        if let Some(proc_info) = sys.process(sysinfo::Pid::from_u32(pid)) {
-            if proc_info.kill() {
-                return Ok(());
-            }
-        }
-        Err(AgentError::Platform(format!(
-            "Process {} could not be terminated",
-            pid
-        )))
-    }
-
-    fn lock_session(&self, _session_id: u32) -> Result<(), AgentError> {
-        Ok(())
-    }
-
-    fn apply_hardware_curfew(
-        &self,
-        _session_id: u32,
-        _actions: HardwareCurfewActions,
-    ) -> Result<(), AgentError> {
-        Ok(())
-    }
-
-    fn flush_dns_cache(&self) -> Result<(), AgentError> {
-        Ok(())
-    }
-
-    fn set_system_dns(&self, _dns_addrs: &[IpAddr]) -> Result<(), AgentError> {
-        Ok(())
-    }
-
-    fn restore_fallback_dns(&self, _fallback_addrs: &[IpAddr]) -> Result<(), AgentError> {
-        Ok(())
-    }
-}
 
 /// Stream a file through SHA-256 (`ring::digest`) without buffering the entire executable in RAM.
 pub fn compute_file_sha256_streaming(path: &Path) -> Result<Option<String>, AgentError> {
@@ -313,3 +217,10 @@ pub fn current_local_datetime() -> LocalDateTime {
     let t = LocalTime::new(now.hour(), now.minute()).expect("valid OffsetDateTime time");
     LocalDateTime::new(date, t)
 }
+
+#[cfg(target_os = "windows")]
+pub mod windows;
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod macos;

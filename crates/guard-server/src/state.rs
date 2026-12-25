@@ -15,8 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tether_core::{Ed25519SigningKey, MasterKey, PkiStore};
 
-pub const DEFAULT_POLICY_JSON: &str = include_str!("../../../config/policy.example.json");
-pub const DEFAULT_RULES_TOML: &str = include_str!("../../../config/rules.example.toml");
+pub use crate::bundled_assets::{DEFAULT_POLICY_JSON, DEFAULT_RULES_TOML};
 pub const DEFAULT_GROUP_NAME: &str = "TetherGuard";
 
 /// Shared runtime state injected into Axum handlers, the mTLS tunnel server, and optional adapters.
@@ -43,6 +42,7 @@ impl AppState {
     pub fn bootstrap(config: ServerConfig, data_dir: PathBuf) -> Result<Self, ServerError> {
         config.validate()?;
         std::fs::create_dir_all(&data_dir)?;
+        crate::bundled_assets::materialize_bundled_files(&data_dir)?;
 
         let master_key = MasterKey::load_or_create_with_env(
             &data_dir,

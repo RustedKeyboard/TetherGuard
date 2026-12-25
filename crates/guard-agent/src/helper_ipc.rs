@@ -142,7 +142,7 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
 #[cfg(windows)]
 pub mod windows_pipe {
     use super::*;
-    use crate::win_platform::query_process_identity;
+    use crate::platform::windows::query_process_identity;
     use std::ffi::{c_void, OsStr};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;

@@ -40,13 +40,16 @@ impl UiaProbe for NativeUiaProbe {
         skip_password_fields: bool,
         timeout_ms: u64,
     ) -> Result<Option<UiaProbeResult>, HelperError> {
-        #[cfg(windows)]
+        #[cfg(target_os = "windows")]
         {
             crate::win_uia::probe_foreground_uia(skip_password_fields, timeout_ms)
         }
-        #[cfg(not(windows))]
+        #[cfg(not(target_os = "windows"))]
         {
             let _ = (skip_password_fields, timeout_ms);
+            tracing::debug!(
+                "uia_unreadable: UI Automation foreground text probing is unavailable on this OS/session"
+            );
             Ok(None)
         }
     }

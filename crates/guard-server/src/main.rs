@@ -33,7 +33,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut cfg = match &cli.config {
         Some(path) => ServerConfig::load_from_file(path)?,
-        None => ServerConfig::default(),
+        None => {
+            let auto_cfg = cli.data_dir.join("config.toml");
+            if auto_cfg.is_file() {
+                ServerConfig::load_from_file(&auto_cfg)?
+            } else {
+                ServerConfig::default()
+            }
+        }
     };
 
     if let Some(http_bind) = cli.http_bind {
@@ -43,11 +50,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cfg.tunnel.bind_addr = tunnel_bind;
     }
 
+    let data_dir_display = cli.data_dir.display().to_string();
     let running = start_server(cfg, cli.data_dir).await?;
     eprintln!(
-        "TetherGuard server running:\n  Web UI & API : http://{}\n  mTLS Tunnel  : {}\n  Signing PubKey: {}",
+        "TetherGuard server running:\n  Web UI & API  : http://{}\n  mTLS Tunnel   : {}\n  Data Dir      : {}\n  Signing PubKey: {}",
         running.http_addr,
         running.tunnel_addr,
+        data_dir_display,
         running.state.signing_key.public_key_hex()
     );
 

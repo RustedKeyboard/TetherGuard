@@ -67,10 +67,75 @@ impl Default for DnsProxyConfig {
     }
 }
 
+/// Standard OS family classification for agents and updates.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OsFamily {
+    #[default]
+    Windows,
+    Linux,
+    #[serde(alias = "macos")]
+    MacOs,
+}
+
+impl OsFamily {
+    /// Detect the compiled host operating system family.
+    pub fn current() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            OsFamily::Linux
+        }
+        #[cfg(target_os = "macos")]
+        {
+            OsFamily::MacOs
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            OsFamily::Windows
+        }
+    }
+
+    /// Canonical lowercase storage/wire string (`"windows"`, `"linux"`, `"mac_os"`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OsFamily::Windows => "windows",
+            OsFamily::Linux => "linux",
+            OsFamily::MacOs => "mac_os",
+        }
+    }
+
+    /// Parse a stored or user-provided OS family name.
+    pub fn from_str_lossy(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "windows" | "win" => Some(OsFamily::Windows),
+            "linux" => Some(OsFamily::Linux),
+            "mac_os" | "macos" | "darwin" | "mac" => Some(OsFamily::MacOs),
+            _ => None,
+        }
+    }
+}
+
+/// Parse a TetherGuard release target ID (e.g., `"windows-x64"`, `"linux-arm64"`, `"macos-arm64"`)
+/// into its canonical `(canonical_target, OsFamily, rust_arch)` tuple.
+pub fn parse_update_target(target: &str) -> Option<(&'static str, OsFamily, &'static str)> {
+    match target.trim().to_ascii_lowercase().as_str() {
+        "windows-x64" | "windows-x86_64" => Some(("windows-x64", OsFamily::Windows, "x86_64")),
+        "windows-arm64" | "windows-aarch64" => {
+            Some(("windows-arm64", OsFamily::Windows, "aarch64"))
+        }
+        "linux-x64" | "linux-x86_64" => Some(("linux-x64", OsFamily::Linux, "x86_64")),
+        "linux-arm64" | "linux-aarch64" => Some(("linux-arm64", OsFamily::Linux, "aarch64")),
+        "macos-arm64" | "macos-aarch64" => Some(("macos-arm64", OsFamily::MacOs, "aarch64")),
+        "macos-x64" | "macos-x86_64" => Some(("macos-x64", OsFamily::MacOs, "x86_64")),
+        _ => None,
+    }
+}
+
 /// Discovered Windows local/domain account reported by `guard-agent` in `AccountInventory`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReportedAccount {
-    pub windows_sid: String,
+    #[serde(alias = "windows_sid")]
+    pub os_user_id: String,
     pub username: String,
     #[serde(default)]
     pub display_name: String,
@@ -83,7 +148,7 @@ pub struct ReportedAccount {
 impl ReportedAccount {
     pub fn to_discovered_account(&self, machine_id: &str) -> DiscoveredAccount {
         DiscoveredAccount {
-            sid: self.windows_sid.clone(),
+            sid: self.os_user_id.clone(),
             username: self.username.clone(),
             machine_id: machine_id.to_string(),
             is_admin: self.is_admin,
@@ -93,7 +158,7 @@ impl ReportedAccount {
 
     pub fn from_discovered_account(acct: &DiscoveredAccount, display_name: Option<String>) -> Self {
         Self {
-            windows_sid: acct.sid.clone(),
+            os_user_id: acct.sid.clone(),
             username: acct.username.clone(),
             display_name: display_name.unwrap_or_else(|| acct.username.clone()),
             is_admin: acct.is_admin,
@@ -107,6 +172,10 @@ impl ReportedAccount {
 pub struct AgentUpdateManifest {
     pub version: String,
     pub target: String,
+    #[serde(default)]
+    pub os_family: OsFamily,
+    #[serde(default)]
+    pub arch: String,
     pub sha256_hex: String,
     pub size_bytes: u64,
     #[serde(default)]
@@ -265,7 +334,8 @@ pub enum GuardServerCommand {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KidLiveStatus {
     pub profile_id: String,
-    pub windows_sid: String,
+    #[serde(alias = "windows_sid")]
+    pub os_user_id: String,
     pub remaining_minutes: u32,
     pub time_bank_minutes: u32,
     pub used_minutes: u32,
@@ -294,11 +364,19 @@ pub enum GuardAgentEvent {
     },
     AccountInventory {
         machine_id: String,
+        #[serde(default)]
+        os_family: OsFamily,
+        #[serde(default)]
+        arch: String,
         accounts: Vec<ReportedAccount>,
     },
     Heartbeat {
         machine_id: String,
         local_utc_epoch: u64,
+        #[serde(default)]
+        os_family: OsFamily,
+        #[serde(default)]
+        arch: String,
         active_revision_id: Option<String>,
         #[serde(default)]
         kid_statuses: Vec<KidLiveStatus>,
@@ -370,8 +448,10 @@ mod tests {
 
         let inv = GuardAgentEvent::AccountInventory {
             machine_id: "kids-pc".to_string(),
+            os_family: OsFamily::Windows,
+            arch: "x86_64".to_string(),
             accounts: vec![ReportedAccount {
-                windows_sid: "S-1-5-21-1-2-3-1005".to_string(),
+                os_user_id: "S-1-5-21-1-2-3-1005".to_string(),
                 username: "Maya".to_string(),
                 display_name: "Maya".to_string(),
                 is_admin: false,
@@ -396,10 +476,12 @@ mod tests {
         let hb = GuardAgentEvent::Heartbeat {
             machine_id: "pc1".to_string(),
             local_utc_epoch: 1_766_500_010,
+            os_family: OsFamily::Windows,
+            arch: "x86_64".to_string(),
             active_revision_id: Some("rev-2".to_string()),
             kid_statuses: vec![KidLiveStatus {
                 profile_id: "kid_younger".to_string(),
-                windows_sid: "S-1-5-21-1-2-3-1005".to_string(),
+                os_user_id: "S-1-5-21-1-2-3-1005".to_string(),
                 remaining_minutes: 42,
                 time_bank_minutes: 15,
                 used_minutes: 18,
@@ -427,6 +509,8 @@ mod tests {
         let manifest = AgentUpdateManifest {
             version: "0.2.0".to_string(),
             target: "windows-x64".to_string(),
+            os_family: OsFamily::Windows,
+            arch: "x86_64".to_string(),
             sha256_hex: "a".repeat(64),
             size_bytes: 123_456,
             download_path: "/api/v1/updates/0.2.0/binary".to_string(),

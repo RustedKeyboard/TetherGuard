@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Strict TLS-only network security policy for TetherGuard Android.
+  Cleartext HTTP is unconditionally disabled across all domains.
+  Private LAN HTTPS using a self-signed or private household CA is allowed ONLY when explicitly
+  paired with a pinned CA certificate / SHA-256 fingerprint verified by CustomCaTrustHelper.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

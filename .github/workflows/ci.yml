@@ -1,0 +1,83 @@
+name: Cross-Platform CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: Check & Test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+          - name: linux-x64
+            os: ubuntu-latest
+          - name: macos-arm64
+            os: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Install Linux workspace build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config build-essential nasm \
+            libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev \
+            libdbus-1-dev libxdo-dev libxkbcommon-dev \
+            libpipewire-0.3-dev libwayland-dev libgbm-dev libdrm-dev \
+            libegl-dev libgl-dev libgles-dev libclang-dev
+
+      - name: Install macOS x86_64 assembler if needed
+        if: runner.os == 'macOS'
+        run: |
+          if [ "$(uname -m)" = "x86_64" ]; then
+            brew install nasm
+          fi
+
+      - name: Cargo check workspace (all targets)
+        run: cargo check --workspace --all-targets
+
+      - name: Cargo test workspace
+        run: cargo test --workspace -- --test-threads=4
+
+      - name: Verify Windows lockdown script and UI JS syntax
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-windows-lockdown.ps1
+          node --check crates/guard-server/ui/app.js
+          node --check assets/theme.js
+
+      - name: Verify Linux lockdown script syntax
+        if: runner.os == 'Linux'
+        run: bash -n scripts/linux-lockdown.sh
+
+      - name: Verify macOS lockdown script syntax
+        if: runner.os == 'macOS'
+        run: bash -n scripts/macos-lockdown.sh

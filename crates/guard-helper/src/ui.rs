@@ -110,6 +110,26 @@ impl HelperUi for HeadlessHelperUi {
 
     fn show_toast(&self, title: &str, body: &str, severity: Severity) {
         tracing::info!(?severity, title, body, "Helper toast notification");
+        #[cfg(target_os = "linux")]
+        {
+            let urgency = match severity {
+                Severity::Critical | Severity::High => "critical",
+                _ => "normal",
+            };
+            let _ = std::process::Command::new("notify-send")
+                .arg("-u")
+                .arg(urgency)
+                .arg(title)
+                .arg(body)
+                .status();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let script = format!("display notification \"{}\" with title \"{}\"", body.replace('"', "\\\""), title.replace('"', "\\\""));
+            let _ = std::process::Command::new("osascript")
+                .args(["-e", &script])
+                .status();
+        }
     }
 
     fn show_transparency_banner(&self, display_name: &str) {
@@ -117,14 +137,59 @@ impl HelperUi for HeadlessHelperUi {
             display_name,
             "Transparency banner: This PC is protected by TetherGuard parental controls."
         );
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("notify-send")
+                .arg("TetherGuard")
+                .arg(format!("This PC is protected by TetherGuard parental controls for {}.", display_name))
+                .status();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let body = format!("This Mac is protected by TetherGuard parental controls for {}.", display_name);
+            let script = format!("display notification \"{}\" with title \"TetherGuard\"", body.replace('"', "\\\""));
+            let _ = std::process::Command::new("osascript")
+                .args(["-e", &script])
+                .status();
+        }
     }
 
     fn show_unlock_result(&self, granted: bool, message: &str) {
         tracing::info!(granted, message, "Offline parent unlock result");
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("zenity")
+                .arg(if granted { "--info" } else { "--error" })
+                .arg("--text")
+                .arg(message)
+                .status();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let icon = if granted { "note" } else { "stop" };
+            let script = format!("display dialog \"{}\" buttons {{\"OK\"}} default button \"OK\" with icon {}", message.replace('"', "\\\""), icon);
+            let _ = std::process::Command::new("osascript")
+                .args(["-e", &script])
+                .status();
+        }
     }
 
     fn show_chore_result(&self, granted: bool, reward_minutes: u32, message: &str) {
         tracing::info!(granted, reward_minutes, message, "Chore completion result");
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("notify-send")
+                .arg("Chore Result")
+                .arg(message)
+                .status();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let script = format!("display notification \"{}\" with title \"Chore Result\"", message.replace('"', "\\\""));
+            let _ = std::process::Command::new("osascript")
+                .args(["-e", &script])
+                .status();
+        }
     }
 }
 

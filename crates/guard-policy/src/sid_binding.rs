@@ -63,13 +63,14 @@ pub fn normalize_windows_username(raw: &str) -> String {
     without_domain.trim().to_ascii_lowercase()
 }
 
-/// Check whether a normalized SID itself identifies a built-in Windows Administrator or system account.
+/// Check whether a normalized OS user ID itself identifies a built-in Administrator/root or system account.
 pub fn is_builtin_admin_or_system_sid(normalized_sid: &str) -> Option<&'static str> {
     match normalized_sid {
         ADMIN_GROUP_SID => return Some("Windows Administrators group SID (S-1-5-32-544)"),
         LOCAL_SYSTEM_SID => return Some("Windows LocalSystem account (S-1-5-18)"),
         LOCAL_SERVICE_SID => return Some("Windows LocalService account (S-1-5-19)"),
         NETWORK_SERVICE_SID => return Some("Windows NetworkService account (S-1-5-20)"),
+        "0" | "UID:0" => return Some("Unix/Linux/macOS root account (UID 0)"),
         _ => {}
     }
     if normalized_sid.starts_with("S-1-5-21-") {
@@ -81,6 +82,32 @@ pub fn is_builtin_admin_or_system_sid(normalized_sid: &str) -> Option<&'static s
         }
     }
     None
+}
+
+/// Check whether a `BoundAccount` matches a given `(machine_id, normalized_os_user_id)` pair.
+///
+/// - Windows SIDs (`S-1-...`) embed a 96-bit machine/domain authority and are globally unique, so
+///   they match by normalized SID regardless of hostname renames or domain roaming.
+/// - Unix/Linux/macOS numeric UIDs (`1000`, `501`, `UID:1000`) are machine-local and routinely
+///   collide across different devices in mixed-OS households, so when both `bound.machine_id` and
+///   `machine_id` are non-empty they must match (case-insensitively).
+pub fn bound_account_matches(
+    bound: &BoundAccount,
+    machine_id: &str,
+    normalized_os_user_id: &str,
+) -> bool {
+    if normalize_sid(&bound.sid) != normalized_os_user_id {
+        return false;
+    }
+    if normalized_os_user_id.starts_with("S-1-") {
+        return true;
+    }
+    let bm = bound.machine_id.trim();
+    let m = machine_id.trim();
+    if bm.is_empty() || m.is_empty() {
+        return true;
+    }
+    bm.eq_ignore_ascii_case(m)
 }
 
 /// Windows safety invariant: check if a discovered account is an Administrator or system account.
@@ -121,7 +148,7 @@ pub fn resolve_account(policy: &PolicyDocument, account: &DiscoveredAccount) -> 
             if profile
                 .bound_accounts
                 .iter()
-                .any(|b| normalize_sid(&b.sid) == norm_sid)
+                .any(|b| bound_account_matches(b, &account.machine_id, &norm_sid))
             {
                 return AccountResolution::MatchedBound {
                     profile_id: profile.profile_id.clone(),
@@ -173,12 +200,12 @@ pub fn bind_discovered_account(
         });
     }
 
-    // Already bound? Keep the immutable SID binding and refresh cached username/machine if needed.
+    // Already bound? Keep the immutable OS user ID binding and refresh cached username/machine if needed.
     for profile in &mut policy.profiles {
         if let Some(existing) = profile
             .bound_accounts
             .iter_mut()
-            .find(|b| normalize_sid(&b.sid) == norm_sid)
+            .find(|b| bound_account_matches(b, &account.machine_id, &norm_sid))
         {
             if !account.username.trim().is_empty() {
                 existing.username = account.username.clone();
@@ -274,5 +301,63 @@ mod tests {
             group_sids: vec!["S-1-5-32-545".to_string()],
         };
         assert!(is_exempt_admin_or_system(&standard_kid).is_none());
+
+        let unix_root = DiscoveredAccount {
+            sid: "0".to_string(),
+            username: "root".to_string(),
+            machine_id: "linux-pc".to_string(),
+            is_admin: false,
+            group_sids: vec![],
+        };
+        assert!(is_exempt_admin_or_system(&unix_root).is_some());
+    }
+
+    #[test]
+    fn mixed_os_same_uid_binds_independently_per_machine() {
+        let mut policy = PolicyDocument::from_json_str(include_str!(
+            "../../../config/policy.example.json"
+        ))
+        .expect("example policy");
+        for p in &mut policy.profiles {
+            p.bound_accounts.clear();
+        }
+
+        let linux_kid1 = DiscoveredAccount {
+            sid: "1000".to_string(),
+            username: "kid1".to_string(),
+            machine_id: "kids-linux-1".to_string(),
+            is_admin: false,
+            group_sids: vec![],
+        };
+        let linux_kid2 = DiscoveredAccount {
+            sid: "1000".to_string(),
+            username: "kid2".to_string(),
+            machine_id: "kids-linux-2".to_string(),
+            is_admin: false,
+            group_sids: vec![],
+        };
+
+        assert!(matches!(
+            bind_discovered_account(&mut policy, &linux_kid1, "2026-12-24T12:00:00Z").unwrap(),
+            BindOutcome::NewlyBound { ref profile_id, .. } if profile_id == "kid_younger"
+        ));
+        assert!(matches!(
+            bind_discovered_account(&mut policy, &linux_kid2, "2026-12-24T12:00:00Z").unwrap(),
+            BindOutcome::NewlyBound { ref profile_id, .. } if profile_id == "kid_older"
+        ));
+        assert!(policy.validate().is_ok());
+
+        assert_eq!(
+            resolve_account(&policy, &linux_kid1),
+            AccountResolution::MatchedBound {
+                profile_id: "kid_younger".to_string(),
+            }
+        );
+        assert_eq!(
+            resolve_account(&policy, &linux_kid2),
+            AccountResolution::MatchedBound {
+                profile_id: "kid_older".to_string(),
+            }
+        );
     }
 }

@@ -168,3 +168,57 @@ tetherguard/
   - Add Windows Firewall outbound block rules for UDP/TCP ports `53` and `853` for all processes except `guard-agent.exe`.
 - [x] Write `DEPLOYMENT.md` covering BIOS/UEFI password + disabling USB boot, generating Ed25519/mTLS/TOTP keys, installing `guard-agent` service, verifying auto-SID binding, and testing offline TOTP unlock.
 - [x] **Acceptance:** Script passes PowerShell syntax validation (`PSParser`), supports `-WhatIf` / `-Revert`, and leaves `guard-agent.exe` network access intact.
+
+---
+
+## Phase 11A: Cross-Platform Abstractions & Schema Generalization
+**Goal:** Abstract `windows_sid` to `os_user_id` and introduce `PlatformBackend` traits, keeping existing Windows logic intact but ready for Linux/macOS.
+- [x] Generalize `windows_sid` to `os_user_id` across protocol messages, policy structs, SQLite schemas, and API responses. Add `#[serde(alias = "windows_sid")]` for backward compatibility.
+- [x] Implement an automatic SQLite migration in `guard-agent` and `guard-server` to map old Windows-specific tables to generalized `os_user_id`.
+- [x] Add `os_family` (`Windows` | `Linux` | `MacOs`) and `arch` metadata to agent heartbeats, `AccountInventory`, `DiscoveredAccount`, `BoundAccount`, and signed update manifests.
+- [x] Generalize path matchers in `guard-policy` to handle OS path separators, case sensitivity, macOS `.app` bundles, and OS-aware defaults (`C:\Users\*`, `/home/*`, `/Users/*`, `/tmp`).
+- [x] Abstract daemon lifecycle (`tether-core`) and `guard-agent` <-> `guard-helper` IPC behind generic interfaces. (Windows uses named pipes; prep Unix domain sockets with UID verification).
+- [x] Extract OS-specific logic in `guard-agent` and `guard-helper` into `PlatformBackend` trait modules (`account_discovery`, `session_monitor`, `dns_system`, `process_inspector`, `install_blocker`, `usb_monitor`, `hardware_controls`, `idle_audio`, `window_ui_probe`, `screen_capture`, `lock_and_notify`). Move Windows implementation to `platform/windows.rs` behind `#[cfg(target_os = "windows")]`.
+- [x] **Acceptance:** Workspace compiles, Windows builds successfully, tests pass without warnings. Existing `guard-policy` behavior is maintained.
+
+---
+
+## Phase 11B: Linux Client Backend & Hardening
+**Goal:** Implement the full `PlatformBackend` for Linux (`guard-agent` and `guard-helper`) alongside its OS lockdown script.
+- [x] **Account Discovery & Sessions:** Implement user enumeration via `/etc/passwd` (UID >= 1000, `root`/`sudo`/`wheel` check). Monitor session changes via `systemd-logind` D-Bus.
+- [x] **Embedded DNS (`hickory-server`):** Bind to `127.0.0.1:53`, manage `systemd-resolved` or `/etc/resolv.conf`, handle cache flush (`resolvectl flush-caches`), and restore `1.1.1.3` on fail.
+- [x] **Process Budgets & Install Blocking:** Inspect `/proc/<pid>/exe` + SHA-256. Block user-space (`/home/*/Downloads`, `/tmp`, `/dev/shm`, removable mounts) unapproved executables using `fanotify` fallback to real-time process watcher. Block unapproved browsers.
+- [x] **USB Whitelisting:** Monitor removable block devices (`udev`/sysfs), unmount/deny non-whitelisted drives, emit `UsbBlocked`.
+- [x] **Hardware Controls & Audio:** Detect idle via D-Bus; active audio/mic via PipeWire/PulseAudio. Implement curfew mic mute and `/dev/video*` restriction.
+- [x] **Helper (`guard-helper`):** Probe X11+AT-SPI2 for active window/text (handling `uia_unreadable` gracefully on Wayland). Implement D-Bus notifications, `loginctl lock-session`, system tray + offline TOTP unlock, and triggered screenshots (X11/Wayland portal).
+- [x] **Hardening Script:** Create `scripts/linux-lockdown.sh` (`--dry-run`, `--revert`). Install `systemd` units, `nftables` outbound DNS blocks (exempting `guard-agent` UID), and managed browser DoH/download JSON policies.
+- [x] **Acceptance:** Linux agent compiles via `cargo build --target x86_64-unknown-linux-gnu` (or similar), unit tests pass, and hardening script handles dry-runs.
+
+---
+
+## Phase 11C: macOS Client Backend & Hardening
+**Goal:** Implement the full `PlatformBackend` for macOS (`guard-agent` and `guard-helper`) alongside its OS lockdown profile/script.
+- [ ] **Account Discovery & Sessions:** Implement user enumeration (UID >= 501, `admin` group check). Monitor `SCDynamicStore`/`NSWorkspace`/IOKit for lock, switch, and sleep events.
+- [ ] **Embedded DNS (`hickory-server`):** Configure active network services via `networksetup`/`scutil`, flush cache (`dscacheutil`), restore `1.1.1.3` on fail.
+- [ ] **Process Budgets & Install Blocking:** Inspect canonical paths, Apple code signature/Team ID (`codesign`). Enforce real-time termination of user-space/Downloads unapproved executables and browsers (handling Endpoint Security entitlement constraints without stubs).
+- [ ] **USB Whitelisting:** Monitor external volumes via `DiskArbitration`+IOKit, unmount/deny non-whitelisted drives, emit `UsbBlocked`.
+- [ ] **Hardware Controls & Audio:** Detect idle via `IOHIDSystem`; CoreAudio streams for video/mic tracking. Report TCC status if MDM is absent for mic muting.
+- [ ] **Helper (`guard-helper`):** Probe active window/Accessibility text via `AXUIElement` (recording `uia_unreadable` if TCC fails), macOS notifications, screen lock, menu-bar tray + TOTP unlock, and Screen Recording TCC-aware screenshots.
+- [ ] **Hardening Script & Profile:** Create `scripts/macos-lockdown.sh` (`--dry-run`, `--revert`), `launchd` plists, `pf` firewall anchor blocking outbound DNS (exempting `guard-agent` UID), and `.mobileconfig` disabling DoH/risky downloads.
+- [ ] **Acceptance:** macOS agent compiles via `cargo build --target aarch64-apple-darwin` (or similar), unit tests pass, and scripts handle dry-runs.
+
+---
+
+## Phase 11D: Server, Web UI Multi-OS Updates & Documentation
+**Goal:** Upgrade `guard-server` and the embedded Web UI to handle cross-platform realities seamlessly.
+- [x] **Web UI Updates:** Display OS badges (Windows/Linux/Mac), handle `os_user_id` binding across mixed-OS households, and upload/push OS/arch-specific signed agent updates.
+- [x] **Config & Docs:** Update `config/config.example.toml`, `rules.example.toml`, and `policy.example.json` with multi-OS examples. Overhaul `DEPLOYMENT.md` to cover Linux (`systemd`, `nftables`) and macOS (MDM/TCC, `launchd`) deployment.
+- [x] **Acceptance:** `guard-server` runs perfectly, UI handles cross-platform mocked agents without regressions.
+
+---
+
+## Phase 11E: Cross-Platform CI Verification
+**Goal:** Automate build and test pipelines across all target OS platforms to prevent regressions.
+- [x] Add/Update `.github/workflows/ci.yml` matrix to run `cargo check` and `cargo test` on `windows-latest`, `ubuntu-latest`, and `macos-latest`.
+- [x] Perform final audit confirming Windows compatibility remains 100% intact.
+- [x] **Acceptance:** CI pipeline passes completely on all three operating systems.

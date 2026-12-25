@@ -71,8 +71,9 @@ dead_mans_switch_ack_secs = 60
 max_clock_drift_secs = 120
 
 [agent_defaults.dns_proxy]
-# Embedded hickory-server settings pushed to guard-agent
+# Embedded hickory-server settings pushed to guard-agent across Windows, Linux, and macOS
 enabled = true
+# Windows/Linux/macOS local resolver endpoint (ensure systemd-resolved stub listener does not conflict on Linux)
 listen_addr = "127.0.0.1:53"
 # Encrypted upstream protocol: "doh" | "dot"
 upstream_protocol = "doh"
@@ -87,6 +88,7 @@ always_exempt_domains = [
 ]
 
 [updates]
+# Stores OS/arch-specific signed binaries (windows-x64, windows-arm64, linux-x64, linux-arm64, macos-arm64, macos-x64)
 artifacts_dir = "./data/updates"
 require_ed25519_signature = true
 
@@ -116,7 +118,7 @@ base_topic = "tetherguard"
 publish_interval_secs = 30
 
 [adapters.adguard_home]
-# Optional LAN sync for non-Windows devices (consoles, TVs, tablets)
+# Optional LAN sync for non-desktop devices (consoles, TVs, tablets, phones)
 enabled = false
 base_url = "http://192.168.1.2:3000"
 username_env = "TETHERGUARD_AGH_USER"

@@ -2,6 +2,7 @@ pub mod actions;
 pub mod adapters;
 pub mod api;
 pub mod auth;
+pub mod bundled_assets;
 pub mod config;
 pub mod error;
 pub mod event_bus;
@@ -115,7 +116,15 @@ pub async fn start_server(
         }
     }));
 
-    // 5. Optional External Adapters (strictly disabled unless `enabled = true` in config)
+    // 5. Registered Mobile Device Push Loop (zero outbound calls unless a device registered a token)
+    let dev_store = state.store.clone();
+    let dev_bus = state.event_bus.clone();
+    let dev_sd = shutdown.child_token();
+    tasks.push(tokio::spawn(async move {
+        crate::adapters::push::run_registered_device_push_loop(dev_store, dev_bus, dev_sd).await;
+    }));
+
+    // 6. Optional External Adapters (strictly disabled unless `enabled = true` in config)
     tasks.extend(AdapterManager::spawn_enabled(
         state.clone(),
         shutdown.child_token(),

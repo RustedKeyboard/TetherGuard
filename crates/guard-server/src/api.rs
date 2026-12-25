@@ -1,4 +1,4 @@
-use crate::actions::{
+﻿use crate::actions::{
     execute_kid_action, resolve_approval_item, ActionActor, KidActionRequest,
     ResolveApprovalRequest,
 };
@@ -35,9 +35,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use futures_util::stream::{Stream, StreamExt};
 use guard_policy::{
-    is_builtin_admin_or_system_sid, is_exempt_admin_or_system, normalize_sid, AgentUpdateManifest,
-    BindingSource, BoundAccount, DiscoveredAccount, DnsProxyConfig, OfflineTotpVerifier,
-    PolicyDocument, RulesDocument, SignedAgentUpdate,
+    bound_account_matches, is_builtin_admin_or_system_sid, is_exempt_admin_or_system,
+    normalize_sid, parse_update_target, AgentUpdateManifest, BindingSource, BoundAccount,
+    DiscoveredAccount, DnsProxyConfig, OfflineTotpVerifier, PolicyDocument, RulesDocument,
+    SignedAgentUpdate,
 };
 use rust_embed::RustEmbed;
 use serde::Deserialize;
@@ -70,6 +71,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/auth/sessions/{token_sha256}/revoke",
             post(auth_revoke_session),
+        )
+        .route(
+            "/api/v1/auth/push-token",
+            post(auth_register_push_token).delete(auth_unregister_push_token),
         )
         .route("/api/v1/overview", get(get_overview))
         .route("/api/v1/kids", get(get_kids))
@@ -622,6 +627,93 @@ async fn auth_revoke_session(
     Ok(Json(json!({
         "revoked": true,
         "token_sha256": token_sha256,
+    })))
+}
+
+#[derive(Deserialize)]
+struct RegisterPushTokenRequest {
+    #[serde(default = "default_push_provider")]
+    provider: String,
+    #[serde(default)]
+    endpoint: String,
+}
+
+fn default_push_provider() -> String {
+    "unifiedpush".to_string()
+}
+
+async fn auth_register_push_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterPushTokenRequest>,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let actor = require_auth(&state, &headers, true)?;
+    let clean_provider = req.provider.trim().to_ascii_lowercase();
+    let clean_provider = if clean_provider.is_empty() {
+        "unifiedpush".to_string()
+    } else {
+        clean_provider
+    };
+    let clean_endpoint = req.endpoint.trim().to_string();
+
+    if clean_endpoint.is_empty() {
+        let _ = state.store.delete_push_token(&actor.session_token_sha256)?;
+        let _ = state.record_audit(
+            &actor.id,
+            &actor.display_name,
+            "unregister_push_token",
+            &actor.session_token_sha256,
+            json!({ "provider": clean_provider }),
+        );
+        return Ok(Json(json!({
+            "registered": false,
+            "provider": clean_provider,
+            "endpoint": "",
+        })));
+    }
+
+    if !clean_endpoint.starts_with("https://") && !clean_endpoint.starts_with("http://") {
+        return Err(ServerError::BadRequest(
+            "Push endpoint must be an http:// or https:// URL".to_string(),
+        ));
+    }
+
+    state.store.upsert_push_token(
+        &actor.session_token_sha256,
+        &actor.id,
+        &clean_provider,
+        &clean_endpoint,
+        now_unix_epoch(),
+    )?;
+    state.record_audit(
+        &actor.id,
+        &actor.display_name,
+        "register_push_token",
+        &actor.session_token_sha256,
+        json!({ "provider": clean_provider }),
+    )?;
+    Ok(Json(json!({
+        "registered": true,
+        "provider": clean_provider,
+        "endpoint": clean_endpoint,
+    })))
+}
+
+async fn auth_unregister_push_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let actor = require_auth(&state, &headers, true)?;
+    let _ = state.store.delete_push_token(&actor.session_token_sha256)?;
+    state.record_audit(
+        &actor.id,
+        &actor.display_name,
+        "unregister_push_token",
+        &actor.session_token_sha256,
+        json!({}),
+    )?;
+    Ok(Json(json!({
+        "unregistered": true,
     })))
 }
 
@@ -1674,6 +1766,7 @@ async fn get_accounts(
     let accounts = state
         .store
         .list_discovered_accounts(q.machine_id.as_deref(), q.unassigned)?;
+    let machines = state.store.list_machines().unwrap_or_default();
     let items: Vec<serde_json::Value> = accounts
         .into_iter()
         .map(|a| {
@@ -1684,9 +1777,14 @@ async fn get_accounts(
             } else {
                 "unassigned"
             };
+            let machine = machines.iter().find(|m| m.machine_id == a.machine_id);
+            let os_family = a.os_family.or_else(|| machine.and_then(|m| m.os_family));
+            let arch = machine.and_then(|m| m.arch.clone());
             json!({
                 "machine_id": a.machine_id,
-                "windows_sid": a.windows_sid,
+                "os_user_id": a.os_user_id,
+                "os_family": os_family,
+                "arch": arch,
                 "username": a.username,
                 "display_name": a.display_name,
                 "is_admin": a.is_admin,
@@ -1703,7 +1801,8 @@ async fn get_accounts(
 #[derive(Deserialize)]
 struct BindAccountRequest {
     machine_id: String,
-    windows_sid: String,
+    #[serde(alias = "windows_sid")]
+    os_user_id: String,
     profile_id: String,
     #[serde(default)]
     username: Option<String>,
@@ -1716,26 +1815,26 @@ async fn post_bind_account(
 ) -> Result<Json<serde_json::Value>, ServerError> {
     let actor = require_auth(&state, &headers, true)?;
     let machine_id = req.machine_id.trim();
-    let norm_sid = normalize_sid(&req.windows_sid);
+    let norm_sid = normalize_sid(&req.os_user_id);
     let profile_id = req.profile_id.trim();
 
     if machine_id.is_empty() || norm_sid.is_empty() || profile_id.is_empty() {
         return Err(ServerError::BadRequest(
-            "machine_id, windows_sid, and profile_id are required".to_string(),
+            "machine_id, os_user_id, and profile_id are required".to_string(),
         ));
     }
 
-    // Windows Safety Invariant: NEVER bind built-in or discovered Administrator accounts.
+    // Safety Invariant: NEVER bind built-in or discovered OS Administrator/root accounts.
     if let Some(reason) = is_builtin_admin_or_system_sid(&norm_sid) {
         return Err(ServerError::BadRequest(format!(
-            "Refused to bind protected Windows account '{}': {}",
+            "Refused to bind protected OS account '{}': {}",
             norm_sid, reason
         )));
     }
     let existing = state.store.get_discovered_account(machine_id, &norm_sid)?;
     if let Some(ref rec) = existing {
         let check = DiscoveredAccount {
-            sid: rec.windows_sid.clone(),
+            sid: rec.os_user_id.clone(),
             username: rec.username.clone(),
             machine_id: rec.machine_id.clone(),
             is_admin: rec.is_admin,
@@ -1743,7 +1842,7 @@ async fn post_bind_account(
         };
         if let Some(reason) = is_exempt_admin_or_system(&check) {
             return Err(ServerError::BadRequest(format!(
-                "Refused to bind Windows Administrator account '{}': {}",
+                "Refused to bind OS Administrator account '{}': {}",
                 norm_sid, reason
             )));
         }
@@ -1757,10 +1856,11 @@ async fn post_bind_account(
         )));
     }
 
-    // Remove any existing binding of this SID on another profile first.
+    // Remove any existing binding of this (machine_id, os_user_id) on another profile first,
+    // without disturbing identical numeric UIDs (e.g., 1000 / 501) bound on other household PCs.
     for p in &mut policy.profiles {
         p.bound_accounts
-            .retain(|b| normalize_sid(&b.sid) != norm_sid);
+            .retain(|b| !bound_account_matches(b, machine_id, &norm_sid));
     }
 
     let username = req
@@ -1809,7 +1909,7 @@ async fn post_bind_account(
     Ok(Json(json!({
         "bound": true,
         "machine_id": machine_id,
-        "windows_sid": norm_sid,
+        "os_user_id": norm_sid,
         "profile_id": profile_id,
         "revision_id": new_rev,
         "pushed_machines": pushed,
@@ -1819,7 +1919,8 @@ async fn post_bind_account(
 #[derive(Deserialize)]
 struct UnbindAccountRequest {
     machine_id: String,
-    windows_sid: String,
+    #[serde(alias = "windows_sid")]
+    os_user_id: String,
 }
 
 async fn post_unbind_account(
@@ -1829,10 +1930,10 @@ async fn post_unbind_account(
 ) -> Result<Json<serde_json::Value>, ServerError> {
     let actor = require_auth(&state, &headers, true)?;
     let machine_id = req.machine_id.trim();
-    let norm_sid = normalize_sid(&req.windows_sid);
+    let norm_sid = normalize_sid(&req.os_user_id);
     if machine_id.is_empty() || norm_sid.is_empty() {
         return Err(ServerError::BadRequest(
-            "machine_id and windows_sid are required".to_string(),
+            "machine_id and os_user_id are required".to_string(),
         ));
     }
 
@@ -1841,7 +1942,7 @@ async fn post_unbind_account(
     for p in &mut policy.profiles {
         let before = p.bound_accounts.len();
         p.bound_accounts
-            .retain(|b| normalize_sid(&b.sid) != norm_sid);
+            .retain(|b| !bound_account_matches(b, machine_id, &norm_sid));
         if p.bound_accounts.len() != before {
             removed_from = Some(p.profile_id.clone());
         }
@@ -1872,7 +1973,7 @@ async fn post_unbind_account(
     Ok(Json(json!({
         "unbound": true,
         "machine_id": machine_id,
-        "windows_sid": norm_sid,
+        "os_user_id": norm_sid,
         "previous_profile_id": removed_from,
         "revision_id": new_rev,
         "pushed_machines": pushed,
@@ -2013,13 +2114,22 @@ async fn post_publish_update(
         ));
     }
 
+    let (canonical_target, os_family, arch) = parse_update_target(&req.target).ok_or_else(|| {
+        ServerError::BadRequest(format!(
+            "Unsupported agent update target '{}' (supported: windows-x64, windows-arm64, linux-x64, linux-arm64, macos-arm64, macos-x64)",
+            req.target.trim()
+        ))
+    })?;
+
     let now = now_unix_epoch();
     let manifest = AgentUpdateManifest {
         version: version.to_string(),
-        target: req.target.trim().to_string(),
+        target: canonical_target.to_string(),
+        os_family,
+        arch: arch.to_string(),
         sha256_hex: sha256_hex(&binary_bytes),
         size_bytes: binary_bytes.len() as u64,
-        download_path: format!("/api/v1/updates/{}/binary", version),
+        download_path: format!("/api/v1/updates/{}/binary?target={}", version, canonical_target),
         released_at_epoch: now,
         release_notes: req.release_notes.trim().to_string(),
     };
@@ -2032,9 +2142,11 @@ async fn post_publish_update(
         &actor.id,
         &actor.display_name,
         "publish_agent_update",
-        version,
+        &format!("{} ({})", version, canonical_target),
         json!({
             "target": manifest.target,
+            "os_family": manifest.os_family.as_str(),
+            "arch": manifest.arch,
             "sha256_hex": manifest.sha256_hex,
             "size_bytes": manifest.size_bytes,
         }),
@@ -2051,6 +2163,8 @@ struct PushUpdateRequest {
     #[serde(default)]
     machine_id: Option<String>,
     #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
     inline_payload: bool,
 }
 
@@ -2062,28 +2176,66 @@ async fn post_push_update(
 ) -> Result<Json<serde_json::Value>, ServerError> {
     let actor = require_auth(&state, &headers, true)?;
     let req = payload.map(|j| j.0).unwrap_or_default();
-    let Some((meta, bytes)) = state.store.load_agent_update_binary(&version)? else {
+    let canonical_target = match req.target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => Some(
+            parse_update_target(t)
+                .map(|(canon, _, _)| canon)
+                .unwrap_or(t),
+        ),
+        None => None,
+    };
+    let Some((meta, bytes)) = state
+        .store
+        .load_agent_update_binary(&version, canonical_target)?
+    else {
         return Err(ServerError::NotFound(format!(
-            "Agent update '{}' not found",
-            version
+            "Agent update '{}'{} not found",
+            version,
+            canonical_target
+                .map(|t| format!(" (target '{}')", t))
+                .unwrap_or_default()
         )));
     };
+
+    if let Some(mid) = req.machine_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(machine) = state.store.get_machine(mid)? {
+            if let Some(m_os) = machine.os_family {
+                if m_os != meta.os_family {
+                    return Err(ServerError::BadRequest(format!(
+                        "Refused to push {} update to '{}' running {}",
+                        meta.target,
+                        mid,
+                        m_os.as_str()
+                    )));
+                }
+            }
+        }
+    }
 
     let inline = if req.inline_payload {
         Some(BASE64.encode(&bytes))
     } else {
         None
     };
-    let delivered =
-        push_signed_agent_update(&state, meta.signed.clone(), inline, req.machine_id.as_deref())
-            .await;
+    let delivered = push_signed_agent_update(
+        &state,
+        meta.signed.clone(),
+        inline,
+        req.machine_id.as_deref(),
+        Some(meta.os_family),
+        Some(meta.arch.as_str()),
+    )
+    .await;
 
     state.record_audit(
         &actor.id,
         &actor.display_name,
         "push_agent_update",
-        &version,
+        &format!("{} ({})", version, meta.target),
         json!({
+            "target": meta.target,
+            "os_family": meta.os_family.as_str(),
+            "arch": meta.arch,
             "delivered_machines": delivered,
             "inline_payload": req.inline_payload,
         }),
@@ -2091,18 +2243,39 @@ async fn post_push_update(
 
     Ok(Json(json!({
         "version": version,
+        "target": meta.target,
+        "os_family": meta.os_family,
+        "arch": meta.arch,
         "signed": meta.signed,
         "delivered_machines": delivered,
     })))
+}
+
+#[derive(Deserialize, Default)]
+struct UpdateTargetQuery {
+    #[serde(default)]
+    target: Option<String>,
 }
 
 async fn get_update_binary(
     State(state): State<AppState>,
     headers: HeaderMap,
     AxumPath(version): AxumPath<String>,
+    Query(q): Query<UpdateTargetQuery>,
 ) -> Result<Response, ServerError> {
     let _actor = require_auth(&state, &headers, false)?;
-    let Some((meta, bytes)) = state.store.load_agent_update_binary(&version)? else {
+    let canonical_target = match q.target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => Some(
+            parse_update_target(t)
+                .map(|(canon, _, _)| canon)
+                .unwrap_or(t),
+        ),
+        None => None,
+    };
+    let Some((meta, bytes)) = state
+        .store
+        .load_agent_update_binary(&version, canonical_target)?
+    else {
         return Err(ServerError::NotFound(format!(
             "Agent update '{}' not found",
             version
@@ -2122,6 +2295,9 @@ async fn get_update_binary(
     }
     if let Ok(v) = HeaderValue::from_str(&meta.signed.signature_hex) {
         hdrs.insert(HeaderName::from_static("x-tetherguard-signature"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&meta.target) {
+        hdrs.insert(HeaderName::from_static("x-tetherguard-target"), v);
     }
     Ok(resp)
 }

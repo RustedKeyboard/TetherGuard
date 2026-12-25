@@ -16,7 +16,7 @@
     },
     policy: {
       title: "Policies & Rules",
-      subtitle: "Visual schedule & DNS editor, 1-click SID binding, rules hot-reload, audit log, and backup/restore",
+      subtitle: "Visual schedule & DNS editor, 1-click OS account binding, rules hot-reload, audit log, and backup/restore",
     },
     agents: {
       title: "Agents",
@@ -91,6 +91,41 @@
     if (bytes < 1024) return bytes + " B";
     if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
     return (bytes / (1024 * 1024)).toFixed(2) + " MB";
+  }
+
+  function normalizeOsFamily(raw) {
+    if (!raw) return null;
+    const s = String(raw).trim().toLowerCase();
+    if (s === "windows" || s === "win") return "windows";
+    if (s === "linux") return "linux";
+    if (s === "macos" || s === "mac_os" || s === "darwin" || s === "mac") return "macos";
+    return null;
+  }
+
+  function targetToOsFamily(target) {
+    if (!target) return null;
+    const s = String(target).trim().toLowerCase();
+    if (s.startsWith("windows")) return "windows";
+    if (s.startsWith("linux")) return "linux";
+    if (s.startsWith("macos") || s.startsWith("darwin")) return "macos";
+    return null;
+  }
+
+  function formatOsShortLabel(osFamily) {
+    const norm = normalizeOsFamily(osFamily);
+    if (norm === "windows") return "Windows";
+    if (norm === "linux") return "Linux";
+    if (norm === "macos") return "macOS";
+    return "Unknown OS";
+  }
+
+  function createOsBadge(osFamily, arch) {
+    const norm = normalizeOsFamily(osFamily);
+    if (!norm) {
+      return el("span", { className: "badge" }, "OS: —");
+    }
+    const label = formatOsShortLabel(norm) + (arch ? " · " + String(arch) : "");
+    return el("span", { className: "badge os-" + norm, title: label }, label);
   }
 
   function renderSvgSafe(container, svgMarkup) {
@@ -331,6 +366,10 @@
     grid.textContent = "";
     const profiles = data.profiles || [];
     const liveByProfile = data.kid_live_status || {};
+    const machineById = {};
+    (data.machines || []).forEach((m) => {
+      machineById[m.machine_id] = m;
+    });
 
     if (profiles.length === 0) {
       grid.appendChild(el("div", { className: "muted" }, "No kid profiles configured in policy.json yet."));
@@ -373,15 +412,25 @@
 
       const activePcs = Array.isArray(live.active_pcs) ? live.active_pcs : [];
       const boundPcs = Array.isArray(live.bound_pcs) ? live.bound_pcs : [];
-      const pcText =
-        activePcs.length > 0
-          ? activePcs.join(", ")
-          : boundPcs.length > 0
-          ? "Offline (Bound: " + boundPcs.join(", ") + ")"
-          : "No bound PC yet";
       const cPc = el("div", { className: "metric-cell" });
       cPc.appendChild(el("span", { className: "metric-label" }, "Active PC(s)"));
-      cPc.appendChild(el("span", { className: "metric-val" }, pcText));
+      const pcWrap = el("div", { className: "inline-cluster" });
+      const shownPcs = activePcs.length > 0 ? activePcs : boundPcs;
+      if (shownPcs.length === 0) {
+        pcWrap.appendChild(el("span", { className: "metric-val" }, "No bound PC yet"));
+      } else {
+        if (activePcs.length === 0) {
+          pcWrap.appendChild(el("span", { className: "muted" }, "Offline:"));
+        }
+        shownPcs.forEach((mid) => {
+          const m = machineById[mid];
+          pcWrap.appendChild(el("span", { className: "metric-val" }, mid));
+          if (m && m.os_family) {
+            pcWrap.appendChild(createOsBadge(m.os_family, m.arch));
+          }
+        });
+      }
+      cPc.appendChild(pcWrap);
       metrics.appendChild(cPc);
 
       const bankCfg = (p.budgets && p.budgets.time_bank) || {};
@@ -1095,9 +1144,9 @@
         try {
           await apiFetch("/api/v1/accounts/unbind", {
             method: "POST",
-            body: JSON.stringify({ machine_id: acct.machine_id, windows_sid: acct.windows_sid }),
+            body: JSON.stringify({ machine_id: acct.machine_id, os_user_id: acct.os_user_id }),
           });
-          showToast("Unbound " + acct.username + " (" + acct.windows_sid + ")");
+          showToast("Unbound " + acct.username + " (" + acct.os_user_id + ")");
           await Promise.all([loadAccounts(), loadOverview(), loadPolicyAndRules(), loadAudit()]);
         } catch (err) {
           reportErr(err);
@@ -1120,7 +1169,7 @@
               method: "POST",
               body: JSON.stringify({
                 machine_id: acct.machine_id,
-                windows_sid: acct.windows_sid,
+                os_user_id: acct.os_user_id,
                 profile_id: sel.value,
                 username: acct.username,
               }),
@@ -1149,7 +1198,7 @@
 
     if (sorted.length === 0) {
       const tr = el("tr");
-      const td = el("td", { colspan: "5", className: "muted" }, "No Windows accounts reported by agents yet.");
+      const td = el("td", { colspan: "5", className: "muted" }, "No accounts reported by agents yet.");
       tr.appendChild(td);
       tbody.appendChild(tr);
       return;
@@ -1157,9 +1206,16 @@
 
     sorted.forEach((a) => {
       const tr = el("tr");
-      tr.appendChild(el("td", null, a.machine_id));
+      const tdPc = el("td");
+      const pcCluster = el("div", { className: "inline-cluster" });
+      pcCluster.appendChild(el("span", null, a.machine_id));
+      if (a.os_family) {
+        pcCluster.appendChild(createOsBadge(a.os_family, a.arch));
+      }
+      tdPc.appendChild(pcCluster);
+      tr.appendChild(tdPc);
       tr.appendChild(el("td", null, a.username + (a.display_name && a.display_name !== a.username ? " (" + a.display_name + ")" : "")));
-      tr.appendChild(el("td", { className: "mono-inline" }, a.windows_sid));
+      tr.appendChild(el("td", { className: "mono-inline" }, a.os_user_id));
 
       const tdStatus = el("td");
       if (a.status === "exempt_admin") {
@@ -1303,6 +1359,9 @@
       const head = el("div", { className: "row-between" });
       const titleWrap = el("div", { className: "inline-cluster" });
       titleWrap.appendChild(el("strong", null, machineId));
+      if (live && live.os_family) {
+        titleWrap.appendChild(createOsBadge(live.os_family, live.arch));
+      }
       titleWrap.appendChild(el("span", { className: "muted" }, k.label + " · Key " + k.id));
       if (k.revoked) {
         titleWrap.appendChild(el("span", { className: "badge sev-critical" }, "Revoked"));
@@ -1342,7 +1401,7 @@
         const tbl = el("table");
         const thead = el("thead");
         const htr = el("tr");
-        ["Account", "Windows SID", "Status", "Action"].forEach((h) => htr.appendChild(el("th", null, h)));
+        ["Account", "OS User ID", "Status", "Action"].forEach((h) => htr.appendChild(el("th", null, h)));
         thead.appendChild(htr);
         tbl.appendChild(thead);
 
@@ -1350,7 +1409,7 @@
         pcAccounts.forEach((acct) => {
           const tr = el("tr");
           tr.appendChild(el("td", null, acct.username));
-          tr.appendChild(el("td", { className: "mono-inline" }, acct.windows_sid));
+          tr.appendChild(el("td", { className: "mono-inline" }, acct.os_user_id));
           const tdS = el("td");
           if (acct.status === "exempt_admin") tdS.appendChild(el("span", { className: "badge ok" }, "Exempt Admin"));
           else if (acct.status === "bound") tdS.appendChild(el("span", { className: "badge info" }, "Bound -> " + acct.bound_profile_id));
@@ -1434,7 +1493,13 @@
     updates.forEach((u) => {
       const tr = el("tr");
       tr.appendChild(el("td", null, u.version));
-      tr.appendChild(el("td", null, u.target));
+      const updOs = normalizeOsFamily(u.os_family) || targetToOsFamily(u.target);
+      const tdTarget = el("td");
+      const targetWrap = el("div", { className: "inline-cluster" });
+      targetWrap.appendChild(createOsBadge(updOs, u.arch));
+      targetWrap.appendChild(el("span", { className: "mono-inline" }, u.target));
+      tdTarget.appendChild(targetWrap);
+      tr.appendChild(tdTarget);
       tr.appendChild(el("td", { className: "mono-inline" }, u.sha256_hex.slice(0, 16) + "..."));
       tr.appendChild(el("td", null, formatBytes(u.size_bytes)));
       tr.appendChild(el("td", null, u.release_notes || "—"));
@@ -1442,9 +1507,19 @@
       const tdPush = el("td");
       const wrap = el("div", { className: "inline-cluster" });
       const targetSel = el("select");
-      targetSel.appendChild(el("option", { value: "" }, "All Online Agents"));
+      targetSel.appendChild(
+        el("option", { value: "" }, "All Matching Online Agents (" + u.target + ")")
+      );
       machines.forEach((m) => {
-        targetSel.appendChild(el("option", { value: m.machine_id }, m.machine_id + (m.online ? " (online)" : " (offline)")));
+        const mOs = normalizeOsFamily(m.os_family);
+        const osMismatch = Boolean(updOs && mOs && mOs !== updOs);
+        const osTag = mOs ? " · " + formatOsShortLabel(mOs) : "";
+        const opt = el(
+          "option",
+          { value: m.machine_id, disabled: osMismatch },
+          m.machine_id + osTag + (m.online ? " (online)" : " (offline)") + (osMismatch ? " [OS mismatch]" : "")
+        );
+        targetSel.appendChild(opt);
       });
       const pushBtn = el("button", { type: "button", className: "btn btn-primary btn-sm" }, "Push Signed Update");
       pushBtn.onclick = async () => {
@@ -1453,11 +1528,12 @@
             method: "POST",
             body: JSON.stringify({
               machine_id: targetSel.value || null,
+              target: u.target,
               inline_payload: true,
             }),
           });
           showToast(
-            "Pushed signed update v" + u.version + " to " + res.delivered_machines.length + " online agent(s)"
+            "Pushed signed update v" + u.version + " (" + u.target + ") to " + res.delivered_machines.length + " online agent(s)"
           );
           await loadAudit();
         } catch (err) {
@@ -1789,7 +1865,10 @@
           server_addr: $("enroll-addr").value.trim() || null,
           target: ($("enroll-target") && $("enroll-target").value) || "windows-x64",
         };
-        const headers = { "Content-Type": "application/json" };
+        const headers = {
+          "Content-Type": "application/json",
+          "X-Requested-With": "TetherGuard",
+        };
         if (state.csrfToken) headers["X-CSRF-Token"] = state.csrfToken;
         const resp = await fetch("/api/v1/machines/generate-client", {
           method: "POST",
@@ -1806,7 +1885,8 @@
           throw new Error(msg);
         }
         const blob = await resp.blob();
-        const filename = resp.headers.get("X-TetherGuard-Filename") || ("guard-agent-" + payload.device_name + ".exe");
+        const fallbackExt = String(payload.target || "").startsWith("windows") ? ".exe" : "";
+        const filename = resp.headers.get("X-TetherGuard-Filename") || ("guard-agent-" + payload.device_name + "-" + payload.target + fallbackExt);
         const keyId = resp.headers.get("X-TetherGuard-Key-Id") || "";
         const sha256 = resp.headers.get("X-TetherGuard-Sha256") || "";
         const url = URL.createObjectURL(blob);
@@ -1890,7 +1970,15 @@
         $("upd-version").value = "";
         $("upd-notes").value = "";
         fileInput.value = "";
-        showToast("Signed & published update v" + res.update.version + " (" + formatBytes(res.update.size_bytes) + ")");
+        showToast(
+          "Signed & published update v" +
+            res.update.version +
+            " (" +
+            res.update.target +
+            ", " +
+            formatBytes(res.update.size_bytes) +
+            ")"
+        );
         await Promise.all([loadAgentsTab(), loadAudit()]);
       } catch (err) {
         reportErr(err);

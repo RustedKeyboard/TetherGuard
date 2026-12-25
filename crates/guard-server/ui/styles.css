@@ -172,6 +172,9 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--primary); b
 .status-pill.offline, .badge.warn { color: var(--warn); border-color: rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.12); }
 .badge.info { color: var(--primary); border-color: rgba(56, 189, 248, 0.45); background: rgba(56, 189, 248, 0.14); }
 .badge.purple { color: var(--purple); border-color: rgba(167, 139, 250, 0.45); background: rgba(167, 139, 250, 0.14); }
+.badge.os-windows { color: #93c5fd; border-color: rgba(59, 130, 246, 0.5); background: rgba(59, 130, 246, 0.16); }
+.badge.os-linux { color: #fdba74; border-color: rgba(249, 115, 22, 0.5); background: rgba(249, 115, 22, 0.16); }
+.badge.os-macos { color: #d8b4fe; border-color: rgba(168, 85, 247, 0.5); background: rgba(168, 85, 247, 0.16); }
 .sev-critical { color: #fecaca; background: rgba(239, 68, 68, 0.22); border-color: var(--danger); }
 .sev-high { color: #fed7aa; background: rgba(234, 88, 12, 0.22); border-color: #ea580c; }
 .sev-medium { color: #fde68a; background: rgba(245, 158, 11, 0.2); border-color: var(--warn); }

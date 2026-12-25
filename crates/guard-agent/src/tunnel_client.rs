@@ -408,6 +408,8 @@ where
         let machine_id = engine.lock().await.config().machine_id.clone();
         let inv_ev = GuardAgentEvent::AccountInventory {
             machine_id,
+            os_family: guard_policy::OsFamily::current(),
+            arch: std::env::consts::ARCH.to_string(),
             accounts: last_inventory.clone(),
         };
         framed.send_frame(&WireFrame::control(&inv_ev)?).await?;
@@ -431,6 +433,8 @@ where
                     let hb = GuardAgentEvent::Heartbeat {
                         machine_id: machine_id.clone(),
                         local_utc_epoch: now_epoch,
+                        os_family: guard_policy::OsFamily::current(),
+                        arch: std::env::consts::ARCH.to_string(),
                         active_revision_id: guard.store().load_active_revision_id().ok().flatten(),
                         kid_statuses,
                     };
@@ -440,6 +444,8 @@ where
                         last_inventory = current_inv.clone();
                         Some(GuardAgentEvent::AccountInventory {
                             machine_id,
+                            os_family: guard_policy::OsFamily::current(),
+                            arch: std::env::consts::ARCH.to_string(),
                             accounts: current_inv,
                         })
                     } else {

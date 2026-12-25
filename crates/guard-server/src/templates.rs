@@ -15,6 +15,14 @@ const TEMPLATE_WINDOWS_X64_GZ: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/guard-agent-windows-x64.exe.gz"));
 const TEMPLATE_WINDOWS_ARM64_GZ: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/guard-agent-windows-arm64.exe.gz"));
+const TEMPLATE_LINUX_X64_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/guard-agent-linux-x64.gz"));
+const TEMPLATE_LINUX_ARM64_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/guard-agent-linux-arm64.gz"));
+const TEMPLATE_MACOS_ARM64_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/guard-agent-macos-arm64.gz"));
+const TEMPLATE_MACOS_X64_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/guard-agent-macos-x64.gz"));
 
 /// Public metadata describing a client target supported by `guard-server` binary stamping.
 #[derive(Clone, Debug, Serialize)]
@@ -32,6 +40,10 @@ fn runtime_override_env(target: ClientTarget) -> Option<&'static str> {
     match target {
         ClientTarget::WindowsX64 => Some("GUARD_AGENT_TEMPLATE_WINDOWS_X64"),
         ClientTarget::WindowsArm64 => Some("GUARD_AGENT_TEMPLATE_WINDOWS_ARM64"),
+        ClientTarget::LinuxX64 => Some("GUARD_AGENT_TEMPLATE_LINUX_X64"),
+        ClientTarget::LinuxArm64 => Some("GUARD_AGENT_TEMPLATE_LINUX_ARM64"),
+        ClientTarget::MacosArm64 => Some("GUARD_AGENT_TEMPLATE_MACOS_ARM64"),
+        ClientTarget::MacosX64 => Some("GUARD_AGENT_TEMPLATE_MACOS_X64"),
         _ => None,
     }
 }
@@ -40,6 +52,10 @@ fn embedded_gz_for(target: ClientTarget) -> Option<&'static [u8]> {
     match target {
         ClientTarget::WindowsX64 => Some(TEMPLATE_WINDOWS_X64_GZ),
         ClientTarget::WindowsArm64 => Some(TEMPLATE_WINDOWS_ARM64_GZ),
+        ClientTarget::LinuxX64 => Some(TEMPLATE_LINUX_X64_GZ),
+        ClientTarget::LinuxArm64 => Some(TEMPLATE_LINUX_ARM64_GZ),
+        ClientTarget::MacosArm64 => Some(TEMPLATE_MACOS_ARM64_GZ),
+        ClientTarget::MacosX64 => Some(TEMPLATE_MACOS_X64_GZ),
         _ => None,
     }
 }
@@ -51,12 +67,13 @@ fn has_runtime_override(target: ClientTarget) -> bool {
         .unwrap_or(false)
 }
 
-/// List all TetherGuard Windows client targets and whether each template is available for stamping.
+/// List all TetherGuard desktop client targets (Windows, Linux, macOS) and whether each template
+/// is available for single-binary stamping.
 pub fn available_targets() -> Vec<GuardClientTargetInfo> {
     vec![
         GuardClientTargetInfo {
             id: "windows-x64",
-            label: "Windows x64 (Unified Agent + Helper)",
+            label: "Windows x64 (guard-agent.exe)",
             os: "windows",
             arch: "x86_64",
             filename_ext: ".exe",
@@ -66,7 +83,7 @@ pub fn available_targets() -> Vec<GuardClientTargetInfo> {
         },
         GuardClientTargetInfo {
             id: "windows-arm64",
-            label: "Windows ARM64 (Unified Agent + Helper)",
+            label: "Windows ARM64 (guard-agent.exe)",
             os: "windows",
             arch: "aarch64",
             filename_ext: ".exe",
@@ -74,22 +91,75 @@ pub fn available_targets() -> Vec<GuardClientTargetInfo> {
                 || has_runtime_override(ClientTarget::WindowsArm64),
             embedded_compressed_bytes: TEMPLATE_WINDOWS_ARM64_GZ.len(),
         },
+        GuardClientTargetInfo {
+            id: "linux-x64",
+            label: "Linux x64 (guard-agent)",
+            os: "linux",
+            arch: "x86_64",
+            filename_ext: "",
+            available: !TEMPLATE_LINUX_X64_GZ.is_empty()
+                || has_runtime_override(ClientTarget::LinuxX64),
+            embedded_compressed_bytes: TEMPLATE_LINUX_X64_GZ.len(),
+        },
+        GuardClientTargetInfo {
+            id: "linux-arm64",
+            label: "Linux ARM64 (guard-agent)",
+            os: "linux",
+            arch: "aarch64",
+            filename_ext: "",
+            available: !TEMPLATE_LINUX_ARM64_GZ.is_empty()
+                || has_runtime_override(ClientTarget::LinuxArm64),
+            embedded_compressed_bytes: TEMPLATE_LINUX_ARM64_GZ.len(),
+        },
+        GuardClientTargetInfo {
+            id: "macos-arm64",
+            label: "macOS Apple Silicon / ARM64 (guard-agent)",
+            os: "macos",
+            arch: "aarch64",
+            filename_ext: "",
+            available: !TEMPLATE_MACOS_ARM64_GZ.is_empty()
+                || has_runtime_override(ClientTarget::MacosArm64),
+            embedded_compressed_bytes: TEMPLATE_MACOS_ARM64_GZ.len(),
+        },
+        GuardClientTargetInfo {
+            id: "macos-x64",
+            label: "macOS Intel x64 (guard-agent)",
+            os: "macos",
+            arch: "x86_64",
+            filename_ext: "",
+            available: !TEMPLATE_MACOS_X64_GZ.is_empty()
+                || has_runtime_override(ClientTarget::MacosX64),
+            embedded_compressed_bytes: TEMPLATE_MACOS_X64_GZ.len(),
+        },
     ]
 }
 
-/// Parse a target identifier (e.g. `"windows-x64"`, `"windows-arm64"`) and inflate its
+fn normalize_target_id(raw: &str) -> &str {
+    match raw.trim() {
+        "macos-aarch64" => "macos-arm64",
+        "linux-aarch64" => "linux-arm64",
+        "linux-x86_64" => "linux-x64",
+        "windows-x86_64" => "windows-x64",
+        "windows-aarch64" => "windows-arm64",
+        "macos-x86_64" => "macos-x64",
+        other => other,
+    }
+}
+
+/// Parse a target identifier (e.g. `"windows-x64"`, `"linux-x64"`, `"macos-arm64"`) and inflate its
 /// clean, unstamped `guard-agent` template binary.
 pub fn load_agent_template(target_id: &str) -> Result<(ClientTarget, Vec<u8>), ServerError> {
-    let target = ClientTarget::from_id(target_id).ok_or_else(|| {
+    let normalized = normalize_target_id(target_id);
+    let target = ClientTarget::from_id(normalized).ok_or_else(|| {
         ServerError::BadRequest(format!(
-            "Unsupported TetherGuard client target '{}' (supported: windows-x64, windows-arm64)",
+            "Unsupported TetherGuard client target '{}' (supported: windows-x64, windows-arm64, linux-x64, linux-arm64, macos-arm64, macos-x64)",
             target_id
         ))
     })?;
 
     let Some(gz_bytes) = embedded_gz_for(target) else {
         return Err(ServerError::BadRequest(format!(
-            "Target '{}' is not a supported TetherGuard Windows client target (supported: windows-x64, windows-arm64)",
+            "Target '{}' is not a supported TetherGuard client target (supported: windows-x64, windows-arm64, linux-x64, linux-arm64, macos-arm64, macos-x64)",
             target.id()
         )));
     };
