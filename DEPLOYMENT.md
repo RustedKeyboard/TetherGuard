@@ -1,215 +1,159 @@
 # TetherGuard Production Deployment & Hardening Checklist
 
-TetherGuard is a **100% self-contained** Rust parental-control suite. The control-plane server (`guard-server`), embedded parent Web UI, encrypted SQLite storage, mTLS 1.3 reverse tunnel, Windows LocalSystem agent (`guard-agent`), embedded DNS proxy (`hickory-server`), and user-session helper (`guard-helper`) run with **zero required external services**.
+This checklist covers deploying TetherGuard from bare metal / BIOS hardening through single-executable server deployment, server-signed client generation, Windows OS lockdown, auto-SID verification, and offline TOTP recovery testing.
 
-This checklist walks through deploying TetherGuard from hardware/firmware lockdown through live verification on a family Windows 10/11 PC.
-
----
-
-## 1. Hardware, BIOS/UEFI & Windows Account Preparation
-
-Perform these steps physically at each target Windows PC before installing TetherGuard:
-
-### 1.1 BIOS / UEFI Firmware Hardening
-1. Reboot into UEFI/BIOS Setup (`F2`, `Del`, `F10`, or **Settings → Recovery → Advanced startup → UEFI Firmware Settings**).
-2. Set a strong **UEFI Supervisor / Administrator Password** (store in your parent password manager).
-3. **Disable external boot media:**
-   - Disable **USB Boot**, **Removable Media Boot**, **Optical Boot**, and **PXE / Network Boot**.
-   - Disable the one-time **Boot Menu hotkey** (`F12` / `F8`) or require the Supervisor Password to access it.
-4. Confirm **Secure Boot** is **Enabled** and **TPM 2.0** is enabled.
-5. Enable **BitLocker / Device Encryption** in Windows (recommended so offline Linux USB/NVMe inspection cannot modify system files even if the case is opened) and save the recovery key outside the kid's reach.
-
-### 1.2 Windows Account Layout (Critical Safety Invariant)
-- Create a dedicated **Parent Administrator** account (member of `BUILTIN\Administrators`, `S-1-5-32-544`) with a strong password known only to parents.
-- Create a separate **Standard User** account for each child (NOT a member of `Administrators`).
-- **Safety Guarantee:** TetherGuard unconditionally exempts Windows Administrator accounts (`S-1-5-32-544`) and `SYSTEM` (`S-1-5-18`) from time budgets, curfews, app blocks, UIA text probes, snapshots, and install restrictions—parents can never accidentally lock themselves out.
+TetherGuard uses the **single-executable-per-platform** model from Tether:
+- **Parent Host (Windows / Linux / macOS):** Download and run **one** self-contained `guard-server` executable (which embeds the parent Web UI and pre-built `guard-agent` client templates).
+- **Kids' Windows PCs:** Generate and download **one** Ed25519-signed `guard-agent-<device>.exe` directly from the Parent Web UI. It runs both the `LocalSystem` Windows service (`--service`) and the user-session desktop tray/UIA/snapshot companion (`--helper`).
 
 ---
 
-## 2. Building Release Binaries
+## 1. Firmware & Physical Tamper Hardening (Kids' Windows PCs)
 
-Build the three TetherGuard binaries from the workspace root:
+Before installing software, close physical/boot-level bypasses on every managed PC:
 
-```powershell
-cargo build --release -p guard-server -p guard-agent -p guard-helper
-```
-
-Compiled binaries:
-- `target\release\guard-server.exe` (or `target/release/guard-server` on Linux/Raspberry Pi)
-- `target\release\guard-agent.exe`
-- `target\release\guard-helper.exe`
-
----
-
-## 3. Deploying `guard-server` & Generating Cryptographic Keys
-
-`guard-server` runs on any always-on home host (Linux mini-PC, Raspberry Pi, NAS, or parent Windows host).
-
-### 3.1 Generate the 32-Byte Master Encryption Key
-The master key encrypts SQLite sensitive state, TOTP secrets, alerts, and triggered JPEG snapshots at rest using ChaCha20-Poly1305.
-
-**PowerShell (Windows):**
-```powershell
-$bytes = New-Object byte[] 32
-[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
-$env:TETHERGUARD_MASTER_KEY = ($bytes | ForEach-Object { $_.ToString('x2') }) -join ''
-Write-Output "Save securely: $env:TETHERGUARD_MASTER_KEY"
-```
-
-**OpenSSL (Linux/macOS):**
-```bash
-export TETHERGUARD_MASTER_KEY="$(openssl rand -hex 32)"
-```
-
-*(If `TETHERGUARD_MASTER_KEY` is unset, `guard-server` automatically generates and persists a restricted-permission keyfile inside `--data-dir`.)*
-
-### 3.2 Configure `config.toml`
-1. Copy [`config/config.example.toml`](./config/config.example.toml) to `./config.toml`.
-2. Update `[server]`:
-   - `http_bind = "0.0.0.0:8443"` (or `127.0.0.1:8443` behind a TLS reverse proxy / Cloudflare Tunnel / Tailscale)
-   - `public_url = "https://guard.yourhome.lan:8443"`
-3. Update `[tunnel]`:
-   - `bind_addr = "0.0.0.0:9443"`
-4. Update `[agent_defaults.dns_proxy]`:
-   - Confirm `always_exempt_domains` includes your server hostname and upstream DoH/DoT host (`family.adguard-dns.com`).
-5. Leave `[adapters.*]` set to `enabled = false` unless you explicitly opt in (see Section 7).
-
-### 3.3 First Boot (Automatic mTLS 1.3 PKI, Ed25519 & Offline TOTP Initialization)
-Start the server:
-
-```powershell
-.\target\release\guard-server.exe --config .\config.toml --data-dir .\tetherguard-server-data
-```
-
-On first boot, `guard-server` automatically initializes:
-- **mTLS 1.3 PKI (`./tetherguard-server-data/pki`):** Root CA + server certificate/key for `tether-core` reverse tunnels.
-- **Ed25519 Parent Signing Key:** Persisted encrypted in SQLite; used to sign temporary `AllowInstalls` tokens and agent binary updates (`Signing PubKey: <64-hex>` is printed on startup).
-- **RFC 6238 Offline TOTP Secret:** Generated automatically (or loaded from `TETHERGUARD_OFFLINE_TOTP_SECRET` if set in the environment).
-- **Starter Policy & Safety Rules:** Seeded from [`config/policy.example.json`](./config/policy.example.json) and [`config/rules.example.toml`](./config/rules.example.toml).
-
-### 3.4 Initial Parent Setup, MFA & Offline TOTP Recovery Sheet
-1. Open the embedded Parent Web UI at your `http_bind` / `public_url` address.
-2. Complete the **Initial Parent Setup** form with **TOTP MFA enabled** and scan the MFA QR code into your parent authenticator app.
-3. Optional: add a second parent account in **Policies & Rules** so multi-parent actions are individually attributed in the hash-chained audit log.
-4. Optional: pair your phone via **Policies & Rules → Pair Mobile Device** (uses `POST /api/v1/auth/pair` with single-use QR tokens).
-5. Open **Policies & Rules → Offline TOTP**, add the **Offline Unlock TOTP secret** to your parent authenticator app (labeled e.g. `TetherGuard Offline Unlock`), and store a printed backup copy safely.
+1. **Set a BIOS / UEFI Supervisor Password**
+   - Enter UEFI setup during boot (`F2`, `Del`, `F10`, or `Esc` depending on vendor).
+   - Set a strong **Supervisor / Administrator Password** (do not reuse the Windows login password).
+   - Store the UEFI password in your family password manager.
+2. **Disable External Boot Media & Boot Menu Overrides**
+   - Disable **USB Boot**, **External Device Boot**, **Optical/CD Boot**, and **PXE / Network Boot**.
+   - Lock the **Boot Order** to the internal OS SSD/NVMe drive only.
+   - Disable the one-time **F12 / Boot Menu** key if the firmware offers that toggle.
+3. **Enable Secure Boot & TPM 2.0**
+   - Keep **Secure Boot = Enabled** and **TPM 2.0 = Enabled**.
+   - On Windows Pro/Enterprise, enable **BitLocker** on `C:` and back up the 48-digit recovery key in your password manager (prevents offline registry/SAM edits from a removed SSD).
 
 ---
 
-## 4. Installing `guard-agent` & `guard-helper` on Target Windows PCs
+## 2. Windows Local Account Layout
 
-Run all steps below from an **elevated Administrator PowerShell** on each child's Windows PC.
+TetherGuard enforces strict safety invariants: Windows Administrators (`S-1-5-32-544`) are **never** auto-bound or restricted.
 
-### 4.1 Enroll the Machine & Stage Binaries
-1. In the Parent Web UI, go to **Agents → Enroll New Machine**, enter the PC name (e.g. `KIDS-PC-01`) and your server's LAN IP/hostname (`<SERVER_IP>:9443`), and download the signed `.tethercfg` enrollment profile.
-2. Create the protected directories and copy the binaries + enrollment profile:
-
-```powershell
-New-Item -ItemType Directory -Path 'C:\ProgramData\TetherGuard' -Force | Out-Null
-New-Item -ItemType Directory -Path 'C:\Program Files\TetherGuard' -Force | Out-Null
-
-Copy-Item .\guard-agent.exe  'C:\ProgramData\TetherGuard\guard-agent.exe' -Force
-Copy-Item .\guard-helper.exe 'C:\Program Files\TetherGuard\guard-helper.exe' -Force
-Copy-Item .\KIDS-PC-01.tethercfg 'C:\ProgramData\TetherGuard\agent.tethercfg' -Force
-```
-
-3. Create `C:\ProgramData\TetherGuard\agent.toml`:
-
-```toml
-machine_id = "KIDS-PC-01"
-service_name = "TetherGuardAgent"
-data_dir = "C:\\ProgramData\\TetherGuard"
-
-[tunnel]
-profile_path = "C:\\ProgramData\\TetherGuard\\agent.tethercfg"
-server_hostname = "guard.yourhome.lan"
-```
-
-*(Note: `guard-server` automatically pushes the Ed25519 parent signing public key over the authenticated mTLS tunnel on first connect via TOFU pinning; you may also pin `parent_signing_pubkey_hex` explicitly under `[tunnel]`.)*
-
-### 4.2 Install and Start the `TetherGuardAgent` Windows Service
-```powershell
-& 'C:\ProgramData\TetherGuard\guard-agent.exe' --install
-Get-Service TetherGuardAgent
-```
-
-Confirm the machine appears **Online** in the Parent Web UI under **Agents** (typically within 5–15 seconds).
-
-### 4.3 Run the One-Shot Windows Lockdown Script
-Always preview with `-WhatIf` first, supplying the kid Windows usernames in `-KidAccounts` so the script verifies none of them have Administrator privileges:
-
-```powershell
-# 1. Dry-run preview (makes zero changes)
-powershell -ExecutionPolicy Bypass -File .\scripts\windows-lockdown.ps1 `
-    -Mode Apply `
-    -ServerHost 192.168.1.10 `
-    -KidAccounts Leo,Maya `
-    -WhatIf
-
-# 2. Apply hardening (creates one-time baseline backup at C:\ProgramData\TetherGuard\lockdown-backup.json)
-powershell -ExecutionPolicy Bypass -File .\scripts\windows-lockdown.ps1 `
-    -Mode Apply `
-    -ServerHost 192.168.1.10 `
-    -KidAccounts Leo,Maya
-
-# 3. Verify compliance (exit code 0 = all checks passed)
-powershell -ExecutionPolicy Bypass -File .\scripts\windows-lockdown.ps1 `
-    -Mode Verify `
-    -KidAccounts Leo,Maya
-```
-
-What `windows-lockdown.ps1` enforces:
-- Verifies an enabled local Administrator (`S-1-5-32-544`) exists and every `-KidAccounts` user is a **Standard User**.
-- Disables the built-in Windows **Guest** account (`*-501`) and restricts `SeSystemtimePrivilege` to `Administrators` + `LOCAL SERVICE`.
-- Sets `ConsentPromptBehaviorUser = 1` (UAC credential prompt on secure desktop for Standard Users; pass `-AutoDenyStandardUserUac` if you prefer `0`).
-- Sets `DisableMSI = 1`, `AlwaysInstallElevated = 0`, and disables Microsoft Store / AppX side-loading.
-- Locks browser policies across **Edge**, **Chrome**, and **Firefox**: `DownloadRestrictions`, `DnsOverHttpsMode = off` (Edge/Chrome), `DNSOverHTTPS\Enabled = 0` & `Locked = 1` (Firefox), QUIC off, SafeSearch/Restricted Mode, and Private/Incognito disabled.
-- Configures Windows Defender Firewall (`Group: "TetherGuard"`) to block external outbound **UDP/TCP 53** and **UDP/TCP 853** (plus known unfiltered public DoH bypass IPs) while preserving `guard-agent.exe`'s loopback (`127.0.0.1:53`), upstream DoH/DoT, failsafe DNS, and reverse tunnel traffic.
-- Locks NTFS ACLs (`C:\ProgramData\TetherGuard` → `SYSTEM` + `Administrators` only; `C:\Program Files\TetherGuard` → `Users` Read/Execute only), configures SCM failure restart + hardened service SDDL, and registers the `\TetherGuard\TetherGuardHelper` logon task.
-
-To cleanly roll back all registry policies, firewall rules, and the helper task at any time:
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\windows-lockdown.ps1 -Revert
-```
-
----
-
-## 5. Verifying Auto-SID Binding & Admin Exemption
-
-1. In the Parent Web UI under **Policies & Rules**, configure each kid profile's `auto_match_usernames` (e.g. `["Leo"]`, `["Maya"]`) and click **Save & Push Policy**.
-2. Sign into the Windows PC using a **kid Standard User** account:
-   - Confirm the `guard-helper` tray icon appears and displays the **first-login transparency notice** + live remaining budget tooltip.
-   - In the Parent Web UI under **Overview**, confirm the kid card updates to **Online** with live remaining minutes and active foreground app.
-   - Under **Policies & Rules → Unassigned Accounts** (or `GET /api/v1/accounts`), confirm the kid's Windows account is bound by immutable **Windows SID** (`S-1-5-21-...`) with status `bound`. If the Windows username did not match `auto_match_usernames`, bind it in one click from the Unassigned Accounts table.
-3. Sign into the Windows PC using your **Parent Administrator** account:
-   - Confirm the account appears as `exempt_admin` in **Agents / Accounts** and experiences zero screen-time, browser, DNS, UIA, or install restrictions.
-4. Verify DNS enforcement from the kid session:
-   - Confirm normal allowed domains resolve cleanly through `127.0.0.1:53`.
-   - Confirm a blocked domain or disabled service resolves to sinkhole / `NXDOMAIN`, and `nslookup example.com 8.8.8.8` is blocked by Windows Firewall while `guard-agent.exe` maintains upstream DoH connectivity.
-
----
-
-## 6. Testing Offline TOTP Unlock & Recovery
-
-Confirm offline emergency unlocks work **even with the network cable unplugged / Wi-Fi disabled**:
-
-1. Disconnect the target PC from the LAN/internet (or stop `guard-server` briefly).
-2. In the kid's Windows session, open the **TetherGuard tray menu → Parent Offline Unlock**, or test directly from a terminal:
+1. Keep at least **one enabled local Administrator account** for parents (protected with a strong password / PIN that kids do not know).
+2. Create **one Standard User account per child** (e.g., `kid1`, `kid2`) — **never** place kid accounts in the local `Administrators` group.
+3. Ensure the built-in Windows `Guest` account (`*-501`) is **disabled** (also verified and enforced by `scripts/windows-lockdown.ps1`).
+4. Verify local Administrator membership from an elevated PowerShell prompt:
    ```powershell
-   & 'C:\Program Files\TetherGuard\guard-helper.exe' --status
-   & 'C:\Program Files\TetherGuard\guard-helper.exe' --unlock-code 123456 --unlock-mins 30
+   Get-LocalGroupMember -SID 'S-1-5-32-544'
    ```
-   *(Replace `123456` with the live 6-digit code from your `TetherGuard Offline Unlock` authenticator entry.)*
-3. Confirm the response reports **unlock granted** for 30 minutes.
-4. Immediately re-submit the **exact same 6-digit code** and confirm it is **rejected** (monotonic anti-replay protection).
-5. Reconnect the network and confirm the agent automatically reconnects over mTLS and flushes its encrypted local outbox to `guard-server`.
-6. **Dead-Man's Switch Recovery:** If a bad policy, DNS, or firewall update ever drops agent-to-server connectivity, `guard-agent` automatically rolls back to the last known-good revision after `dead_mans_switch_ack_secs` (default `60s`) and restores `failsafe_fallback_dns` (`1.1.1.3`, `1.0.0.3`) on clean shutdown or unrecoverable DNS failure.
+   Confirm **zero** kid usernames appear in this list.
 
 ---
 
-## 7. Optional External Adapters (Strictly Opt-In)
+## 3. Parent Server Setup (`guard-server` — Single Executable)
 
-All external integrations are disabled by default (`enabled = false`) and are never required. To enable any adapter in `config.toml`:
-- **Discord (`[adapters.discord]`):** Set `enabled = true`, export `TETHERGUARD_DISCORD_WEBHOOK` (and `TETHERGUARD_DISCORD_PUBLIC_KEY` if wiring Discord Interactions to `POST /api/v1/adapters/discord/interactions`).
-- **Home Assistant MQTT (`[adapters.home_assistant]`):** Set `enabled = true`, configure `mqtt_host`/`mqtt_port` (and optional `TETHERGUARD_MQTT_USER`/`TETHERGUARD_MQTT_PASS`). Auto-discovery automatically registers 9 entities per kid (`remaining_minutes`, `time_bank_minutes`, `status`, `active_app`, `lock_switch`, `bonus_30m_button`, `install_mode_switch`, `homework_mode_switch`, `holiday_mode_switch`).
-- **AdGuard Home LAN Sync (`[adapters.adguard_home]`):** Set `enabled = true`, configure `base_url`, `TETHERGUARD_AGH_USER`/`TETHERGUARD_AGH_PASS`, and optional `[[adapters.adguard_home.client_mappings]]` to mirror per-kid service/domain blocks to consoles, TVs, and tablets while preserving your own custom AdGuard rules outside `# tetherguard:begin`..`# tetherguard:end`.
+Download the single archive for your server OS (`tetherguard-server-windows-x64.zip`, `tetherguard-server-linux-x64.tar.gz`, `tetherguard-server-linux-arm64.tar.gz`, or `tetherguard-server-macos-arm64.tar.gz`) from GitHub Releases, or build from source:
+
+```powershell
+# Building guard-server automatically embeds a release guard-agent.exe template on Windows:
+cargo build --release -p guard-server
+```
+
+1. **Create Server Data Directory & Starter Configs**
+   - Copy `config/config.example.toml` → `config.toml`, `config/policy.example.json` → `policy.json`, and `config/rules.example.toml` → `rules.toml` inside your server data directory (e.g., `C:\TetherGuardServer` or `/var/lib/tetherguard`).
+   - Edit `config.toml`:
+     - Set `server.http_bind` (e.g., `0.0.0.0:8443` behind LAN TLS or reverse proxy, or `127.0.0.1:8443` for local-only).
+     - Set `tunnel.bind_addr` (e.g., `0.0.0.0:9443`) to accept outbound mTLS 1.3 agent connections.
+     - Keep all optional adapters (`discord`, `home_assistant`, `adguard_home`, `push`) at `enabled = false` until core deployment is verified.
+2. **Initialize Cryptographic Keys Automatically on First Boot**
+   - Start `guard-server`:
+     ```powershell
+     .\guard-server.exe --config .\config.toml --data-dir .\data
+     ```
+   - On first start, `guard-server` automatically generates and persists inside `--data-dir`:
+     - **At-rest Master Key** (`master.key`, 256-bit CSPRNG, `0600` / Admin+SYSTEM ACL) encrypting `guard-server.db` and triggered snapshots via ChaCha20-Poly1305.
+     - **mTLS 1.3 PKI** (`pki.json` with an Ed25519 Root CA and server TLS certificate).
+     - **Parent Ed25519 Signing Key** (`parent-signing.key`, PKCS#8 DER) used to sign `AllowInstalls` tokens and OTA agent updates.
+     - **Offline Emergency Override TOTP Secret** (stored encrypted inside SQLite).
+3. **Create Primary Parent Account & Scan Offline TOTP**
+   - Open `http://<server-host>:8443/` in a browser and complete first-run parent setup (Argon2id password + optional second parent account).
+   - Open **Policies & Rules → Offline Emergency Override TOTP**, scan the QR code into your authenticator app (e.g., Aegis / 1Password / Google Authenticator), and verify it generates 6-digit codes.
+   - Optionally export an encrypted backup bundle (**Policies & Rules → Export Encrypted Backup**) and store it offline.
+
+---
+
+## 4. Generate & Install Server-Signed Client (`guard-agent.exe`)
+
+1. **Build & Download Signed Client from the Parent Web UI**
+   - In the Parent Web UI, go to **Agents → Build Server-Signed Windows Client (Single Executable)**.
+   - Enter the PC's **Device Name** (e.g., `KIDS-DESKTOP-01`), **Label**, **Tunnel Address** (e.g., `192.168.1.10:9443`), and select the **Client Target** (`Windows x64` or `Windows ARM64`).
+   - Click **Build & Download Signed Client (.exe)**.
+   - `guard-server` mints a dedicated revocable mTLS 1.3 client certificate, appends the `TTHCFG01` config trailer, signs it with the server's Ed25519 CA key, and downloads `guard-agent-KIDS-DESKTOP-01-windows-x64.exe` along with its Key ID and SHA-256 hash.
+
+2. **Install on the Kid's Windows PC (Elevated Administrator PowerShell)**
+   - Copy the downloaded signed `guard-agent-<device>.exe` onto the kid's PC and run:
+     ```powershell
+     .\guard-agent-KIDS-DESKTOP-01-windows-x64.exe --install
+     ```
+   - During `--install`, `guard-agent` automatically:
+     1. Verifies its own Ed25519-signed `TTHCFG01` trailer.
+     2. Seals the verified mTLS credentials into `C:\ProgramData\TetherGuard\enrolled.tethercfg` (directory ACL restricted to `SYSTEM` + `Administrators`).
+     3. Installs a **trailer-stripped** (zero-secret) copy to `C:\Program Files\TetherGuard\guard-agent.exe`.
+     4. Registers and starts the `LocalSystem` Windows service `TetherGuardAgent` (`"C:\Program Files\TetherGuard\guard-agent.exe" --service TetherGuardAgent`).
+     5. Registers the per-user logon Scheduled Task `\TetherGuard\TetherGuardHelper` (`"C:\Program Files\TetherGuard\guard-agent.exe" --helper`).
+   - Delete the temporary downloaded installer `.exe` from your Downloads folder once `--install` succeeds.
+
+3. **Run One-Shot Windows Lockdown Script**
+   - Preview all changes first with `-WhatIf` (makes zero system modifications):
+     ```powershell
+     powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-lockdown.ps1 `
+       -Mode Apply `
+       -ServerHost 192.168.1.10 `
+       -KidAccounts kid1,kid2 `
+       -WhatIf
+     ```
+   - Apply hardening (re-runnable / idempotent; snapshots original registry state to `C:\ProgramData\TetherGuard\lockdown-backup.json` on first run):
+     ```powershell
+     powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-lockdown.ps1 `
+       -Mode Apply `
+       -ServerHost 192.168.1.10 `
+       -KidAccounts kid1,kid2
+     ```
+   - Verify full compliance:
+     ```powershell
+     powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-lockdown.ps1 `
+       -Mode Verify `
+       -KidAccounts kid1,kid2
+     ```
+   - **Clean Rollback (if ever needed):**
+     ```powershell
+     powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-lockdown.ps1 -Revert
+     ```
+   - Verify `guard-agent.exe` network access remains intact: confirm the PC shows **Online** in the Parent Web UI **Agents** tab and `Resolve-DnsName example.com -Server 127.0.0.1` succeeds.
+
+---
+
+## 5. Verify Auto-SID Binding & Admin Exemption
+
+1. Open the Parent Web UI → **Agents** tab and confirm the PC appears **Online** with its discovered local Windows accounts.
+2. Confirm **Admin Exemption**:
+   - Your parent Administrator account(s) appear marked as **Admin (Exempt)** and cannot be bound (the API rejects binding any `S-1-5-32-544` / `*-500` account with `400 Bad Request`).
+   - Sign into the Windows Administrator account and confirm **zero** transparency banner, **zero** tray enforcement, **zero** UIA scanning, and **zero** DNS/app blocking apply.
+3. Confirm **Kid Auto-SID Binding**:
+   - Standard User kid accounts matching `auto_bind_usernames` in `policy.json` bind automatically on first discovery; any unmatched Standard User appears under **Policies & Rules → Unassigned Accounts** for 1-click SID binding.
+   - Sign into a kid's Standard User account and confirm the desktop tray companion (`guard-agent.exe --helper`) connects to `\\.\pipe\TetherGuardHelper`, displays the remaining time / transparency notice, and live status appears on the Parent Web UI **Overview** tab.
+
+---
+
+## 6. Test Offline TOTP Unlock & Dead-Man's Switch
+
+1. **Test Offline Parent TOTP Unlock:**
+   - Temporarily disconnect the kid's PC from the LAN/server (or stop `guard-server`).
+   - In the kid's session, open the tray menu (or run `"C:\Program Files\TetherGuard\guard-agent.exe" --unlock-code <6-DIGIT-CODE> --unlock-mins 30`).
+   - Confirm the unlock succeeds offline and grants +30 minutes.
+   - Immediately re-submit the **same** 6-digit TOTP code and confirm **replay rejection** blocks reuse.
+2. **Test Dead-Man's Switch Rollback:**
+   - Push a valid policy edit from the Web UI while online; confirm the revision increments and `AckPolicyRevision` disarms the rollback timer.
+   - Confirm that `guard-agent` remains reachable even if a DNS rule changes (because `SelfProtectionScope` unconditionally exempts `guard-agent.exe`, its data directory, upstream DNS, and `ServerHost`).
+
+---
+
+## 7. Optional External Adapters (Disabled by Default)
+
+TetherGuard operates 100% standalone with zero external services. When desired, enable adapters individually in `config.toml`:
+
+- **Discord (`[adapters.discord]`):** Set `enabled = true`, export `TETHERGUARD_DISCORD_WEBHOOK_URL` and `TETHERGUARD_DISCORD_PUBLIC_KEY`, and point your Discord Interactions Endpoint URL to `https://<your-host>/api/v1/adapters/discord/interactions` for interactive Approve/Deny buttons.
+- **Home Assistant MQTT (`[adapters.home_assistant]`):** Set `enabled = true`, configure `broker_host` / `broker_port` / `base_topic`, and export `TETHERGUARD_MQTT_PASSWORD` to auto-discover per-kid sensors, lock/mode switches, and `+30m` buttons.
+- **AdGuard Home (`[adapters.adguard_home]`):** Set `enabled = true`, set `base_url`, export `TETHERGUARD_ADGUARD_PASSWORD`, and map non-Windows LAN devices (tablets, consoles) in `[[adapters.adguard_home.client_mappings]]`.
+- **Push (`[adapters.push]`):** Set `enabled = true` and configure an `ntfy` or UnifiedPush endpoint URL.

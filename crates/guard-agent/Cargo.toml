@@ -1,6 +1,6 @@
 [package]
 name = "guard-agent"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Self-contained Windows LocalSystem parental control agent with automatic SID discovery, encrypted offline SQLite storage, embedded hickory-server DoH/DoT DNS proxy, enforcement loop, helper IPC, and mTLS reverse tunnel"
 license = "AGPL-3.0-only"
@@ -9,6 +9,7 @@ license = "AGPL-3.0-only"
 async-trait = { workspace = true }
 base64 = { workspace = true }
 clap = { workspace = true }
+guard-helper = { path = "../guard-helper" }
 guard-policy = { workspace = true }
 hex = { workspace = true }
 hickory-proto = { workspace = true }

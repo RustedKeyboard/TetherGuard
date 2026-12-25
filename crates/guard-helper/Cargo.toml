@@ -1,17 +1,13 @@
 [package]
 name = "guard-helper"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
-description = "TetherGuard user-session desktop tray helper, UIA probe, and snapshot companion"
+description = "TetherGuard user-session desktop tray helper, UIA probe, and snapshot companion library (invoked via guard-agent --helper)"
 license = "AGPL-3.0-only"
-
-[[bin]]
-name = "guard-helper"
-path = "src/main.rs"
+autobins = false
 
 [dependencies]
 base64 = { workspace = true }
-clap = { workspace = true }
 guard-policy = { workspace = true }
 jpeg-encoder = { workspace = true }
 serde = { workspace = true }

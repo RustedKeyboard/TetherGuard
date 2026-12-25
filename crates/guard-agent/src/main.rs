@@ -1,12 +1,18 @@
 use clap::Parser;
 use guard_agent::{
-    current_local_datetime, load_tunnel_client_config, run_tunnel_loop, AgentConfig, AgentError,
-    AgentStore, DnsRuntimeState, EnforcementEngine, HickoryUpstreamResolver, HostPlatform,
-    NativeHostPlatform, RunningDnsProxy, UpstreamResolver,
+    current_local_datetime, load_tunnel_client_config, persist_stamped_trailer_to_data_dir,
+    run_tunnel_loop, AgentConfig, AgentError, AgentStore, DnsRuntimeState, EnforcementEngine,
+    HickoryUpstreamResolver, HostPlatform, NativeHostPlatform, RunningDnsProxy, UpstreamResolver,
+};
+use guard_helper::{
+    format_tray_tooltip, send_oneshot_request, HeadlessHelperUi, HelperConfig, HelperRuntime,
+    HelperStatusSnapshot, HelperUi, NativeDesktopObserver, NativeNamedPipeConnector,
+    NativeSnapshotCapturer, NativeUiaProbe, UiAction,
 };
 use guard_policy::{
-    InstallBlockerConfig, InstallWhitelist, PolicyDefaults, PolicyDocument, RulesDocument,
-    UiaProbeConfig, UnassignedAccountMode, POLICY_SCHEMA_VERSION,
+    AgentToHelper, HelperToAgent, InstallBlockerConfig, InstallWhitelist, PolicyDefaults,
+    PolicyDocument, RulesDocument, UiaProbeConfig, UnassignedAccountMode,
+    DEFAULT_HELPER_PIPE_NAME, POLICY_SCHEMA_VERSION,
 };
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -21,20 +27,57 @@ use tokio_util::sync::CancellationToken;
 #[command(
     name = "guard-agent",
     version,
-    about = "TetherGuard LocalSystem Parental Control Agent"
+    about = "TetherGuard Unified Windows Agent (LocalSystem service + user-session --helper)"
 )]
 struct Cli {
-    /// Install and start guard-agent as a native Windows LocalSystem service.
+    /// Install and start guard-agent as a native Windows LocalSystem service
+    /// (also registers the per-user logon Scheduled Task for `guard-agent.exe --helper`).
     #[arg(long)]
     install: bool,
 
-    /// Stop and uninstall the guard-agent Windows service.
+    /// Stop and uninstall the guard-agent Windows service and helper logon task.
     #[arg(long)]
     uninstall: bool,
 
     /// Internal flag passed by Windows Service Control Manager when starting the service.
     #[arg(long)]
     service: Option<String>,
+
+    /// Run as the interactive user-session desktop tray, UIA probe, and snapshot helper.
+    #[arg(long)]
+    helper: bool,
+
+    /// Named Pipe path used by `--helper` or one-shot helper CLI commands.
+    #[arg(long, default_value = DEFAULT_HELPER_PIPE_NAME)]
+    pipe: String,
+
+    /// Activity & UIA poll interval in seconds (used with `--helper`).
+    #[arg(long, default_value_t = 5)]
+    activity_poll_secs: u64,
+
+    /// Periodic status refresh interval in seconds (used with `--helper`).
+    #[arg(long, default_value_t = 15)]
+    status_poll_secs: u64,
+
+    /// Run `--helper` without registering a Win32 system tray icon (headless logging mode).
+    #[arg(long)]
+    no_tray: bool,
+
+    /// One-shot helper command: query and print current user status from guard-agent.
+    #[arg(long)]
+    status: bool,
+
+    /// One-shot helper command: submit a 6-digit offline parent TOTP unlock code.
+    #[arg(long)]
+    unlock_code: Option<String>,
+
+    /// Unlock duration in minutes used with `--unlock-code`.
+    #[arg(long, default_value_t = 30)]
+    unlock_mins: u32,
+
+    /// One-shot helper command: report completion of a chore ID (e.g., `clean_room`).
+    #[arg(long)]
+    chore: Option<String>,
 
     /// Run directly in the foreground (CLI / diagnostics / local testing).
     #[arg(long)]
@@ -67,6 +110,14 @@ struct Cli {
 
 fn main() {
     let cli = Cli::parse();
+
+    // User-session helper mode or one-shot helper CLI commands do not require reading
+    // LocalSystem `agent.toml` or `C:\ProgramData\TetherGuard`.
+    if cli.helper || cli.status || cli.unlock_code.is_some() || cli.chore.is_some() {
+        run_helper_mode(&cli);
+        return;
+    }
+
     let cfg = match load_config(&cli) {
         Ok(c) => c,
         Err(e) => {
@@ -78,9 +129,39 @@ fn main() {
     if cli.install {
         #[cfg(windows)]
         {
-            match tether_core::win_service::install_windows_service_spec(&cfg.service_spec()) {
+            if let Ok(exe) = std::env::current_exe() {
+                match persist_stamped_trailer_to_data_dir(&exe, &cfg) {
+                    Ok(Some(stamped)) => {
+                        println!(
+                            "Verified server-signed mTLS identity for '{}' (server '{}') and sealed into '{}'.",
+                            stamped.device_name,
+                            stamped.server_addr,
+                            cfg.enrolled_profile_path().display()
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!("Failed to seal stamped mTLS profile: {}", e);
+                        std::process::exit(1);
+                    }
+                }
+            }
+            let spec = cfg.service_spec();
+            match tether_core::win_service::install_windows_service_spec(&spec) {
                 Ok(msg) => {
                     println!("{}", msg);
+                    let target_exe = spec.install_target_path();
+                    if let Err(e) = register_helper_logon_task(&target_exe) {
+                        eprintln!(
+                            "Warning: failed to register helper logon Scheduled Task: {}",
+                            e
+                        );
+                    } else {
+                        println!(
+                            "Registered logon Scheduled Task '\\TetherGuard\\TetherGuardHelper' -> \"{}\" --helper",
+                            target_exe.display()
+                        );
+                    }
                     std::process::exit(0);
                 }
                 Err(e) => {
@@ -100,12 +181,13 @@ fn main() {
         #[cfg(windows)]
         {
             let spec = cfg.service_spec();
+            unregister_helper_logon_task();
             tether_core::win_service::uninstall_windows_service_at(
                 &spec.service_name,
                 &spec.install_target_path(),
                 true,
             );
-            println!("Uninstalled service '{}'.", spec.service_name);
+            println!("Uninstalled service '{}' and helper logon task.", spec.service_name);
             std::process::exit(0);
         }
         #[cfg(not(windows))]
@@ -444,4 +526,212 @@ fn now_unix_epoch() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+fn run_helper_mode(cli: &Cli) {
+    let mut config = HelperConfig::default();
+    config.pipe_name = cli.pipe.clone();
+    config.activity_poll_secs = cli.activity_poll_secs;
+    config.status_poll_secs = cli.status_poll_secs;
+    config.enable_tray_ui = cfg!(windows) && !cli.no_tray;
+
+    if let Err(e) = config.validate() {
+        eprintln!("Invalid guard-agent --helper configuration: {}", e);
+        std::process::exit(2);
+    }
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("Failed to initialize helper tokio runtime: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    rt.block_on(async move {
+        let connector = Arc::new(NativeNamedPipeConnector::new(config.pipe_name.clone()));
+
+        if cli.status {
+            match send_oneshot_request(connector.as_ref(), HelperToAgent::StatusRequest).await {
+                Ok(AgentToHelper::StatusUpdate {
+                    profile_id,
+                    display_name,
+                    remaining_minutes,
+                    curfew_active,
+                    homework_mode_active,
+                    trust_mode,
+                    chores,
+                    ..
+                }) => {
+                    let snap = HelperStatusSnapshot {
+                        profile_id,
+                        display_name,
+                        remaining_minutes,
+                        curfew_active,
+                        homework_mode_active,
+                        trust_mode,
+                        chores,
+                    };
+                    println!("{}", format_tray_tooltip(&snap));
+                    std::process::exit(0);
+                }
+                Ok(other) => {
+                    println!("{:?}", other);
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("Status request failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        if let Some(ref code) = cli.unlock_code {
+            let req = HelperToAgent::OfflineTotpUnlockRequest {
+                code: code.clone(),
+                duration_minutes: cli.unlock_mins,
+            };
+            match send_oneshot_request(connector.as_ref(), req).await {
+                Ok(AgentToHelper::UnlockResult {
+                    granted, message, ..
+                }) => {
+                    println!("{}", message);
+                    std::process::exit(if granted { 0 } else { 1 });
+                }
+                Ok(other) => {
+                    eprintln!("Unexpected response: {:?}", other);
+                    std::process::exit(1);
+                }
+                Err(e) => {
+                    eprintln!("Offline unlock failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        if let Some(ref chore_id) = cli.chore {
+            let req = HelperToAgent::ChoreCompletedRequest {
+                chore_id: chore_id.clone(),
+            };
+            match send_oneshot_request(connector.as_ref(), req).await {
+                Ok(AgentToHelper::ChoreResult {
+                    granted, message, ..
+                }) => {
+                    println!("{}", message);
+                    std::process::exit(if granted { 0 } else { 1 });
+                }
+                Ok(other) => {
+                    eprintln!("Unexpected response: {:?}", other);
+                    std::process::exit(1);
+                }
+                Err(e) => {
+                    eprintln!("Chore request failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        let (action_tx, mut action_rx) = mpsc::unbounded_channel::<UiAction>();
+        let ui: Arc<dyn HelperUi> = build_helper_ui(&config, action_tx);
+
+        let mut runtime = match HelperRuntime::new(
+            config,
+            Arc::new(NativeDesktopObserver::new()),
+            Arc::new(NativeUiaProbe::new()),
+            Arc::new(NativeSnapshotCapturer::new()),
+            ui,
+        ) {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("Failed to initialize guard-agent --helper runtime: {}", e);
+                std::process::exit(1);
+            }
+        };
+
+        let shutdown = CancellationToken::new();
+        let sig_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                sig_shutdown.cancel();
+            }
+        });
+
+        if let Err(e) = runtime
+            .run_forever(connector, &mut action_rx, shutdown)
+            .await
+        {
+            eprintln!("guard-agent --helper exited with error: {}", e);
+            std::process::exit(1);
+        }
+    });
+}
+
+fn build_helper_ui(
+    config: &HelperConfig,
+    action_tx: mpsc::UnboundedSender<UiAction>,
+) -> Arc<dyn HelperUi> {
+    #[cfg(windows)]
+    {
+        if config.enable_tray_ui {
+            match guard_helper::win_ui::Win32HelperUi::start(action_tx) {
+                Ok(win_ui) => return Arc::new(win_ui),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "Falling back to headless helper UI because Win32 tray init failed"
+                    );
+                }
+            }
+        }
+        Arc::new(HeadlessHelperUi::new())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (config, action_tx);
+        Arc::new(HeadlessHelperUi::new())
+    }
+}
+
+#[cfg(windows)]
+fn register_helper_logon_task(exe_path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let tr = format!("\"{}\" --helper", exe_path.display());
+    let out = std::process::Command::new("schtasks.exe")
+        .args([
+            "/Create",
+            "/F",
+            "/TN",
+            r"\TetherGuard\TetherGuardHelper",
+            "/SC",
+            "ONLOGON",
+            "/RL",
+            "LIMITED",
+            "/TR",
+            &tr,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed to launch schtasks.exe: {}", e))?;
+    if !out.status.success() {
+        return Err(format!(
+            "schtasks /Create failed (exit {:?}): {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn unregister_helper_logon_task() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("schtasks.exe")
+        .args(["/Delete", "/F", "/TN", r"\TetherGuard\TetherGuardHelper"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
 }

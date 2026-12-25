@@ -505,7 +505,8 @@
       <!-- ================================================================ -->
       <section id="tab-agents" class="tab-panel">
         <div class="card stack">
-          <h3>Enroll New Windows Machine (.tethercfg mTLS 1.3 Identity)</h3>
+          <h3>Build Server-Signed Windows Client (Single Executable)</h3>
+          <p class="muted">Mints a unique mTLS 1.3 identity, embeds it into the unified <code>guard-agent.exe</code> (service + <code>--helper</code>), and signs the trailer with this server's Ed25519 CA key.</p>
           <form id="enroll-form" class="inline-form">
             <label>Device Name
               <input id="enroll-device" type="text" required placeholder="KIDS-DESKTOP-01" />
@@ -516,11 +517,19 @@
             <label>Tunnel Address
               <input id="enroll-addr" type="text" placeholder="192.168.1.10:9443" />
             </label>
-            <button type="submit" class="btn btn-primary">Mint Client Profile</button>
+            <label>Client Target
+              <select id="enroll-target">
+                <option value="windows-x64">Windows x64 (guard-agent.exe)</option>
+                <option value="windows-arm64">Windows ARM64 (guard-agent.exe)</option>
+              </select>
+            </label>
+            <button type="submit" class="btn btn-primary">Build &amp; Download Signed Client (.exe)</button>
+            <button id="btn-mint-profile" type="button" class="btn btn-secondary">Mint .tethercfg Profile</button>
           </form>
+          <div id="enroll-client-meta" class="muted hidden"></div>
           <div id="enroll-result" class="stack hidden">
             <div class="row-between">
-              <span class="muted">Save this signed profile as <code>agent.tethercfg</code> on the Windows machine:</span>
+              <span class="muted">Portable signed profile URI (optional <code>agent.tethercfg</code>):</span>
               <button id="btn-copy-enroll" type="button" class="btn btn-secondary btn-sm">Copy URI</button>
             </div>
             <textarea id="enroll-uri-out" class="code-editor small" readonly></textarea>

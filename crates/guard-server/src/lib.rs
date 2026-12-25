@@ -7,6 +7,7 @@ pub mod error;
 pub mod event_bus;
 pub mod state;
 pub mod storage;
+pub mod templates;
 pub mod tunnel_server;
 
 use crate::adapters::AdapterManager;

@@ -2504,3 +2504,160 @@ async fn phase9_server_runs_cleanly_with_all_adapters_disabled() {
     server.shutdown().await;
     let _ = std::fs::remove_dir_all(&srv_dir);
 }
+
+#[tokio::test]
+async fn single_binary_server_stamps_ed25519_client_and_strips_on_install_e2e() {
+    use guard_agent::{load_tunnel_client_config, persist_stamped_trailer_to_data_dir, AgentConfig};
+    use tether_core::{extract_and_verify_config, sha256_hex, strip_existing_trailer};
+
+    let srv_dir = temp_test_dir("stamp-srv");
+    let agt_dir = temp_test_dir("stamp-agt");
+    let template_path = srv_dir.join("synthetic-guard-agent-template.exe");
+    let synthetic_pe = b"MZ\x90\x00SYNTHETIC_GUARD_AGENT_UNIFIED_TEMPLATE_BYTES_V1_1_0".to_vec();
+    std::fs::write(&template_path, &synthetic_pe).expect("write template");
+
+    // Set runtime override so this test succeeds regardless of whether build.rs pre-embedded a binary.
+    let prev_env = std::env::var_os("GUARD_AGENT_TEMPLATE_WINDOWS_X64");
+    std::env::set_var("GUARD_AGENT_TEMPLATE_WINDOWS_X64", &template_path);
+
+    let server = start_server(test_server_config(&srv_dir), srv_dir.clone())
+        .await
+        .expect("start server");
+    let base = format!("http://{}", server.http_addr);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("http client");
+
+    let setup: Value = client
+        .post(format!("{}/api/v1/auth/setup", base))
+        .json(&json!({
+            "id": "mom",
+            "display_name": "Mom",
+            "password": "StrongPassword!1",
+            "enable_mfa": false
+        }))
+        .send()
+        .await
+        .expect("setup")
+        .json()
+        .await
+        .expect("setup json");
+    let bearer = setup["token"].as_str().expect("token").to_string();
+
+    // 1. Targets endpoint lists windows-x64 as available.
+    let targets_json: Value = client
+        .get(format!("{}/api/v1/machines/targets", base))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .expect("targets")
+        .json()
+        .await
+        .expect("targets json");
+    let targets = targets_json["targets"].as_array().expect("targets array");
+    assert!(
+        targets
+            .iter()
+            .any(|t| t["id"] == "windows-x64" && t["available"] == true),
+        "windows-x64 target must be available"
+    );
+
+    // 2. Generate & download Ed25519-signed single-exe client.
+    let tunnel_addr = format!("127.0.0.1:{}", server.tunnel_addr.port());
+    let gen_resp = client
+        .post(format!("{}/api/v1/machines/generate-client", base))
+        .bearer_auth(&bearer)
+        .json(&json!({
+            "device_name": "KIDS-SINGLE-EXE",
+            "label": "Bedroom PC",
+            "server_addr": tunnel_addr,
+            "target": "windows-x64"
+        }))
+        .send()
+        .await
+        .expect("generate client");
+    assert_eq!(gen_resp.status(), StatusCode::OK);
+    let key_id = gen_resp
+        .headers()
+        .get("x-tetherguard-key-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("key-id header")
+        .to_string();
+    let header_sha = gen_resp
+        .headers()
+        .get("x-tetherguard-sha256")
+        .and_then(|v| v.to_str().ok())
+        .expect("sha256 header")
+        .to_string();
+    let cd = gen_resp
+        .headers()
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .expect("content-disposition header")
+        .to_string();
+    assert!(cd.contains("guard-agent-KIDS-SINGLE-EXE-windows-x64.exe"));
+
+    let stamped_bytes = gen_resp.bytes().await.expect("stamped bytes").to_vec();
+    assert_eq!(sha256_hex(&stamped_bytes), header_sha);
+    assert!(stamped_bytes.len() > synthetic_pe.len());
+
+    // 3. Verify Ed25519 signature & trailer payload directly via tether-core.
+    let verified = extract_and_verify_config(&stamped_bytes)
+        .expect("server-stamped client must pass Ed25519 CA verification");
+    assert_eq!(verified.device_name, "KIDS-SINGLE-EXE");
+    assert_eq!(verified.client_key_id, key_id);
+    assert_eq!(verified.server_addr, tunnel_addr);
+
+    // 4. Simulate `--install`: seal verified trailer into ACL-protected data_dir and strip exe.
+    let downloaded_exe = agt_dir.join("downloaded-guard-agent.exe");
+    std::fs::write(&downloaded_exe, &stamped_bytes).expect("write downloaded exe");
+    let mut agt_cfg = AgentConfig::default();
+    agt_cfg.data_dir = agt_dir.join("ProgramData");
+    let sealed = persist_stamped_trailer_to_data_dir(&downloaded_exe, &agt_cfg)
+        .expect("persist trailer")
+        .expect("should return stamped config");
+    assert_eq!(sealed.client_key_id, key_id);
+    assert!(agt_cfg.enrolled_profile_path().exists());
+
+    // Stripped executable matches original clean template byte-for-byte (zero secrets!).
+    let stripped = strip_existing_trailer(&stamped_bytes);
+    assert_eq!(stripped, synthetic_pe.as_slice());
+    assert!(
+        extract_and_verify_config(stripped).is_err(),
+        "Stripped Program Files binary must contain no embedded TTHCFG01 trailer or mTLS keys"
+    );
+
+    // Agent service loads valid mTLS TunnelClientConfig from ProgramData/enrolled.tethercfg.
+    let loaded_tunnel = load_tunnel_client_config(&agt_cfg)
+        .expect("load_tunnel_client_config")
+        .expect("must resolve tunnel config from enrolled.tethercfg");
+    assert_eq!(loaded_tunnel.endpoints[0], tunnel_addr);
+
+    // 5. Verify multi-parent audit log recorded generate_signed_client.
+    let audit: Value = client
+        .get(format!("{}/api/v1/audit", base))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .expect("audit")
+        .json()
+        .await
+        .expect("audit json");
+    assert!(
+        audit["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["action"] == "generate_signed_client" && e["target"] == key_id),
+        "Audit log must record generate_signed_client"
+    );
+
+    match prev_env {
+        Some(v) => std::env::set_var("GUARD_AGENT_TEMPLATE_WINDOWS_X64", v),
+        None => std::env::remove_var("GUARD_AGENT_TEMPLATE_WINDOWS_X64"),
+    }
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&srv_dir);
+    let _ = std::fs::remove_dir_all(&agt_dir);
+}

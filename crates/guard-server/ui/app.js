@@ -1269,9 +1269,28 @@
       byCert[m.cert_sha256] = m;
     });
 
+    const targetSelect = $("enroll-target");
+    if (targetSelect && Array.isArray(state.machinesData.available_targets) && state.machinesData.available_targets.length > 0) {
+      const prevVal = targetSelect.value;
+      targetSelect.textContent = "";
+      state.machinesData.available_targets.forEach((t) => {
+        const opt = document.createElement("option");
+        opt.value = t.id;
+        opt.textContent = t.label + (t.available ? "" : " (not bundled)");
+        opt.disabled = !t.available;
+        targetSelect.appendChild(opt);
+      });
+      if (prevVal && Array.from(targetSelect.options).some((o) => o.value === prevVal && !o.disabled)) {
+        targetSelect.value = prevVal;
+      } else {
+        const firstAvail = Array.from(targetSelect.options).find((o) => !o.disabled);
+        if (firstAvail) targetSelect.value = firstAvail.value;
+      }
+    }
+
     if (keys.length === 0 && machines.length === 0) {
       container.appendChild(
-        el("div", { className: "muted" }, "No machines enrolled yet. Use the form above to mint a .tethercfg profile.")
+        el("div", { className: "muted" }, "No machines enrolled yet. Use the form above to build a server-signed client executable.")
       );
       return;
     }
@@ -1760,26 +1779,83 @@
       }
     });
 
-    // Machine enrollment & Copy URI
+    // Build & download server-signed single-file client executable
     $("enroll-form").addEventListener("submit", async (ev) => {
       ev.preventDefault();
       try {
-        const res = await apiFetch("/api/v1/machines/enroll", {
+        const payload = {
+          device_name: $("enroll-device").value.trim(),
+          label: $("enroll-label").value.trim(),
+          server_addr: $("enroll-addr").value.trim() || null,
+          target: ($("enroll-target") && $("enroll-target").value) || "windows-x64",
+        };
+        const headers = { "Content-Type": "application/json" };
+        if (state.csrfToken) headers["X-CSRF-Token"] = state.csrfToken;
+        const resp = await fetch("/api/v1/machines/generate-client", {
           method: "POST",
-          body: JSON.stringify({
-            device_name: $("enroll-device").value.trim(),
-            label: $("enroll-label").value.trim(),
-            server_addr: $("enroll-addr").value.trim() || null,
-          }),
+          credentials: "same-origin",
+          headers,
+          body: JSON.stringify(payload),
         });
-        $("enroll-uri-out").value = res.profile_uri;
-        $("enroll-result").classList.remove("hidden");
-        showToast("Minted mTLS profile for " + res.key_record.device_name);
+        if (!resp.ok) {
+          let msg = "Failed to generate signed client (" + resp.status + ")";
+          try {
+            const errJson = await resp.json();
+            if (errJson && errJson.error) msg = errJson.error;
+          } catch (_) {}
+          throw new Error(msg);
+        }
+        const blob = await resp.blob();
+        const filename = resp.headers.get("X-TetherGuard-Filename") || ("guard-agent-" + payload.device_name + ".exe");
+        const keyId = resp.headers.get("X-TetherGuard-Key-Id") || "";
+        const sha256 = resp.headers.get("X-TetherGuard-Sha256") || "";
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        const metaEl = $("enroll-client-meta");
+        if (metaEl) {
+          metaEl.textContent = "Downloaded " + filename + " · Key " + keyId + " · SHA-256: " + sha256;
+          metaEl.classList.remove("hidden");
+        }
+        showToast("Built & signed " + filename);
         await Promise.all([loadAgentsTab(), loadOverview(), loadAudit()]);
       } catch (err) {
         reportErr(err);
       }
     });
+
+    // Optional portable .tethercfg profile minting
+    const mintProfileBtn = $("btn-mint-profile");
+    if (mintProfileBtn) {
+      mintProfileBtn.addEventListener("click", async () => {
+        try {
+          const deviceName = $("enroll-device").value.trim();
+          if (!deviceName) {
+            showToast("Enter a Device Name first");
+            return;
+          }
+          const res = await apiFetch("/api/v1/machines/enroll", {
+            method: "POST",
+            body: JSON.stringify({
+              device_name: deviceName,
+              label: $("enroll-label").value.trim(),
+              server_addr: $("enroll-addr").value.trim() || null,
+            }),
+          });
+          $("enroll-uri-out").value = res.profile_uri;
+          $("enroll-result").classList.remove("hidden");
+          showToast("Minted mTLS profile for " + res.key_record.device_name);
+          await Promise.all([loadAgentsTab(), loadOverview(), loadAudit()]);
+        } catch (err) {
+          reportErr(err);
+        }
+      });
+    }
 
     $("btn-copy-enroll").addEventListener("click", async () => {
       try {

@@ -1,6 +1,6 @@
 [package]
 name = "guard-server"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "TetherGuard self-contained control-plane server, embedded web UI, mTLS tunnel, and optional adapters"
 license = "AGPL-3.0-only"
@@ -16,6 +16,7 @@ axum = { workspace = true }
 base64 = { workspace = true }
 clap = { workspace = true }
 constant_time_eq = { workspace = true }
+flate2 = { workspace = true }
 futures-util = { workspace = true }
 guard-policy = { workspace = true }
 hex = { workspace = true }
@@ -38,6 +39,9 @@ totp-rs = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 webpki-roots = { workspace = true }
+
+[build-dependencies]
+flate2 = { workspace = true }
 
 [dev-dependencies]
 guard-agent = { path = "../guard-agent" }

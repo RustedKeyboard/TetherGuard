@@ -1,4 +1,4 @@
-name: Build & Release TetherGuard (Multi-OS Server + Windows Client Bundles)
+name: Build & Release TetherGuard (Single Executable Per Platform)
 
 on:
   push:
@@ -19,8 +19,8 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
-  test-and-verify:
-    name: Test Workspace (${{ matrix.name }})
+  build-agent-templates:
+    name: Build Unified Client Template (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -28,8 +28,8 @@ jobs:
         include:
           - name: windows-x64
             os: windows-latest
-          - name: linux-x64
-            os: ubuntu-24.04
+          - name: windows-arm64
+            os: windows-11-arm
 
     steps:
       - name: Checkout repository
@@ -41,30 +41,23 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Install Linux workspace build dependencies
-        if: matrix.name == 'linux-x64'
+      - name: Build unified guard-agent template (service + --helper)
+        shell: pwsh
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            pkg-config build-essential nasm \
-            libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev \
-            libdbus-1-dev libxdo-dev libxkbcommon-dev \
-            libpipewire-0.3-dev libwayland-dev libgbm-dev libdrm-dev \
-            libegl-dev libgl-dev libgles-dev libclang-dev
+          New-Item -ItemType Directory -Force -Path dist-templates | Out-Null
+          cargo build --release -p guard-agent
+          Copy-Item target\release\guard-agent.exe dist-templates\guard-agent-${{ matrix.name }}.exe
 
-      - name: Check and test Rust workspace
-        run: |
-          cargo check --workspace --all-targets
-          cargo test --workspace -- --test-threads=4
+      - name: Upload guard-agent template artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guard-agent-template-${{ matrix.name }}
+          path: dist-templates/*
+          retention-days: 14
 
-      - name: Run Windows lockdown PowerShell syntax & unit tests
-        if: matrix.name == 'windows-x64'
-        shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-windows-lockdown.ps1
-
-  build-server:
-    name: Build guard-server (${{ matrix.name }})
-    needs: test-and-verify
+  build-and-test-servers:
+    name: Build & Test Single-Exe Server (${{ matrix.name }})
+    needs: build-agent-templates
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -89,29 +82,75 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Build & package Windows guard-server
+      - name: Install Linux workspace build dependencies (for workspace tests)
+        if: matrix.name == 'linux-x64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config build-essential nasm \
+            libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev \
+            libdbus-1-dev libxdo-dev libxkbcommon-dev \
+            libpipewire-0.3-dev libwayland-dev libgbm-dev libdrm-dev \
+            libegl-dev libgl-dev libgles-dev libclang-dev
+
+      - name: Download pre-built unified guard-agent templates
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: guard-agent-template-*
+          path: bundled-templates
+          merge-multiple: true
+
+      - name: Run workspace & PowerShell tests (Windows)
         if: matrix.name == 'windows-x64'
         shell: pwsh
+        env:
+          GUARD_AGENT_TEMPLATE_WINDOWS_X64: ${{ github.workspace }}\bundled-templates\guard-agent-windows-x64.exe
+          GUARD_AGENT_TEMPLATE_WINDOWS_ARM64: ${{ github.workspace }}\bundled-templates\guard-agent-windows-arm64.exe
+        run: |
+          cargo check --workspace --all-targets
+          cargo test --workspace -- --test-threads=4
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-windows-lockdown.ps1
+
+      - name: Run workspace tests (Linux x64)
+        if: matrix.name == 'linux-x64'
+        env:
+          GUARD_AGENT_TEMPLATE_WINDOWS_X64: ${{ github.workspace }}/bundled-templates/guard-agent-windows-x64.exe
+          GUARD_AGENT_TEMPLATE_WINDOWS_ARM64: ${{ github.workspace }}/bundled-templates/guard-agent-windows-arm64.exe
+        run: |
+          cargo check --workspace --all-targets
+          cargo test --workspace -- --test-threads=4
+
+      - name: Build & package Windows single-exe guard-server
+        if: matrix.name == 'windows-x64'
+        shell: pwsh
+        env:
+          GUARD_AGENT_TEMPLATE_WINDOWS_X64: ${{ github.workspace }}\bundled-templates\guard-agent-windows-x64.exe
+          GUARD_AGENT_TEMPLATE_WINDOWS_ARM64: ${{ github.workspace }}\bundled-templates\guard-agent-windows-arm64.exe
         run: |
           cargo build --release -p guard-server
-          New-Item -ItemType Directory -Force -Path release-pkg\config | Out-Null
+          New-Item -ItemType Directory -Force -Path release-pkg\config, release-pkg\scripts | Out-Null
           Copy-Item target\release\guard-server.exe release-pkg\guard-server.exe
+          Copy-Item scripts\windows-lockdown.ps1 release-pkg\scripts\windows-lockdown.ps1
           Copy-Item config\* release-pkg\config\
           Copy-Item DEPLOYMENT.md release-pkg\DEPLOYMENT.md
           Compress-Archive -Path release-pkg\* -DestinationPath tetherguard-server-windows-x64.zip -Force
 
-      - name: Build & package Unix guard-server
+      - name: Build & package Unix single-exe guard-server
         if: matrix.name != 'windows-x64'
+        env:
+          GUARD_AGENT_TEMPLATE_WINDOWS_X64: ${{ github.workspace }}/bundled-templates/guard-agent-windows-x64.exe
+          GUARD_AGENT_TEMPLATE_WINDOWS_ARM64: ${{ github.workspace }}/bundled-templates/guard-agent-windows-arm64.exe
         run: |
           cargo build --release -p guard-server
-          mkdir -p release-pkg/config
+          mkdir -p release-pkg/config release-pkg/scripts
           cp target/release/guard-server release-pkg/guard-server
           chmod +x release-pkg/guard-server
+          cp scripts/windows-lockdown.ps1 release-pkg/scripts/windows-lockdown.ps1
           cp config/* release-pkg/config/
           cp DEPLOYMENT.md release-pkg/DEPLOYMENT.md
           tar -czf tetherguard-server-${{ matrix.name }}.tar.gz -C release-pkg .
 
-      - name: Upload guard-server release artifact
+      - name: Upload single-exe server release artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tetherguard-server-${{ matrix.name }}
@@ -122,54 +161,10 @@ jobs:
             tetherguard-server-macos-arm64.tar.gz
           retention-days: 30
 
-  build-windows-client:
-    name: Build Windows Client Bundle (${{ matrix.name }})
-    needs: test-and-verify
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: windows-x64
-            os: windows-latest
-          - name: windows-arm64
-            os: windows-11-arm
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-
-      - name: Build & package guard-agent, guard-helper, and lockdown script
-        shell: pwsh
-        run: |
-          cargo build --release -p guard-agent -p guard-helper
-          New-Item -ItemType Directory -Force -Path release-pkg\config, release-pkg\scripts, upload-assets | Out-Null
-          Copy-Item target\release\guard-agent.exe release-pkg\guard-agent.exe
-          Copy-Item target\release\guard-helper.exe release-pkg\guard-helper.exe
-          Copy-Item scripts\windows-lockdown.ps1 release-pkg\scripts\windows-lockdown.ps1
-          Copy-Item config\* release-pkg\config\
-          Copy-Item DEPLOYMENT.md release-pkg\DEPLOYMENT.md
-          Compress-Archive -Path release-pkg\* -DestinationPath upload-assets\tetherguard-client-${{ matrix.name }}.zip -Force
-          Copy-Item target\release\guard-agent.exe upload-assets\guard-agent-${{ matrix.name }}.exe
-          Copy-Item target\release\guard-helper.exe upload-assets\guard-helper-${{ matrix.name }}.exe
-
-      - name: Upload Windows client release artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: tetherguard-client-${{ matrix.name }}
-          path: upload-assets/*
-          retention-days: 30
-
   publish-release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-server, build-windows-client]
+    needs: [build-and-test-servers]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -179,7 +174,7 @@ jobs:
       - name: Download release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: tetherguard-*
+          pattern: tetherguard-server-*
           path: release-assets
           merge-multiple: true
 

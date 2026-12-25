@@ -13,6 +13,7 @@ use crate::error::ServerError;
 use crate::event_bus::ServerEvent;
 use crate::state::AppState;
 use crate::storage::{EncryptedBackupBundle, ParentRecord};
+use crate::templates::{available_targets, load_agent_template};
 use crate::tunnel_server::{
     broadcast_offline_totp_secret, broadcast_policy_update, broadcast_rules_update,
     issue_and_push_allow_installs_token, push_signed_agent_update, send_bonus_minutes,
@@ -22,7 +23,8 @@ use axum::body::Bytes;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, SET_COOKIE, X_CONTENT_TYPE_OPTIONS,
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, SET_COOKIE,
+    X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -90,6 +92,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/updates/{version}/push", post(post_push_update))
         .route("/api/v1/updates/{version}/binary", get(get_update_binary))
         .route("/api/v1/machines", get(get_machines))
+        .route("/api/v1/machines/targets", get(get_machine_targets))
+        .route("/api/v1/machines/generate-client", post(post_generate_client))
         .route("/api/v1/machines/enroll", post(post_enroll_machine))
         .route(
             "/api/v1/machines/{key_id}/revoke",
@@ -1037,7 +1041,148 @@ async fn get_machines(
         "keys": keys,
         "groups": groups,
         "signing_pubkey_hex": state.signing_key.public_key_hex(),
+        "available_targets": available_targets(),
     })))
+}
+
+async fn get_machine_targets(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let _actor = require_auth(&state, &headers, false)?;
+    Ok(Json(json!({
+        "targets": available_targets(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct GenerateClientRequest {
+    device_name: String,
+    #[serde(default = "default_machine_label")]
+    label: String,
+    #[serde(default)]
+    server_addr: Option<String>,
+    #[serde(default)]
+    fallback_server_addr: Option<String>,
+    #[serde(default)]
+    group_id: Option<String>,
+    #[serde(default = "default_client_target")]
+    target: String,
+}
+
+fn default_client_target() -> String {
+    "windows-x64".to_string()
+}
+
+fn sanitize_download_segment(raw: &str) -> String {
+    let s: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = s.trim_matches('-');
+    if trimmed.is_empty() {
+        "client".to_string()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+async fn post_generate_client(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<GenerateClientRequest>,
+) -> Result<Response, ServerError> {
+    let actor = require_auth(&state, &headers, true)?;
+    let device_name = req.device_name.trim().to_string();
+    if device_name.is_empty() {
+        return Err(ServerError::BadRequest(
+            "device_name must not be empty".to_string(),
+        ));
+    }
+    let group_id = match req.group_id {
+        Some(g) if !g.trim().is_empty() => g.trim().to_string(),
+        _ => state.default_group_id()?,
+    };
+    let server_addr = req
+        .server_addr
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| state.config.tunnel.bind_addr.clone());
+
+    let (target, template_bytes) = load_agent_template(&req.target)?;
+
+    let (key_record, stamped_exe) = {
+        let mut pki = state
+            .pki
+            .lock()
+            .map_err(|_| ServerError::Internal("PKI mutex poisoned".to_string()))?;
+        pki.mint_and_stamp_client_ex(
+            &group_id,
+            device_name.clone(),
+            req.label.trim().to_string(),
+            server_addr.clone(),
+            req.fallback_server_addr,
+            DesktopCodec::Auto,
+            true,
+            false,
+            None,
+            None,
+            &template_bytes,
+        )
+        .map_err(ServerError::BadRequest)?
+    };
+
+    let sha256 = sha256_hex(&stamped_exe);
+    let safe_dev = sanitize_download_segment(&key_record.device_name);
+    let ext = if target.os_name() == "windows" { ".exe" } else { "" };
+    let filename = format!("guard-agent-{}-{}{}", safe_dev, target.id(), ext);
+
+    state.record_audit(
+        &actor.id,
+        &actor.display_name,
+        "generate_signed_client",
+        &key_record.id,
+        json!({
+            "device_name": key_record.device_name,
+            "group_id": group_id,
+            "target": target.id(),
+            "server_addr": server_addr,
+            "sha256": sha256,
+            "size_bytes": stamped_exe.len(),
+        }),
+    )?;
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp_headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{}\"", filename)) {
+        resp_headers.insert(CONTENT_DISPOSITION, cd);
+    }
+    if let Ok(v) = HeaderValue::from_str(&key_record.id) {
+        resp_headers.insert(HeaderName::from_static("x-tetherguard-key-id"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&sha256) {
+        resp_headers.insert(HeaderName::from_static("x-tetherguard-sha256"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(target.id()) {
+        resp_headers.insert(HeaderName::from_static("x-tetherguard-target"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&filename) {
+        resp_headers.insert(HeaderName::from_static("x-tetherguard-filename"), v);
+    }
+
+    Ok((StatusCode::OK, resp_headers, stamped_exe).into_response())
 }
 
 #[derive(Deserialize)]

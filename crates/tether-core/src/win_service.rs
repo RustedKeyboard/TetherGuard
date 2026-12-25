@@ -38,10 +38,11 @@ pub struct ServiceSpec {
     pub program_data_subdir: String,
     pub install_rel_path: PathBuf,
     pub migrate_key_id: Option<String>,
+    pub strip_stamped_trailer: bool,
 }
 
 impl ServiceSpec {
-    /// Build a custom `ServiceSpec` (e.g., for `guard-agent` under `C:\ProgramData\TetherGuard`).
+    /// Build a custom `ServiceSpec` (e.g., for `guard-agent` under `C:\Program Files\TetherGuard`).
     pub fn new(
         service_name: impl Into<String>,
         display_name: impl Into<String>,
@@ -56,7 +57,14 @@ impl ServiceSpec {
             program_data_subdir: program_data_subdir.into(),
             install_rel_path: install_rel_path.into(),
             migrate_key_id: None,
+            strip_stamped_trailer: false,
         }
+    }
+
+    /// Strip any `TTHCFG01` stamped configuration trailer when copying the service binary to disk.
+    pub fn with_strip_stamped_trailer(mut self, strip: bool) -> Self {
+        self.strip_stamped_trailer = strip;
+        self
     }
 
     /// Canonical `ServiceSpec` for a Tether desktop/server agent key ID.
@@ -84,6 +92,7 @@ impl ServiceSpec {
             program_data_subdir: "Tether".to_string(),
             install_rel_path: PathBuf::from("agents").join(&short).join("tether-agent.exe"),
             migrate_key_id: Some(client_key_id.to_string()),
+            strip_stamped_trailer: false,
         }
     }
 
@@ -449,14 +458,14 @@ pub mod windows_impl {
         }
     }
 
-    fn copy_self_to_system_path(target: &Path) -> Result<(), String> {
+    fn copy_self_to_system_path(target: &Path, strip_trailer: bool) -> Result<(), String> {
         let current = std::env::current_exe()
             .map_err(|e| format!("Failed to determine current executable path: {}", e))?;
         let same_file = match (std::fs::canonicalize(&current), std::fs::canonicalize(target)) {
             (Ok(a), Ok(b)) => a == b,
             _ => false,
         };
-        if same_file {
+        if same_file && !strip_trailer {
             return Ok(());
         }
         if let Some(parent) = target.parent() {
@@ -464,8 +473,19 @@ pub mod windows_impl {
                 .map_err(|e| format!("Failed to create '{}': {}", parent.display(), e))?;
         }
         let tmp = target.with_extension("install.tmp");
-        std::fs::copy(&current, &tmp)
-            .map_err(|e| format!("Failed to copy agent to '{}': {}", tmp.display(), e))?;
+        if strip_trailer {
+            let raw = std::fs::read(&current)
+                .map_err(|e| format!("Failed to read current executable '{}': {}", current.display(), e))?;
+            let clean = crate::signing::strip_existing_trailer(&raw);
+            if same_file && clean.len() == raw.len() {
+                return Ok(());
+            }
+            std::fs::write(&tmp, clean)
+                .map_err(|e| format!("Failed to write stripped agent to '{}': {}", tmp.display(), e))?;
+        } else {
+            std::fs::copy(&current, &tmp)
+                .map_err(|e| format!("Failed to copy agent to '{}': {}", tmp.display(), e))?;
+        }
         if let Err(e) = std::fs::rename(&tmp, target) {
             let old = target.with_extension("exe.old");
             let _ = std::fs::remove_file(&old);
@@ -503,7 +523,7 @@ pub mod windows_impl {
             stop_service_and_wait(svc_name, Duration::from_secs(6));
         }
 
-        copy_self_to_system_path(&target)?;
+        copy_self_to_system_path(&target, spec.strip_stamped_trailer)?;
 
         let bin_path = format!("\"{}\" --service {}", target.display(), svc_name);
         let sc_out = if exists {

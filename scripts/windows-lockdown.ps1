@@ -824,7 +824,7 @@ function Invoke-ApplyServiceAndAclProvisioning {
         & icacls.exe $TargetDataDir /inheritance:r /grant:r 'NT AUTHORITY\SYSTEM:(OI)(CI)F' 'BUILTIN\Administrators:(OI)(CI)F' | Out-Null
     }
 
-    # 2. Harden BinDir ACL: SYSTEM + Administrators Full Control, Users Read & Execute ONLY (for guard-helper.exe)
+    # 2. Harden BinDir ACL: SYSTEM + Administrators Full Control, Users Read & Execute ONLY (for guard-agent.exe --helper)
     if ($PSCmdlet.ShouldProcess($TargetBinDir, 'Create directory and set NTFS ACL (Admins Full, Users Read/Execute)')) {
         if (-not (Test-Path -LiteralPath $TargetBinDir)) {
             New-Item -ItemType Directory -Path $TargetBinDir -Force | Out-Null
@@ -847,11 +847,11 @@ function Invoke-ApplyServiceAndAclProvisioning {
         }
     }
 
-    # 4. Register TetherGuardHelper logon Scheduled Task if binary exists
+    # 4. Register TetherGuardHelper logon Scheduled Task using the unified guard-agent.exe --helper mode
     if (-not [string]::IsNullOrWhiteSpace($ResolvedHelperPath) -and (Test-Path -LiteralPath $ResolvedHelperPath)) {
         if (Get-Command -Name 'Register-ScheduledTask' -ErrorAction SilentlyContinue) {
-            if ($PSCmdlet.ShouldProcess("$($script:HelperTaskFolder)$($script:HelperTaskName)", "Register logon task for $ResolvedHelperPath")) {
-                $action = New-ScheduledTaskAction -Execute $ResolvedHelperPath
+            if ($PSCmdlet.ShouldProcess("$($script:HelperTaskFolder)$($script:HelperTaskName)", "Register logon task for $ResolvedHelperPath --helper")) {
+                $action = New-ScheduledTaskAction -Execute $ResolvedHelperPath -Argument '--helper'
                 $trigger = New-ScheduledTaskTrigger -AtLogOn
                 $principal = New-ScheduledTaskPrincipal -GroupId 'BUILTIN\Users' -RunLevel Limited
                 $settings = New-ScheduledTaskSettingsSet `
@@ -991,12 +991,12 @@ if ($LoadFunctionsOnly) {
 $effectiveMode = if ($Revert) { 'Revert' } else { $Mode }
 
 $resolvedAgentPath = if ([string]::IsNullOrWhiteSpace($AgentBinaryPath)) {
-    Join-Path $DataDir 'guard-agent.exe'
+    Join-Path $BinDir 'guard-agent.exe'
 } else {
     $AgentBinaryPath
 }
 $resolvedHelperPath = if ([string]::IsNullOrWhiteSpace($HelperBinaryPath)) {
-    Join-Path $BinDir 'guard-helper.exe'
+    $resolvedAgentPath
 } else {
     $HelperBinaryPath
 }

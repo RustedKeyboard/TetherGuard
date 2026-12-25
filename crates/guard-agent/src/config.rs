@@ -125,6 +125,20 @@ impl AgentConfig {
         self.data_dir.join("agent.key")
     }
 
+    /// Path to the persisted server-signed mTLS enrollment profile inside `data_dir`
+    /// (ACL-restricted to `SYSTEM` + `Administrators` so the installed executable under
+    /// `Program Files` stays completely free of embedded mTLS private keys).
+    pub fn enrolled_profile_path(&self) -> PathBuf {
+        self.data_dir.join("enrolled.tethercfg")
+    }
+
+    /// Resolve the default Windows installation path for the unified `guard-agent.exe` binary
+    /// (`C:\Program Files\TetherGuard\guard-agent.exe`).
+    pub fn installed_binary_path(&self) -> PathBuf {
+        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
+        PathBuf::from(pf).join("TetherGuard").join("guard-agent.exe")
+    }
+
     /// Parse the optional Ed25519 parent signing public key into a 32-byte array.
     pub fn parent_signing_pubkey(&self) -> Result<Option<[u8; 32]>, AgentError> {
         let Some(ref hex_pk) = self.tunnel.parent_signing_pubkey_hex else {
@@ -139,14 +153,18 @@ impl AgentConfig {
     }
 
     /// Build the Windows Service Control Manager `ServiceSpec` for `guard-agent`.
+    /// Installs a trailer-stripped copy into `C:\Program Files\TetherGuard\guard-agent.exe`
+    /// so Standard User kid accounts can launch `guard-agent.exe --helper` without ever
+    /// having read access to mTLS keys or secrets stored under `C:\ProgramData\TetherGuard`.
     pub fn service_spec(&self) -> ServiceSpec {
         ServiceSpec::new(
             self.service_name.clone(),
             "TetherGuard Parental Control Agent",
             "TetherGuard LocalSystem parental control agent: enforces per-SID budgets, schedules, install controls, and local encrypted DNS.",
             "TetherGuard",
-            "guard-agent.exe",
+            self.installed_binary_path(),
         )
+        .with_strip_stamped_trailer(true)
     }
 
     /// Build the unconditional `SelfProtectionScope` so `guard-agent` NEVER blocks its own binary,

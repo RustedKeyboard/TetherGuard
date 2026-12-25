@@ -39,8 +39,8 @@ pub use platform::{
 pub use platform::NativeHostPlatform;
 pub use storage::{AgentStore, OutboxEvent, RollbackSnapshot};
 pub use tunnel_client::{
-    dispatch_server_command, load_tunnel_client_config, run_tunnel_loop, GuardAgentEvent,
-    GuardServerCommand,
+    dispatch_server_command, extract_raw_stamped_trailer, load_tunnel_client_config,
+    persist_stamped_trailer_to_data_dir, run_tunnel_loop, GuardAgentEvent, GuardServerCommand,
 };
 pub use updater::{verify_and_apply_signed_update, UpdateApplyResult};
 #[cfg(windows)]

@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tether_core::tunnel::{connect_mtls, ReconnectBackoff, TunnelClientConfig};
 use tether_core::{
-    build_tls_client_config_for_stamped, extract_and_verify_config, verify_profile_input,
-    WireFrame,
+    build_tls_client_config_for_stamped, extract_and_verify_config, set_private_dir_permissions,
+    strip_existing_trailer, verify_profile_input, StampedClientConfig, WireFrame,
 };
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -251,15 +251,67 @@ pub fn dispatch_server_command(
     }
 }
 
-/// Attempt to load an mTLS `TunnelClientConfig` either from `config.tunnel.profile_path` (`.tethercfg`)
-/// or from a signed binary trailer embedded in `guard-agent.exe`.
+/// Verify a server-stamped executable's `TTHCFG01` trailer and return both the parsed
+/// `StampedClientConfig` and the exact raw verified trailer suffix bytes (which can be stored
+/// inside ACL-protected `C:\ProgramData\TetherGuard\enrolled.tethercfg` while stripping the
+/// trailer from the `Users`-executable binary under `C:\Program Files\TetherGuard`).
+pub fn extract_raw_stamped_trailer(
+    exe_bytes: &[u8],
+) -> Result<(StampedClientConfig, Vec<u8>), AgentError> {
+    let stamped = extract_and_verify_config(exe_bytes).map_err(AgentError::Tunnel)?;
+    let stripped = strip_existing_trailer(exe_bytes);
+    if stripped.len() >= exe_bytes.len() {
+        return Err(AgentError::Tunnel(
+            "Verified stamped config missing trailer suffix".to_string(),
+        ));
+    }
+    Ok((stamped, exe_bytes[stripped.len()..].to_vec()))
+}
+
+/// If `exe_path` contains a valid Ed25519-signed `TTHCFG01` trailer, persist those verified
+/// trailer bytes into `config.enrolled_profile_path()` (with restricted directory permissions)
+/// so the installed `Program Files` binary can be stripped of all embedded mTLS secrets.
+pub fn persist_stamped_trailer_to_data_dir(
+    exe_path: &std::path::Path,
+    config: &AgentConfig,
+) -> Result<Option<StampedClientConfig>, AgentError> {
+    let exe_bytes = std::fs::read(exe_path)?;
+    let Ok((stamped, raw_trailer)) = extract_raw_stamped_trailer(&exe_bytes) else {
+        return Ok(None);
+    };
+    std::fs::create_dir_all(&config.data_dir)?;
+    let _ = set_private_dir_permissions(&config.data_dir);
+    let dest = config.enrolled_profile_path();
+    let tmp = dest.with_extension("tethercfg.tmp");
+    std::fs::write(&tmp, &raw_trailer)?;
+    let _ = std::fs::remove_file(&dest);
+    std::fs::rename(&tmp, &dest)?;
+    Ok(Some(stamped))
+}
+
+fn load_stamped_from_profile_file(path: &std::path::Path) -> Result<StampedClientConfig, AgentError> {
+    let raw_bytes = std::fs::read(path)?;
+    if let Ok(cfg) = extract_and_verify_config(&raw_bytes) {
+        return Ok(cfg);
+    }
+    let text = String::from_utf8(raw_bytes)
+        .map_err(|_| AgentError::Tunnel("Profile file is neither a valid TTHCFG01 trailer nor UTF-8 .tethercfg".to_string()))?;
+    verify_profile_input(&text).map_err(AgentError::Tunnel)
+}
+
+/// Attempt to load an mTLS `TunnelClientConfig` in priority order:
+/// 1. Explicit `config.tunnel.profile_path` (`.tethercfg` or raw `TTHCFG01` trailer)
+/// 2. Persisted `config.enrolled_profile_path()` (`C:\ProgramData\TetherGuard\enrolled.tethercfg`)
+/// 3. Signed `TTHCFG01` trailer embedded directly in the running `guard-agent.exe`
+///
 /// Returns `Ok(None)` when operating in standalone/offline mode without a configured server profile.
 pub fn load_tunnel_client_config(
     config: &AgentConfig,
 ) -> Result<Option<TunnelClientConfig>, AgentError> {
     let stamped = if let Some(ref profile_path) = config.tunnel.profile_path {
-        let raw = std::fs::read_to_string(profile_path)?;
-        verify_profile_input(&raw).map_err(AgentError::Tunnel)?
+        load_stamped_from_profile_file(profile_path)?
+    } else if config.enrolled_profile_path().exists() {
+        load_stamped_from_profile_file(&config.enrolled_profile_path())?
     } else {
         match std::env::current_exe()
             .ok()
