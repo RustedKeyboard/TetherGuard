@@ -87,6 +87,80 @@ enum Commands {
         #[command(subcommand)]
         action: ServiceAction,
     },
+    /// Manage mTLS PKI Key Groups and generate/revoke/delete client binaries offline.
+    Keys {
+        #[command(subcommand)]
+        action: KeysAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum KeysAction {
+    /// Generate a new Ed25519 Key Group (CA keypair + server TLS leaf cert).
+    CreateGroup {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Comma-separated permissions (connect,heartbeat,inventory,desktop,files,terminal).
+        #[arg(long)]
+        permissions: Option<String>,
+    },
+    /// List all server Key Groups.
+    ListGroups,
+    /// Permanently delete a Key Group and all client keys issued under it.
+    DeleteGroup {
+        group_id: String,
+    },
+    /// Mint a unique client keypair + CA-signed cert and stamp a standalone client binary.
+    GenerateClient {
+        /// Key Group ID (defaults to first group if omitted).
+        #[arg(long)]
+        group: Option<String>,
+        /// Device name (omit or pass --use-hostname for a reusable fleet installer).
+        #[arg(long)]
+        device: Option<String>,
+        /// Create a reusable fleet installer that auto-detects each computer's hostname.
+        #[arg(long, default_value_t = false)]
+        use_hostname: bool,
+        /// Fleet enrollment key lifetime in hours (default: 24; pass 0 for never/manual revoke).
+        #[arg(long)]
+        enroll_ttl_hours: Option<u64>,
+        /// Optional maximum number of computers allowed to enroll with this fleet key.
+        #[arg(long)]
+        max_enrollments: Option<u32>,
+        /// Optional key label.
+        #[arg(long, default_value = "default")]
+        label: String,
+        /// Primary server host:port baked into the generated client binary.
+        #[arg(long)]
+        server_addr: Option<String>,
+        /// Optional fallback server host:port tried if primary fails.
+        #[arg(long)]
+        fallback_addr: Option<String>,
+        /// Target platform (windows-x64, windows-arm64, linux-x64, linux-arm64, macos-arm64, macos-x64).
+        #[arg(long)]
+        target: Option<String>,
+        /// Enable auto-install OS persistence on first run (enabled by default; accepted for Tether CLI parity).
+        #[arg(long, default_value_t = false)]
+        auto_persist: bool,
+        /// Disable auto-install OS persistence on first run (enabled by default).
+        #[arg(long, default_value_t = false)]
+        no_auto_persist: bool,
+        /// Output path for the generated standalone client binary.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// List all issued client keys.
+    ListClients,
+    /// Revoke an issued client key (blocks future connections).
+    RevokeClient {
+        key_id: String,
+    },
+    /// Permanently delete an issued client key record.
+    DeleteClient {
+        key_id: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -307,6 +381,184 @@ fn run_server_blocking(
     })
 }
 
+fn run_keys_command(
+    cfg: &ServerConfig,
+    data_dir: &std::path::Path,
+    action: KeysAction,
+) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(data_dir)?;
+    let master_key = tether_core::MasterKey::load_or_create_with_env(
+        data_dir,
+        &cfg.storage.encryption_key_env,
+    )
+    .map_err(|e| format!("Failed to load master key: {}", e))?;
+    let pki_dir = data_dir.join("pki");
+    let mut store = tether_core::PkiStore::load_or_create(&pki_dir, Arc::new(master_key))
+        .map_err(|e| format!("Failed to load PKI store: {}", e))?;
+    if store.groups().is_empty() {
+        store
+            .create_group(
+                guard_server::state::DEFAULT_GROUP_NAME.to_string(),
+                "Default TetherGuard agents group".to_string(),
+                None,
+            )
+            .map_err(|e| format!("Failed to create default group: {}", e))?;
+    }
+
+    match action {
+        KeysAction::CreateGroup {
+            name,
+            description,
+            permissions,
+        } => {
+            let perms = permissions.map(|p| {
+                p.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            });
+            let g = store.create_group(name, description, perms)?;
+            println!(
+                "Created Key Group '{}' (id={}, ca_sha256={})",
+                g.name, g.id, g.ca_fingerprint_sha256
+            );
+        }
+        KeysAction::ListGroups => {
+            for g in store.list_groups_public(|_| false) {
+                println!(
+                    "{}\t{}\tactive={}/{}\tca_sha256={}",
+                    g.id, g.name, g.active_key_count, g.client_key_count, g.ca_fingerprint_sha256
+                );
+            }
+        }
+        KeysAction::DeleteGroup { group_id } => {
+            let removed = store.delete_group(&group_id)?;
+            println!(
+                "Deleted Key Group '{}' (removed {} client key(s))",
+                group_id, removed
+            );
+        }
+        KeysAction::GenerateClient {
+            group,
+            device,
+            use_hostname,
+            enroll_ttl_hours,
+            max_enrollments,
+            label,
+            server_addr,
+            fallback_addr,
+            target,
+            auto_persist,
+            no_auto_persist,
+            out,
+        } => {
+            let group_id = match group {
+                Some(g) => g,
+                None => store
+                    .groups()
+                    .first()
+                    .map(|g| g.id.clone())
+                    .ok_or("No PKI group available")?,
+            };
+            let target_id: &str = target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| guard_server::templates::host_default_target_id());
+            let (_parsed_target, template_bytes) =
+                guard_server::templates::load_agent_template(target_id, Some(data_dir))
+                    .map_err(|e| format!("Failed to load template '{}': {}", target_id, e))?;
+            let effective_use_hostname =
+                use_hostname || device.as_deref().map(str::trim).unwrap_or("").is_empty();
+            let device_name = device.unwrap_or_default();
+            let eff_server_addr = server_addr
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| cfg.tunnel.bind_addr.clone());
+
+            let _ = auto_persist;
+            let effective_auto_persist = !no_auto_persist;
+            let (rec, exe_bytes) = store.mint_and_stamp_client_ex(
+                &group_id,
+                device_name,
+                label,
+                eff_server_addr,
+                fallback_addr,
+                tether_core::DesktopCodec::Auto,
+                effective_auto_persist,
+                effective_use_hostname,
+                enroll_ttl_hours,
+                max_enrollments,
+                &template_bytes,
+            )?;
+            if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&out, &exe_bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755));
+            }
+            println!(
+                "Generated signed client binary '{}' (key_id={}, group={}, device={}, target={}, auto_persist={}, size={} bytes)",
+                out.display(),
+                rec.id,
+                rec.group_id,
+                rec.device_name,
+                target_id,
+                rec.auto_persist,
+                exe_bytes.len()
+            );
+            if rec.is_enrollment_key {
+                let exp_desc = match rec.enrollment_expires_at {
+                    Some(ts) => format!(
+                        "epoch {} ({}h TTL)",
+                        ts,
+                        enroll_ttl_hours.unwrap_or(tether_core::pki::DEFAULT_ENROLLMENT_TTL_HOURS)
+                    ),
+                    None => "never (manual revoke)".to_string(),
+                };
+                let max_desc = rec
+                    .max_enrollments
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "unlimited".to_string());
+                println!(
+                    "  Fleet installer: expires={}, max_enrollments={}",
+                    exp_desc, max_desc
+                );
+            }
+        }
+        KeysAction::ListClients => {
+            for c in store.client_keys() {
+                let status = if c.revoked {
+                    "REVOKED"
+                } else if c.is_enrollment_key {
+                    "FLEET"
+                } else {
+                    "ACTIVE"
+                };
+                println!(
+                    "{}\t{}\t{}\tgroup={}\tserver={}\tauto_persist={}\tdevice={}",
+                    c.id, status, c.label, c.group_id, c.server_addr, c.auto_persist, c.device_name
+                );
+            }
+        }
+        KeysAction::RevokeClient { key_id } => {
+            let rec = store.revoke_client_key(&key_id)?;
+            println!(
+                "Revoked client key '{}' (device='{}')",
+                rec.id, rec.device_name
+            );
+        }
+        KeysAction::DeleteClient { key_id } => {
+            store.delete_client_key(&key_id)?;
+            println!("Deleted client key '{}'", key_id);
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     if cli.background {
@@ -315,31 +567,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (cfg, spec) = load_effective_config(&cli)?;
 
-    if let Some(Commands::Service { action }) = cli.command {
-        match action {
-            ServiceAction::Install => match persistence::install(&spec, true) {
-                Ok(msg) => {
-                    println!("{}", msg);
+    if let Some(cmd) = cli.command {
+        match cmd {
+            Commands::Service { action } => match action {
+                ServiceAction::Install => match persistence::install(&spec, true) {
+                    Ok(msg) => {
+                        println!("{}", msg);
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to install guard-server persistence: {}", e);
+                        std::process::exit(1);
+                    }
+                },
+                ServiceAction::Uninstall => match persistence::uninstall(&spec) {
+                    Ok(msg) => {
+                        println!("{}", msg);
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to uninstall guard-server persistence: {}", e);
+                        std::process::exit(1);
+                    }
+                },
+                ServiceAction::Status => {
+                    let st = persistence::status(&spec);
+                    println!("{}", serde_json::to_string_pretty(&st)?);
                     return Ok(());
                 }
-                Err(e) => {
-                    eprintln!("Failed to install guard-server persistence: {}", e);
+            },
+            Commands::Keys { action } => {
+                if let Err(e) = run_keys_command(&cfg, &cli.data_dir, action) {
+                    eprintln!("Error: {}", e);
                     std::process::exit(1);
                 }
-            },
-            ServiceAction::Uninstall => match persistence::uninstall(&spec) {
-                Ok(msg) => {
-                    println!("{}", msg);
-                    return Ok(());
-                }
-                Err(e) => {
-                    eprintln!("Failed to uninstall guard-server persistence: {}", e);
-                    std::process::exit(1);
-                }
-            },
-            ServiceAction::Status => {
-                let st = persistence::status(&spec);
-                println!("{}", serde_json::to_string_pretty(&st)?);
                 return Ok(());
             }
         }

@@ -106,6 +106,28 @@ impl AgentRegistry {
         disconnected
     }
 
+    pub async fn disconnect_by_group_id(&self, group_id: &str) -> Vec<String> {
+        let mut disconnected = Vec::new();
+        let mut map = self.inner.write().await;
+        let matching: Vec<String> = map
+            .iter()
+            .filter(|(_, a)| a.group_id == group_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in matching {
+            if let Some(agent) = map.remove(&id) {
+                agent.cancel.cancel();
+                disconnected.push(id);
+            }
+        }
+        disconnected
+    }
+
+    pub async fn online_key_ids(&self) -> std::collections::HashSet<String> {
+        let map = self.inner.read().await;
+        map.values().map(|a| a.key_id.clone()).collect()
+    }
+
     pub async fn disconnect_machine(&self, machine_id: &str) -> bool {
         let mut map = self.inner.write().await;
         if let Some(agent) = map.remove(machine_id) {
@@ -336,7 +358,94 @@ pub async fn handle_inspected_tunnel(
                 machine_id,
                 agent_version,
                 active_revision_id,
+                hostname,
+                hardware_machine_id,
             } => {
+                // Reusable "Use Computer Name" fleet enrollment key: mint a unique per-machine
+                // Ed25519 mTLS identity and send it back over this encrypted tunnel, then close
+                // after flushing so the agent reconnects with its dedicated identity.
+                if key_rec.is_enrollment_key {
+                    let effective_host = hostname
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&machine_id);
+                    let enrolled = {
+                        match state.pki.lock() {
+                            Ok(mut pki) => {
+                                let res = pki.enroll_device_from_fleet_key(
+                                    &key_rec.id,
+                                    effective_host,
+                                    hardware_machine_id,
+                                );
+                                if res.is_ok() {
+                                    pki.record_client_activity(
+                                        &key_rec.id,
+                                        Some(effective_host),
+                                        None,
+                                        Some(&inspected.peer_addr),
+                                    );
+                                }
+                                res
+                            }
+                            Err(_) => Err("PKI store lock poisoned".to_string()),
+                        }
+                    };
+                    match enrolled {
+                        Ok((new_rec, cert_pem, key_pem)) => {
+                            let _ = state.record_audit(
+                                "agent",
+                                "Fleet Auto-Enroll",
+                                "agent.auto_enrolled",
+                                &new_rec.id,
+                                json!({
+                                    "device_name": new_rec.device_name,
+                                    "via_fleet_key": key_rec.id,
+                                    "group_id": new_rec.group_id,
+                                    "peer_addr": inspected.peer_addr,
+                                }),
+                            );
+                            let _ = cmd_tx
+                                .send(GuardServerCommand::EnrollIdentity {
+                                    client_key_id: new_rec.id,
+                                    device_name: new_rec.device_name,
+                                    client_cert_pem: cert_pem,
+                                    client_key_pem: key_pem,
+                                })
+                                .await;
+                        }
+                        Err(reason) => {
+                            let _ = state.record_audit(
+                                "agent",
+                                "Fleet Auto-Enroll",
+                                "agent.enroll_denied",
+                                &key_rec.id,
+                                json!({
+                                    "hostname": effective_host,
+                                    "peer_addr": inspected.peer_addr,
+                                    "reason": reason,
+                                }),
+                            );
+                            let _ = cmd_tx
+                                .send(GuardServerCommand::Revoked { reason })
+                                .await;
+                        }
+                    }
+                    // Flush the EnrollIdentity / Revoked frame cleanly before closing.
+                    drop(cmd_tx);
+                    let _ = tokio::time::timeout(Duration::from_secs(5), writer_task).await;
+                    return;
+                }
+
+                if let Ok(mut pki) = state.pki.lock() {
+                    pki.record_client_activity(
+                        &key_rec.id,
+                        hostname.as_deref().or(Some(&machine_id)),
+                        None,
+                        Some(&inspected.peer_addr),
+                    );
+                }
+
                 let now = now_unix_epoch();
                 bound_machine_id = Some(machine_id.clone());
                 state

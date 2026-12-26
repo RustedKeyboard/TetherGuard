@@ -843,17 +843,13 @@ pub fn ensure_auto_persistence_on_launch(
     }
 
     // Check whether a stamped config explicitly disabled auto_persist (default: true).
-    if let Ok(exe) = std::env::current_exe() {
-        if let Ok(bytes) = std::fs::read(&exe) {
-            if let Ok(stamped) = tether_core::extract_and_verify_config(&bytes) {
-                if !stamped.auto_persist {
-                    return Ok(AutoPersistAction::ContinueInProcess {
-                        effective_data_dir: cfg.data_dir.clone(),
-                        detach_console: false,
-                        note: None,
-                    });
-                }
-            }
+    if let Ok(Some(stamped)) = crate::tunnel_client::load_stamped_client_config(cfg) {
+        if !stamped.auto_persist {
+            return Ok(AutoPersistAction::ContinueInProcess {
+                effective_data_dir: cfg.data_dir.clone(),
+                detach_console: false,
+                note: None,
+            });
         }
     }
 

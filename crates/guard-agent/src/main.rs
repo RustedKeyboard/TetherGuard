@@ -2,8 +2,8 @@ use base64::Engine as _;
 use clap::Parser;
 use guard_agent::{
     agent_persistence_status, current_local_datetime, detach_console_if_windows,
-    ensure_auto_persistence_on_launch, install_agent_persistence, load_tunnel_client_config,
-    run_tunnel_loop, uninstall_agent_persistence, AgentConfig, AgentError, AgentStore,
+    ensure_auto_persistence_on_launch, install_agent_persistence, load_stamped_client_config,
+    run_stamped_tunnel_loop, uninstall_agent_persistence, AgentConfig, AgentError, AgentStore,
     AutoPersistAction, DnsRuntimeState, EnforcementEngine, HelperSupervisor,
     HickoryUpstreamResolver, HostPlatform, NativeHelperSpawner, NativeHostPlatform,
     RunningDnsProxy, SupervisorEvent, UpstreamResolver,
@@ -526,13 +526,14 @@ async fn run_agent_async(
     };
 
     // Start mTLS reverse tunnel if a signed server profile or stamped trailer is present.
-    let tunnel_task = match load_tunnel_client_config(&cfg)? {
-        Some(tunnel_cfg) => {
+    let tunnel_task = match load_stamped_client_config(&cfg)? {
+        Some(stamped) => {
             let t_engine = Arc::clone(&engine);
+            let t_data_dir = cfg.data_dir.clone();
             let t_shutdown = shutdown.clone();
             let hb = Duration::from_secs(cfg.heartbeat_interval_secs.max(5));
             Some(tokio::spawn(async move {
-                run_tunnel_loop(tunnel_cfg, t_engine, hb, t_shutdown).await;
+                run_stamped_tunnel_loop(stamped, t_data_dir, t_engine, hb, t_shutdown).await;
             }))
         }
         None => None,

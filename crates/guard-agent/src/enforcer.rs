@@ -182,6 +182,13 @@ impl EnforcementEngine {
         &self.config
     }
 
+    pub fn set_machine_id(&mut self, machine_id: String) {
+        let trimmed = machine_id.trim();
+        if !trimmed.is_empty() {
+            self.config.machine_id = trimmed.to_string();
+        }
+    }
+
     pub fn store(&self) -> &AgentStore {
         &self.store
     }

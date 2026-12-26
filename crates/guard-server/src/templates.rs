@@ -9,6 +9,7 @@ use crate::error::ServerError;
 use flate2::read::GzDecoder;
 use serde::Serialize;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use tether_core::ClientTarget;
 
 const TEMPLATE_WINDOWS_X64_GZ: &[u8] =
@@ -32,8 +33,41 @@ pub struct GuardClientTargetInfo {
     pub os: &'static str,
     pub arch: &'static str,
     pub filename_ext: &'static str,
+    pub template_filename: &'static str,
+    pub is_default: bool,
     pub available: bool,
     pub embedded_compressed_bytes: usize,
+}
+
+/// Default client target matching the server's compile-time OS and architecture.
+pub fn host_default_target_id() -> &'static str {
+    if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        "windows-arm64"
+    } else if cfg!(target_os = "windows") {
+        "windows-x64"
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "linux-arm64"
+    } else if cfg!(target_os = "linux") {
+        "linux-x64"
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        "macos-x64"
+    } else if cfg!(target_os = "macos") {
+        "macos-arm64"
+    } else {
+        "windows-x64"
+    }
+}
+
+fn template_filename_for(target: ClientTarget) -> Option<&'static str> {
+    match target {
+        ClientTarget::WindowsX64 => Some("guard-agent-windows-x64.exe"),
+        ClientTarget::WindowsArm64 => Some("guard-agent-windows-arm64.exe"),
+        ClientTarget::LinuxX64 => Some("guard-agent-linux-x64"),
+        ClientTarget::LinuxArm64 => Some("guard-agent-linux-arm64"),
+        ClientTarget::MacosArm64 => Some("guard-agent-macos-arm64"),
+        ClientTarget::MacosX64 => Some("guard-agent-macos-x64"),
+        _ => None,
+    }
 }
 
 fn runtime_override_env(target: ClientTarget) -> Option<&'static str> {
@@ -60,78 +94,119 @@ fn embedded_gz_for(target: ClientTarget) -> Option<&'static [u8]> {
     }
 }
 
-fn has_runtime_override(target: ClientTarget) -> bool {
+fn env_override_path(target: ClientTarget) -> Option<PathBuf> {
     runtime_override_env(target)
         .and_then(|k| std::env::var(k).ok())
-        .map(|v| !v.trim().is_empty() && std::path::Path::new(v.trim()).exists())
-        .unwrap_or(false)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+}
+
+fn dropin_template_path(target: ClientTarget, data_dir: Option<&Path>) -> Option<PathBuf> {
+    let dir = data_dir?.join("templates");
+    let fname = template_filename_for(target)?;
+    let raw = dir.join(fname);
+    if raw.is_file() {
+        return Some(raw);
+    }
+    let gz = dir.join(format!("{}.gz", fname));
+    if gz.is_file() {
+        return Some(gz);
+    }
+    None
+}
+
+fn target_availability(target: ClientTarget, data_dir: Option<&Path>) -> (bool, usize) {
+    if let Some(p) = env_override_path(target) {
+        let len = std::fs::metadata(&p).map(|m| m.len() as usize).unwrap_or(0);
+        if len > 0 {
+            return (true, len);
+        }
+    }
+    if let Some(p) = dropin_template_path(target, data_dir) {
+        let len = std::fs::metadata(&p).map(|m| m.len() as usize).unwrap_or(0);
+        if len > 0 {
+            return (true, len);
+        }
+    }
+    let emb_len = embedded_gz_for(target).map(|b| b.len()).unwrap_or(0);
+    (emb_len > 0, emb_len)
 }
 
 /// List all TetherGuard desktop client targets (Windows, Linux, macOS) and whether each template
-/// is available for single-binary stamping.
-pub fn available_targets() -> Vec<GuardClientTargetInfo> {
-    vec![
-        GuardClientTargetInfo {
-            id: "windows-x64",
-            label: "Windows x64 (guard-agent.exe)",
-            os: "windows",
-            arch: "x86_64",
-            filename_ext: ".exe",
-            available: !TEMPLATE_WINDOWS_X64_GZ.is_empty()
-                || has_runtime_override(ClientTarget::WindowsX64),
-            embedded_compressed_bytes: TEMPLATE_WINDOWS_X64_GZ.len(),
-        },
-        GuardClientTargetInfo {
-            id: "windows-arm64",
-            label: "Windows ARM64 (guard-agent.exe)",
-            os: "windows",
-            arch: "aarch64",
-            filename_ext: ".exe",
-            available: !TEMPLATE_WINDOWS_ARM64_GZ.is_empty()
-                || has_runtime_override(ClientTarget::WindowsArm64),
-            embedded_compressed_bytes: TEMPLATE_WINDOWS_ARM64_GZ.len(),
-        },
-        GuardClientTargetInfo {
-            id: "linux-x64",
-            label: "Linux x64 (guard-agent)",
-            os: "linux",
-            arch: "x86_64",
-            filename_ext: "",
-            available: !TEMPLATE_LINUX_X64_GZ.is_empty()
-                || has_runtime_override(ClientTarget::LinuxX64),
-            embedded_compressed_bytes: TEMPLATE_LINUX_X64_GZ.len(),
-        },
-        GuardClientTargetInfo {
-            id: "linux-arm64",
-            label: "Linux ARM64 (guard-agent)",
-            os: "linux",
-            arch: "aarch64",
-            filename_ext: "",
-            available: !TEMPLATE_LINUX_ARM64_GZ.is_empty()
-                || has_runtime_override(ClientTarget::LinuxArm64),
-            embedded_compressed_bytes: TEMPLATE_LINUX_ARM64_GZ.len(),
-        },
-        GuardClientTargetInfo {
-            id: "macos-arm64",
-            label: "macOS Apple Silicon / ARM64 (guard-agent)",
-            os: "macos",
-            arch: "aarch64",
-            filename_ext: "",
-            available: !TEMPLATE_MACOS_ARM64_GZ.is_empty()
-                || has_runtime_override(ClientTarget::MacosArm64),
-            embedded_compressed_bytes: TEMPLATE_MACOS_ARM64_GZ.len(),
-        },
-        GuardClientTargetInfo {
-            id: "macos-x64",
-            label: "macOS Intel x64 (guard-agent)",
-            os: "macos",
-            arch: "x86_64",
-            filename_ext: "",
-            available: !TEMPLATE_MACOS_X64_GZ.is_empty()
-                || has_runtime_override(ClientTarget::MacosX64),
-            embedded_compressed_bytes: TEMPLATE_MACOS_X64_GZ.len(),
-        },
-    ]
+/// is available for single-binary stamping (checking env overrides, `<data_dir>/templates/`, and
+/// embedded compile-time blobs).
+pub fn available_targets(data_dir: Option<&Path>) -> Vec<GuardClientTargetInfo> {
+    let default_id = host_default_target_id();
+    let specs: &[(&'static str, ClientTarget, &'static str, &'static str, &'static str, &'static str)] = &[
+        (
+            "windows-x64",
+            ClientTarget::WindowsX64,
+            "Windows x64 (guard-agent.exe)",
+            "windows",
+            "x86_64",
+            ".exe",
+        ),
+        (
+            "windows-arm64",
+            ClientTarget::WindowsArm64,
+            "Windows ARM64 (guard-agent.exe)",
+            "windows",
+            "aarch64",
+            ".exe",
+        ),
+        (
+            "linux-x64",
+            ClientTarget::LinuxX64,
+            "Linux x64 (guard-agent)",
+            "linux",
+            "x86_64",
+            "",
+        ),
+        (
+            "linux-arm64",
+            ClientTarget::LinuxArm64,
+            "Linux ARM64 (guard-agent)",
+            "linux",
+            "aarch64",
+            "",
+        ),
+        (
+            "macos-arm64",
+            ClientTarget::MacosArm64,
+            "macOS Apple Silicon / ARM64 (guard-agent)",
+            "macos",
+            "aarch64",
+            "",
+        ),
+        (
+            "macos-x64",
+            ClientTarget::MacosX64,
+            "macOS Intel x64 (guard-agent)",
+            "macos",
+            "x86_64",
+            "",
+        ),
+    ];
+
+    specs
+        .iter()
+        .map(|&(id, target, label, os, arch, ext)| {
+            let (available, size) = target_availability(target, data_dir);
+            GuardClientTargetInfo {
+                id,
+                label,
+                os,
+                arch,
+                filename_ext: ext,
+                template_filename: template_filename_for(target).unwrap_or(id),
+                is_default: id == default_id,
+                available,
+                embedded_compressed_bytes: size,
+            }
+        })
+        .collect()
 }
 
 fn normalize_target_id(raw: &str) -> &str {
@@ -147,8 +222,14 @@ fn normalize_target_id(raw: &str) -> &str {
 }
 
 /// Parse a target identifier (e.g. `"windows-x64"`, `"linux-x64"`, `"macos-arm64"`) and inflate its
-/// clean, unstamped `guard-agent` template binary.
-pub fn load_agent_template(target_id: &str) -> Result<(ClientTarget, Vec<u8>), ServerError> {
+/// clean, unstamped `guard-agent` template binary. Priority order:
+/// 1. Runtime env override (`GUARD_AGENT_TEMPLATE_*`)
+/// 2. Drop-in template under `<data_dir>/templates/<template_filename>[.gz]`
+/// 3. Compile-time embedded gzip blob
+pub fn load_agent_template(
+    target_id: &str,
+    data_dir: Option<&Path>,
+) -> Result<(ClientTarget, Vec<u8>), ServerError> {
     let normalized = normalize_target_id(target_id);
     let target = ClientTarget::from_id(normalized).ok_or_else(|| {
         ServerError::BadRequest(format!(
@@ -164,7 +245,7 @@ pub fn load_agent_template(target_id: &str) -> Result<(ClientTarget, Vec<u8>), S
         )));
     };
 
-    // Runtime override takes precedence when explicitly configured (useful in dev/tests).
+    // 1. Runtime override takes precedence when explicitly configured (useful in dev/tests).
     if let Some(env_name) = runtime_override_env(target) {
         if let Ok(path_str) = std::env::var(env_name) {
             let trimmed = path_str.trim();
@@ -183,10 +264,37 @@ pub fn load_agent_template(target_id: &str) -> Result<(ClientTarget, Vec<u8>), S
         }
     }
 
+    // 2. Drop-in template in `<data_dir>/templates/`.
+    if let Some(dropin) = dropin_template_path(target, data_dir) {
+        let raw = std::fs::read(&dropin).map_err(|e| {
+            ServerError::Internal(format!(
+                "Failed to read drop-in template '{}': {}",
+                dropin.display(),
+                e
+            ))
+        })?;
+        if dropin
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gz"))
+        {
+            return Ok((target, decompress_gz(&raw)?));
+        }
+        if raw.is_empty() {
+            return Err(ServerError::BadRequest(format!(
+                "Drop-in template '{}' is empty",
+                dropin.display()
+            )));
+        }
+        return Ok((target, raw));
+    }
+
+    // 3. Embedded compile-time template.
     if gz_bytes.is_empty() {
         return Err(ServerError::BadRequest(format!(
-            "Client template for '{}' is not embedded in this guard-server build. Use a release build with bundled templates or set {}.",
+            "Client template for '{}' is not embedded in this guard-server build. Use a multi-OS release build, place '{}' in <data_dir>/templates/, or set {}.",
             target.id(),
+            template_filename_for(target).unwrap_or(target.id()),
             runtime_override_env(target).unwrap_or("GUARD_AGENT_TEMPLATE")
         )));
     }

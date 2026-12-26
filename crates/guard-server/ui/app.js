@@ -1461,34 +1461,193 @@
     renderAccountsBindingTable();
   }
 
+  function formatRemainingDuration(totalSecs) {
+    const secs = Math.max(0, Math.floor(totalSecs));
+    if (secs < 60) return "<1m";
+    const days = Math.floor(secs / 86400);
+    const hours = Math.floor((secs % 86400) / 3600);
+    const mins = Math.floor((secs % 3600) / 60);
+    if (days > 0) return hours > 0 ? days + "d " + hours + "h" : days + "d";
+    if (hours > 0) return mins > 0 ? hours + "h " + mins + "m" : hours + "h";
+    return mins + "m";
+  }
+
+  let lastMintedProfile = null;
+
+  function renderKeyGroups() {
+    const list = $("key-groups-list");
+    const select = $("enroll-group");
+    if (!state.machinesData) return;
+    const groups = state.machinesData.groups || [];
+
+    if (select) {
+      const prev = select.value;
+      select.textContent = "";
+      if (groups.length === 0) {
+        select.appendChild(el("option", { value: "" }, "Create a Key Group first"));
+      } else {
+        groups.forEach((g) => {
+          select.appendChild(el("option", { value: g.id }, g.name + " (" + g.id + ")"));
+        });
+        if (prev && groups.some((g) => g.id === prev)) select.value = prev;
+      }
+    }
+
+    if (!list) return;
+    list.textContent = "";
+    if (groups.length === 0) {
+      list.appendChild(
+        el("div", { className: "muted" }, "No Key Groups created yet. Create a Key Group above to generate its Ed25519 CA keypair.")
+      );
+      return;
+    }
+
+    groups.forEach((g) => {
+      const card = el("div", { className: "group-card" });
+      const info = el("div", { className: "stack", style: "gap:0.25rem;" });
+      const titleRow = el("div", { className: "inline-cluster" });
+      titleRow.appendChild(el("strong", null, g.name));
+      titleRow.appendChild(el("span", { className: "badge info" }, g.id));
+      titleRow.appendChild(el("span", { className: "badge ok" }, (g.online_count || 0) + " Online"));
+      info.appendChild(titleRow);
+      if (g.description) {
+        info.appendChild(el("div", { className: "muted" }, g.description));
+      }
+      info.appendChild(el("div", { className: "muted mono-inline" }, "CA SHA-256: " + (g.ca_fingerprint_sha256 || "—")));
+      info.appendChild(
+        el("div", { className: "muted" }, "Client Keys: " + (g.active_key_count || 0) + " active / " + (g.client_key_count || 0) + " total")
+      );
+      card.appendChild(info);
+
+      if (state.parent && state.parent.role === "admin" && groups.length > 1) {
+        const delBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, "Delete Keypair");
+        delBtn.onclick = async () => {
+          try {
+            const res = await apiFetch("/api/v1/machines/groups/" + encodeURIComponent(g.id), { method: "DELETE" });
+            showToast(
+              "Deleted Key Group " + g.id + " (removed " + res.removed_client_keys + " keys, disconnected " + (res.disconnected_machines || []).length + " live sessions)"
+            );
+            await Promise.all([loadAgentsTab(), loadOverview(), loadAudit()]);
+          } catch (err) {
+            reportErr(err);
+          }
+        };
+        card.appendChild(delBtn);
+      }
+      list.appendChild(card);
+    });
+  }
+
+  function renderBuilderAddressHints() {
+    const addrInput = $("enroll-addr");
+    const addrHint = $("enroll-addr-hint");
+    if (!addrInput || !addrHint || !state.machinesData) return;
+
+    const browserHost = window.location.hostname.includes(":")
+      ? "[" + window.location.hostname + "]"
+      : window.location.hostname;
+    const browserPort = window.location.port || (window.location.protocol === "https:" ? "443" : "80");
+    const singlePortAddr =
+      state.machinesData.tls_enabled && window.location.protocol === "https:" && browserHost
+        ? browserHost + ":" + browserPort
+        : "";
+    const dedicatedRaw =
+      state.machinesData.dedicated_tunnel_port && state.machinesData.tunnel_bind
+        ? String(state.machinesData.tunnel_bind)
+        : "";
+    let dedicatedAddr = dedicatedRaw;
+    if (dedicatedRaw) {
+      const idx = dedicatedRaw.lastIndexOf(":");
+      const portOnly = idx >= 0 ? dedicatedRaw.slice(idx + 1) : "";
+      if (
+        browserHost &&
+        portOnly &&
+        (dedicatedRaw.startsWith("0.0.0.0:") || dedicatedRaw.startsWith("[::]:"))
+      ) {
+        dedicatedAddr = browserHost + ":" + portOnly;
+      }
+    }
+
+    if (!addrInput.value.trim()) {
+      addrInput.value = singlePortAddr || dedicatedAddr || state.machinesData.tunnel_bind || "";
+    }
+
+    addrHint.textContent = "";
+    const chips = [];
+    if (singlePortAddr) {
+      chips.push({ label: "Single-port: " + singlePortAddr, addr: singlePortAddr, title: "Single-port SNI on HTTPS port" });
+    }
+    if (dedicatedAddr && dedicatedAddr !== singlePortAddr) {
+      chips.push({ label: "Dedicated port: " + dedicatedAddr, addr: dedicatedAddr, title: "Dedicated mTLS agent port" });
+    }
+    if (chips.length > 0) {
+      addrHint.appendChild(el("span", null, "Use:"));
+      chips.forEach((c) => {
+        const btn = el("button", { type: "button", className: "addr-chip", title: c.title }, c.label);
+        btn.onclick = () => {
+          addrInput.value = c.addr;
+        };
+        addrHint.appendChild(btn);
+      });
+    }
+  }
+
   function renderAgentsList() {
     const container = $("agents-list");
     if (!container || !state.machinesData) return;
     container.textContent = "";
 
+    renderKeyGroups();
+    renderBuilderAddressHints();
+
     const keys = state.machinesData.keys || [];
     const machines = state.machinesData.machines || [];
+    const groups = state.machinesData.groups || [];
+    const groupNames = {};
+    groups.forEach((g) => {
+      groupNames[g.id] = g.name;
+    });
     const byCert = {};
     machines.forEach((m) => {
       byCert[m.cert_sha256] = m;
     });
+    const serverNow = Number(state.machinesData.server_now_epoch || Math.floor(Date.now() / 1000));
 
     const targetSelect = $("enroll-target");
     if (targetSelect && Array.isArray(state.machinesData.available_targets) && state.machinesData.available_targets.length > 0) {
       const prevVal = targetSelect.value;
       targetSelect.textContent = "";
-      state.machinesData.available_targets.forEach((t) => {
-        const opt = document.createElement("option");
-        opt.value = t.id;
-        opt.textContent = t.label + (t.available ? "" : " (not bundled)");
-        opt.disabled = !t.available;
-        targetSelect.appendChild(opt);
+      const osGroups = [
+        { os: "windows", label: "Windows" },
+        { os: "linux", label: "Linux" },
+        { os: "macos", label: "macOS" },
+      ];
+      osGroups.forEach((grp) => {
+        const items = state.machinesData.available_targets.filter((t) => t.os === grp.os);
+        if (items.length === 0) return;
+        const optGroup = document.createElement("optgroup");
+        optGroup.label = grp.label;
+        items.forEach((t) => {
+          const opt = document.createElement("option");
+          opt.value = t.id;
+          const sz = t.embedded_compressed_bytes
+            ? " (" + (t.embedded_compressed_bytes / 1048576).toFixed(1) + " MB)"
+            : "";
+          opt.textContent =
+            t.label +
+            (t.available ? sz : " [not bundled — use multi-OS release or place in templates/]");
+          opt.disabled = !t.available;
+          optGroup.appendChild(opt);
+        });
+        targetSelect.appendChild(optGroup);
       });
-      if (prevVal && Array.from(targetSelect.options).some((o) => o.value === prevVal && !o.disabled)) {
+      const list = state.machinesData.available_targets;
+      if (prevVal && list.some((t) => t.id === prevVal && t.available)) {
         targetSelect.value = prevVal;
       } else {
-        const firstAvail = Array.from(targetSelect.options).find((o) => !o.disabled);
-        if (firstAvail) targetSelect.value = firstAvail.value;
+        const firstAvail =
+          list.find((t) => t.is_default && t.available) || list.find((t) => t.available);
+        if (firstAvail) targetSelect.value = firstAvail.id;
       }
     }
 
@@ -1502,6 +1661,16 @@
     keys.forEach((k) => {
       const live = byCert[k.cert_sha256];
       const machineId = live ? live.machine_id : k.device_name;
+      const isFleet = Boolean(k.is_enrollment_key);
+      const expEpoch = k.enrollment_expires_at != null ? Number(k.enrollment_expires_at) : null;
+      const isExpired = isFleet && !k.revoked && expEpoch !== null && serverNow >= expEpoch;
+      const enrolledCount = Number(k.enrolled_count || 0);
+      const maxEnrolls = k.max_enrollments != null ? Number(k.max_enrollments) : null;
+      const capReached = isFleet && maxEnrolls !== null && enrolledCount >= maxEnrolls;
+      const ageSecs = Math.max(0, serverNow - Number(k.created_at || serverNow));
+      const noExpiryActive = isFleet && !k.revoked && !isExpired && expEpoch === null;
+      const activeOver7d = isFleet && !k.revoked && !isExpired && ageSecs >= 7 * 86400;
+
       const card = el("div", { className: "agent-card" });
 
       const head = el("div", { className: "row-between" });
@@ -1511,64 +1680,138 @@
         titleWrap.appendChild(createOsBadge(live.os_family, live.arch));
       }
       titleWrap.appendChild(el("span", { className: "muted" }, k.label + " · Key " + k.id));
+      titleWrap.appendChild(el("span", { className: "badge info" }, groupNames[k.group_id] || k.group_id));
+
       if (k.revoked) {
         titleWrap.appendChild(el("span", { className: "badge sev-critical" }, "Revoked"));
+        if (isFleet) titleWrap.appendChild(el("span", { className: "badge" }, "Fleet Installer"));
+      } else if (isExpired) {
+        titleWrap.appendChild(el("span", { className: "badge sev-critical" }, "Expired"));
+        titleWrap.appendChild(el("span", { className: "badge" }, "Fleet Installer"));
+      } else if (isFleet) {
+        titleWrap.appendChild(el("span", { className: "badge purple" }, "Fleet Installer (Auto-Hostname)"));
       } else if (live && live.online) {
         titleWrap.appendChild(el("span", { className: "status-pill online" }, "Online"));
       } else {
         titleWrap.appendChild(el("span", { className: "status-pill offline" }, "Offline"));
       }
+
+      if (isFleet) {
+        const countText =
+          maxEnrolls !== null
+            ? enrolledCount + "/" + maxEnrolls + " enrolled" + (capReached ? " — Cap Reached" : "")
+            : enrolledCount + " enrolled";
+        titleWrap.appendChild(el("span", { className: capReached ? "badge warn" : "badge info" }, countText));
+        if (!k.revoked && !isExpired) {
+          if (expEpoch !== null) {
+            titleWrap.appendChild(el("span", { className: "badge" }, "Expires in " + formatRemainingDuration(expEpoch - serverNow)));
+          } else {
+            titleWrap.appendChild(el("span", { className: "badge warn" }, "No Expiry"));
+          }
+        }
+      }
+      if (k.enrolled_via_key_id) {
+        titleWrap.appendChild(el("span", { className: "badge purple" }, "Auto-Enrolled"));
+      }
+      if (k.auto_persist) {
+        titleWrap.appendChild(el("span", { className: "badge" }, "Auto-Persist"));
+      }
       head.appendChild(titleWrap);
 
       const right = el("div", { className: "inline-cluster" });
-      right.appendChild(el("span", { className: "badge" }, "v" + ((live && live.agent_version) || "—")));
-      right.appendChild(el("span", { className: "badge" }, "rev: " + ((live && live.active_revision_id) || "—")));
+      if (!isFleet) {
+        right.appendChild(el("span", { className: "badge" }, "v" + ((live && live.agent_version) || "—")));
+        right.appendChild(el("span", { className: "badge" }, "rev: " + ((live && live.active_revision_id) || "—")));
+      }
       right.appendChild(el("span", { className: "muted" }, "Seen: " + formatEpoch(live ? live.last_seen_epoch : k.last_seen_epoch)));
-      if (!k.revoked) {
-        const revBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, "Revoke Key");
-        revBtn.onclick = async () => {
+      if (state.parent && state.parent.role === "admin") {
+        if (!k.revoked) {
+          const revBtn = el("button", { type: "button", className: "btn btn-warn btn-sm" }, "Revoke Key");
+          revBtn.onclick = async () => {
+            try {
+              await apiFetch("/api/v1/machines/" + encodeURIComponent(k.id) + "/revoke", { method: "POST" });
+              showToast("Revoked key " + k.id);
+              await Promise.all([loadAgentsTab(), loadOverview(), loadAudit()]);
+            } catch (err) {
+              reportErr(err);
+            }
+          };
+          right.appendChild(revBtn);
+        }
+        const delBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, "Delete");
+        delBtn.onclick = async () => {
           try {
-            await apiFetch("/api/v1/machines/" + encodeURIComponent(k.id) + "/revoke", { method: "POST" });
-            showToast("Revoked key " + k.id);
+            await apiFetch("/api/v1/machines/" + encodeURIComponent(k.id), { method: "DELETE" });
+            showToast("Deleted key " + k.id);
             await Promise.all([loadAgentsTab(), loadOverview(), loadAudit()]);
           } catch (err) {
             reportErr(err);
           }
         };
-        right.appendChild(revBtn);
+        right.appendChild(delBtn);
       }
       head.appendChild(right);
       card.appendChild(head);
 
-      // Nested discovered accounts for this PC
-      const pcAccounts = state.accounts.filter((a) => a.machine_id === machineId);
-      if (pcAccounts.length === 0) {
-        card.appendChild(el("div", { className: "muted" }, "No local accounts reported by this agent yet."));
-      } else {
-        const wrap = el("div", { className: "table-wrap" });
-        const tbl = el("table");
-        const thead = el("thead");
-        const htr = el("tr");
-        ["Account", "OS User ID", "Status", "Action"].forEach((h) => htr.appendChild(el("th", null, h)));
-        thead.appendChild(htr);
-        tbl.appendChild(thead);
+      let metaLine = "Server: " + (k.server_addr || "—");
+      if (k.fallback_server_addr) metaLine += " | Fallback: " + k.fallback_server_addr;
+      if (k.last_hostname) metaLine += " | Host: " + k.last_hostname;
+      if (isFleet && expEpoch !== null) metaLine += " | Expires: " + formatEpoch(expEpoch);
+      card.appendChild(el("div", { className: "muted mono-inline" }, metaLine));
 
-        const tb = el("tbody");
-        pcAccounts.forEach((acct) => {
-          const tr = el("tr");
-          tr.appendChild(el("td", null, acct.username));
-          tr.appendChild(el("td", { className: "mono-inline" }, acct.os_user_id));
-          const tdS = el("td");
-          if (acct.status === "exempt_admin") tdS.appendChild(el("span", { className: "badge ok" }, "Exempt Admin"));
-          else if (acct.status === "bound") tdS.appendChild(el("span", { className: "badge info" }, "Bound -> " + acct.bound_profile_id));
-          else tdS.appendChild(el("span", { className: "badge warn" }, "Unassigned"));
-          tr.appendChild(tdS);
-          tr.appendChild(buildBindControlCell(acct));
-          tb.appendChild(tr);
-        });
-        tbl.appendChild(tb);
-        wrap.appendChild(tbl);
-        card.appendChild(wrap);
+      if (isFleet) {
+        if (noExpiryActive || activeOver7d) {
+          const why =
+            noExpiryActive && activeOver7d
+              ? "This fleet enrollment key has no expiration and has been active for over 7 days."
+              : noExpiryActive
+              ? "This fleet enrollment key has no expiration set."
+              : "This fleet enrollment key has been active for over 7 days.";
+          card.appendChild(
+            el(
+              "div",
+              { className: "fleet-warn-banner" },
+              "Security warning: " + why + " Revoke it once your rollout finishes. Revoking or expiring this enrollment key never disconnects already-enrolled computers."
+            )
+          );
+        } else if (!k.revoked && !isExpired) {
+          card.appendChild(
+            el("div", { className: "muted" }, "Revoking or letting this enrollment key expire stops new enrollments but never disconnects already-enrolled computers.")
+          );
+        }
+      }
+
+      if (!isFleet) {
+        // Nested discovered accounts for this PC
+        const pcAccounts = state.accounts.filter((a) => a.machine_id === machineId);
+        if (pcAccounts.length === 0) {
+          card.appendChild(el("div", { className: "muted" }, "No local accounts reported by this agent yet."));
+        } else {
+          const wrap = el("div", { className: "table-wrap" });
+          const tbl = el("table");
+          const thead = el("thead");
+          const htr = el("tr");
+          ["Account", "OS User ID", "Status", "Action"].forEach((h) => htr.appendChild(el("th", null, h)));
+          thead.appendChild(htr);
+          tbl.appendChild(thead);
+
+          const tb = el("tbody");
+          pcAccounts.forEach((acct) => {
+            const tr = el("tr");
+            tr.appendChild(el("td", null, acct.username));
+            tr.appendChild(el("td", { className: "mono-inline" }, acct.os_user_id));
+            const tdS = el("td");
+            if (acct.status === "exempt_admin") tdS.appendChild(el("span", { className: "badge ok" }, "Exempt Admin"));
+            else if (acct.status === "bound") tdS.appendChild(el("span", { className: "badge info" }, "Bound -> " + acct.bound_profile_id));
+            else tdS.appendChild(el("span", { className: "badge warn" }, "Unassigned"));
+            tr.appendChild(tdS);
+            tr.appendChild(buildBindControlCell(acct));
+            tb.appendChild(tr);
+          });
+          tbl.appendChild(tb);
+          wrap.appendChild(tbl);
+          card.appendChild(wrap);
+        }
       }
 
       container.appendChild(card);
@@ -2116,16 +2359,98 @@
       }
     });
 
+    // Create Key Group
+    const createGroupForm = $("create-group-form");
+    if (createGroupForm) {
+      createGroupForm.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        try {
+          const name = $("group-name-input").value.trim();
+          const description = $("group-desc-input").value.trim();
+          if (!name) return;
+          const res = await apiFetch("/api/v1/machines/groups", {
+            method: "POST",
+            body: JSON.stringify({ name, description }),
+          });
+          $("group-name-input").value = "";
+          $("group-desc-input").value = "";
+          showToast("Created Key Group " + res.group.name + " (" + res.group.id + ")");
+          await Promise.all([loadAgentsTab(), loadAudit()]);
+        } catch (err) {
+          reportErr(err);
+        }
+      });
+    }
+
+    // Fleet auto-hostname toggle & TTL warning
+    const useHostCb = $("enroll-use-hostname");
+    const ttlSel = $("enroll-ttl");
+    const updateFleetWarn = () => {
+      const warn = $("fleet-ttl-never-warn");
+      if (!warn || !ttlSel) return;
+      warn.classList.toggle("hidden", ttlSel.value !== "0");
+    };
+    if (ttlSel) ttlSel.addEventListener("change", updateFleetWarn);
+    if (useHostCb) {
+      useHostCb.addEventListener("change", () => {
+        const devInput = $("enroll-device");
+        const fleetBox = $("fleet-enroll-options");
+        const checked = Boolean(useHostCb.checked);
+        if (devInput) {
+          devInput.disabled = checked;
+          if (checked) {
+            devInput.dataset.prevValue = devInput.value;
+            devInput.value = "";
+            devInput.placeholder = "Auto-detected from each computer's hostname";
+          } else {
+            devInput.placeholder = "KIDS-DESKTOP-01";
+            if (devInput.dataset.prevValue) devInput.value = devInput.dataset.prevValue;
+          }
+        }
+        if (fleetBox) fleetBox.classList.toggle("hidden", !checked);
+        updateFleetWarn();
+      });
+    }
+
+    function collectEnrollPayload() {
+      const useHostname = Boolean($("enroll-use-hostname") && $("enroll-use-hostname").checked);
+      const deviceName = useHostname ? "" : $("enroll-device").value.trim();
+      const groupId = $("enroll-group") && $("enroll-group").value ? $("enroll-group").value : null;
+      const fallbackAddr = $("enroll-fallback-addr") ? $("enroll-fallback-addr").value.trim() : "";
+      const autoPersist = $("enroll-auto-persist") ? Boolean($("enroll-auto-persist").checked) : true;
+      if (!useHostname && !deviceName) {
+        throw new Error('Enter a Device Name or check "Use computer name".');
+      }
+      const payload = {
+        group_id: groupId || null,
+        device_name: deviceName,
+        use_hostname: useHostname,
+        label: $("enroll-label").value.trim(),
+        server_addr: $("enroll-addr").value.trim() || null,
+        fallback_server_addr: fallbackAddr || null,
+        target: ($("enroll-target") && $("enroll-target").value) || "windows-x64",
+        auto_persist: autoPersist,
+      };
+      if (useHostname) {
+        const rawTtl = ttlSel ? parseInt(ttlSel.value, 10) : 24;
+        payload.enrollment_ttl_hours = Number.isFinite(rawTtl) && rawTtl >= 0 ? rawTtl : 24;
+        const rawMax = $("enroll-max-enrollments") ? $("enroll-max-enrollments").value.trim() : "";
+        if (rawMax !== "") {
+          const parsedMax = parseInt(rawMax, 10);
+          if (!Number.isFinite(parsedMax) || parsedMax < 1 || parsedMax > 100000) {
+            throw new Error("Max Enrollments must be a whole number between 1 and 100000 (or blank for unlimited).");
+          }
+          payload.max_enrollments = parsedMax;
+        }
+      }
+      return payload;
+    }
+
     // Build & download server-signed single-file client executable
     $("enroll-form").addEventListener("submit", async (ev) => {
       ev.preventDefault();
       try {
-        const payload = {
-          device_name: $("enroll-device").value.trim(),
-          label: $("enroll-label").value.trim(),
-          server_addr: $("enroll-addr").value.trim() || null,
-          target: ($("enroll-target") && $("enroll-target").value) || "windows-x64",
-        };
+        const payload = collectEnrollPayload();
         const headers = {
           "Content-Type": "application/json",
           "X-Requested-With": "TetherGuard",
@@ -2147,7 +2472,9 @@
         }
         const blob = await resp.blob();
         const fallbackExt = String(payload.target || "").startsWith("windows") ? ".exe" : "";
-        const filename = resp.headers.get("X-TetherGuard-Filename") || ("guard-agent-" + payload.device_name + "-" + payload.target + fallbackExt);
+        const filename =
+          resp.headers.get("X-TetherGuard-Filename") ||
+          "guard-agent-" + (payload.use_hostname ? "fleet" : payload.device_name) + "-" + payload.target + fallbackExt;
         const keyId = resp.headers.get("X-TetherGuard-Key-Id") || "";
         const sha256 = resp.headers.get("X-TetherGuard-Sha256") || "";
         const url = URL.createObjectURL(blob);
@@ -2170,24 +2497,24 @@
       }
     });
 
-    // Optional portable .tethercfg profile minting
+    // Optional portable .tethercfg profile / QR minting
     const mintProfileBtn = $("btn-mint-profile");
     if (mintProfileBtn) {
       mintProfileBtn.addEventListener("click", async () => {
         try {
-          const deviceName = $("enroll-device").value.trim();
-          if (!deviceName) {
-            showToast("Enter a Device Name first");
-            return;
-          }
+          const payload = collectEnrollPayload();
           const res = await apiFetch("/api/v1/machines/enroll", {
             method: "POST",
-            body: JSON.stringify({
-              device_name: deviceName,
-              label: $("enroll-label").value.trim(),
-              server_addr: $("enroll-addr").value.trim() || null,
-            }),
+            body: JSON.stringify(payload),
           });
+          lastMintedProfile = res;
+          const titleEl = $("enroll-profile-title");
+          if (titleEl) {
+            titleEl.textContent =
+              "Signed Profile — " + res.key_record.device_name + " (" + res.key_record.id + ")";
+          }
+          const qrBox = $("enroll-qr-box");
+          if (qrBox) renderSvgSafe(qrBox, res.qr_svg || "");
           $("enroll-uri-out").value = res.profile_uri;
           $("enroll-result").classList.remove("hidden");
           showToast("Minted mTLS profile for " + res.key_record.device_name);
@@ -2195,6 +2522,22 @@
         } catch (err) {
           reportErr(err);
         }
+      });
+    }
+
+    const dlProfileBtn = $("btn-download-enroll");
+    if (dlProfileBtn) {
+      dlProfileBtn.addEventListener("click", () => {
+        if (!lastMintedProfile) return;
+        const blob = new Blob([lastMintedProfile.profile_json], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = lastMintedProfile.filename || "tetherguard-profile.tethercfg";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
       });
     }
 

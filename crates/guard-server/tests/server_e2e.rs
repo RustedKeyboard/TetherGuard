@@ -2790,6 +2790,8 @@ async fn phase_11d_multi_os_badges_same_uid_binding_and_os_arch_updates_e2e() {
                     machine_id: machine_id.to_string(),
                     agent_version: "0.2.0".to_string(),
                     active_revision_id: Some("rev-initial".to_string()),
+                    hostname: None,
+                    hardware_machine_id: None,
                 })
                 .unwrap(),
             )
@@ -5830,4 +5832,329 @@ async fn https_default_port_443_acme_alpn_redirect_hot_reload_and_sni_multiplexi
     server.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&agent_dir);
+}
+
+#[tokio::test]
+async fn server_builder_key_groups_dropin_templates_and_fleet_auto_enrollment() {
+    let dir = temp_test_dir("builder_parity");
+    // Drop a minimal fake template binary into `<data_dir>/templates/` so the test works
+    // regardless of whether `guard-agent` is pre-embedded in the test server build.
+    let templates_dir = dir.join("templates");
+    std::fs::create_dir_all(&templates_dir).expect("create templates dir");
+    let fake_template = b"MZ\x90\x00FAKE_GUARD_AGENT_DROPIN_TEMPLATE_0123456789";
+    std::fs::write(templates_dir.join("guard-agent-linux-arm64"), fake_template)
+        .expect("write drop-in template");
+
+    let cfg = test_server_config(&dir);
+    let server = start_server(cfg, dir.clone()).await.expect("start server");
+    let base = format!("http://{}", server.http_addr);
+    let tunnel_addr = server.tunnel_addr.to_string();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Setup primary parent admin.
+    let setup_resp = http
+        .post(format!("{}/api/v1/auth/setup", base))
+        .json(&json!({
+            "id": "admin",
+            "display_name": "Admin",
+            "password": "StrongPassword!123",
+            "enable_mfa": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(setup_resp.status(), StatusCode::OK);
+    let setup_json: Value = setup_resp.json().await.unwrap();
+    let token = setup_json["token"].as_str().unwrap().to_string();
+    let auth_hdr = format!("Bearer {}", token);
+
+    // 2. Verify GET /api/v1/machines exposes builder metadata and drop-in target availability.
+    let machines_json: Value = http
+        .get(format!("{}/api/v1/machines", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(machines_json["tls_enabled"], json!(false));
+    assert_eq!(machines_json["dedicated_tunnel_port"], json!(true));
+    assert!(machines_json["server_now_epoch"].as_u64().unwrap() > 0);
+    let linux_arm_target = machines_json["available_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "linux-arm64")
+        .expect("linux-arm64 target listed");
+    assert_eq!(linux_arm_target["available"], json!(true));
+
+    // 3. Create a custom Key Group and verify it appears in groups list.
+    let grp_resp = http
+        .post(format!("{}/api/v1/machines/groups", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "name": "Upstairs Kids",
+            "description": "Second floor desktops"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(grp_resp.status(), StatusCode::CREATED);
+    let custom_group_id = grp_resp.json::<Value>().await.unwrap()["group"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 4. Generate a signed client binary via drop-in template with all builder options.
+    let gen_resp = http
+        .post(format!("{}/api/v1/machines/generate-client", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "group_id": custom_group_id,
+            "device_name": "UPSTAIRS-PC-1",
+            "label": "Bedroom",
+            "server_addr": tunnel_addr,
+            "fallback_server_addr": "127.0.0.1:443",
+            "target": "linux-arm64",
+            "auto_persist": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gen_resp.status(), StatusCode::OK);
+    let gen_key_id = gen_resp
+        .headers()
+        .get("x-tetherguard-key-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        gen_resp
+            .headers()
+            .get("x-tetherguard-group-id")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        custom_group_id
+    );
+    let exe_bytes = gen_resp.bytes().await.unwrap();
+    let stamped = tether_core::extract_and_verify_config(&exe_bytes)
+        .expect("verify stamped binary trailer");
+    assert_eq!(stamped.group_id, custom_group_id);
+    assert_eq!(stamped.client_key_id, gen_key_id);
+    assert_eq!(stamped.device_name, "UPSTAIRS-PC-1");
+    assert_eq!(stamped.label, "Bedroom");
+    assert_eq!(stamped.server_addr, tunnel_addr);
+    assert_eq!(
+        stamped.fallback_server_addr.as_deref(),
+        Some("127.0.0.1:443")
+    );
+    assert!(!stamped.auto_persist);
+    assert!(!stamped.use_hostname);
+
+    // 5. Mint a reusable fleet enrollment profile (`use_hostname: true`, `max_enrollments: 2`).
+    let fleet_resp = http
+        .post(format!("{}/api/v1/machines/enroll", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "group_id": custom_group_id,
+            "device_name": "",
+            "use_hostname": true,
+            "enrollment_ttl_hours": 24,
+            "max_enrollments": 2,
+            "label": "rollout",
+            "server_addr": tunnel_addr,
+            "fallback_server_addr": "127.0.0.1:443",
+            "auto_persist": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fleet_resp.status(), StatusCode::OK);
+    let fleet_json: Value = fleet_resp.json().await.unwrap();
+    let fleet_key_id = fleet_json["key_record"]["id"].as_str().unwrap().to_string();
+    assert_eq!(fleet_json["key_record"]["is_enrollment_key"], json!(true));
+    assert_eq!(fleet_json["key_record"]["max_enrollments"], json!(2));
+    assert!(fleet_json["key_record"]["enrollment_expires_at"].as_u64().is_some());
+    assert!(fleet_json["qr_svg"].as_str().unwrap().contains("<svg"));
+    assert!(fleet_json["filename"]
+        .as_str()
+        .unwrap()
+        .starts_with("tetherguard-profile-fleet-"));
+    let fleet_profile_str = fleet_json["profile_json"].as_str().unwrap();
+    let fleet_stamped =
+        tether_core::verify_profile_input(fleet_profile_str).expect("verify fleet profile");
+    assert!(fleet_stamped.use_hostname);
+    assert!(fleet_stamped.auto_persist);
+    assert_eq!(
+        fleet_stamped.fallback_server_addr.as_deref(),
+        Some("127.0.0.1:443")
+    );
+
+    // Helper closure to perform one fleet Hello handshake and return the server command.
+    let fleet_hello = |hostname: &str, uid: &str| {
+        let fs = fleet_stamped.clone();
+        let addr = tunnel_addr.clone();
+        let h = hostname.to_string();
+        let u = uid.to_string();
+        async move {
+            let tls_cfg = tether_core::build_tls_client_config_for_stamped(&fs).unwrap();
+            let mut framed = tether_core::tunnel::connect_mtls(
+                &addr,
+                &fs.server_sni,
+                tls_cfg,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("connect fleet mTLS");
+            framed
+                .send_frame(
+                    &tether_core::WireFrame::control(&guard_policy::GuardAgentEvent::Hello {
+                        machine_id: h.clone(),
+                        agent_version: "1.1.0".to_string(),
+                        active_revision_id: None,
+                        hostname: Some(h),
+                        hardware_machine_id: Some(u),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let frame = framed
+                .recv_frame()
+                .await
+                .expect("recv frame")
+                .expect("expected command frame");
+            frame
+                .parse_control::<guard_policy::GuardServerCommand>()
+                .expect("parse command")
+        }
+    };
+
+    // 6. Connect PC-1 and PC-2 -> both auto-enroll with unique dedicated certificates.
+    let (pc1_id, pc1_cert, pc1_key) = match fleet_hello("KID-PC-ONE", "1111111111111111").await {
+        guard_policy::GuardServerCommand::EnrollIdentity {
+            client_key_id,
+            device_name,
+            client_cert_pem,
+            client_key_pem,
+        } => {
+            assert_eq!(device_name, "KID-PC-ONE");
+            (client_key_id, client_cert_pem, client_key_pem)
+        }
+        other => panic!("expected EnrollIdentity for PC-1, got {:?}", other),
+    };
+    let (pc2_id, pc2_cert, pc2_key) = match fleet_hello("KID-PC-TWO", "2222222222222222").await {
+        guard_policy::GuardServerCommand::EnrollIdentity {
+            client_key_id,
+            device_name,
+            client_cert_pem,
+            client_key_pem,
+        } => {
+            assert_eq!(device_name, "KID-PC-TWO");
+            (client_key_id, client_cert_pem, client_key_pem)
+        }
+        other => panic!("expected EnrollIdentity for PC-2, got {:?}", other),
+    };
+    assert_ne!(pc1_id, pc2_id);
+
+    // 7. PC-3 exceeds max_enrollments=2 -> receives Revoked.
+    match fleet_hello("KID-PC-THREE", "3333333333333333").await {
+        guard_policy::GuardServerCommand::Revoked { reason } => {
+            assert!(
+                reason.to_lowercase().contains("limit") || reason.to_lowercase().contains("maximum"),
+                "unexpected revocation reason: {}",
+                reason
+            );
+        }
+        other => panic!("expected Revoked for PC-3 (cap reached), got {:?}", other),
+    }
+
+    // 8. Revoke the fleet key -> PC-1 and PC-2 MUST remain authorized & connect cleanly.
+    let rev_fleet = http
+        .post(format!("{}/api/v1/machines/{}/revoke", base, fleet_key_id))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev_fleet.status(), StatusCode::OK);
+
+    let connect_enrolled = |mid: &str, cert: &str, key: &str| {
+        let ca = fleet_stamped.ca_cert_pem.clone();
+        let sni = fleet_stamped.server_sni.clone();
+        let addr = tunnel_addr.clone();
+        let mid = mid.to_string();
+        let cert = cert.to_string();
+        let key = key.to_string();
+        async move {
+            let tls_cfg = tether_core::build_tls_client_config(&ca, &cert, &key).unwrap();
+            let mut framed = tether_core::tunnel::connect_mtls(
+                &addr,
+                &sni,
+                tls_cfg,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("enrolled connect");
+            framed
+                .send_frame(
+                    &tether_core::WireFrame::control(&guard_policy::GuardAgentEvent::Hello {
+                        machine_id: mid,
+                        agent_version: "1.1.0".to_string(),
+                        active_revision_id: None,
+                        hostname: None,
+                        hardware_machine_id: None,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            framed
+        }
+    };
+
+    let _conn_pc1 = connect_enrolled("KID-PC-ONE", &pc1_cert, &pc1_key).await;
+    let _conn_pc2 = connect_enrolled("KID-PC-TWO", &pc2_cert, &pc2_key).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let online = server.state.agents.online_machine_ids().await;
+    assert!(online.iter().any(|m| m == "KID-PC-ONE"));
+    assert!(online.iter().any(|m| m == "KID-PC-TWO"));
+
+    // 9. Delete PC-1 key via DELETE /api/v1/machines/{key_id} -> disconnects PC-1 and removes key.
+    let del_pc1 = http
+        .delete(format!("{}/api/v1/machines/{}", base, pc1_id))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_pc1.status(), StatusCode::OK);
+    let del_json: Value = del_pc1.json().await.unwrap();
+    assert!(del_json["disconnected_machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m == "KID-PC-ONE"));
+
+    // 10. Delete the custom Key Group -> disconnects remaining PC-2 session cleanly.
+    let del_grp = http
+        .delete(format!("{}/api/v1/machines/groups/{}", base, custom_group_id))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_grp.status(), StatusCode::OK);
+    let del_grp_json: Value = del_grp.json().await.unwrap();
+    assert!(del_grp_json["disconnected_machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m == "KID-PC-TWO"));
+    assert!(del_grp_json["removed_client_keys"].as_u64().unwrap() >= 2);
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

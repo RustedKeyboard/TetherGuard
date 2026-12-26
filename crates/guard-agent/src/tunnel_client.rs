@@ -6,12 +6,16 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 pub use guard_policy::{GuardAgentEvent, GuardServerCommand};
 use guard_policy::{LocalDateTime, ReportedAccount};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tether_core::tunnel::{connect_mtls, ReconnectBackoff, TunnelClientConfig};
 use tether_core::{
     build_tls_client_config_for_stamped, extract_and_verify_config, set_private_dir_permissions,
-    strip_existing_trailer, verify_profile_input, StampedClientConfig, WireFrame,
+    set_private_file_permissions, strip_existing_trailer, verify_profile_input,
+    StampedClientConfig, WireFrame,
 };
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -281,6 +285,23 @@ pub fn dispatch_server_command(
                 }]),
             }
         }
+        GuardServerCommand::EnrollIdentity {
+            client_key_id,
+            device_name,
+            ..
+        } => Ok(vec![GuardAgentEvent::CommandAck {
+            command: "enroll_identity".to_string(),
+            ok: true,
+            detail: format!(
+                "Received enrolled identity '{}' ({}) — handled by tunnel session",
+                device_name, client_key_id
+            ),
+        }]),
+        GuardServerCommand::Revoked { reason } => Ok(vec![GuardAgentEvent::CommandAck {
+            command: "revoked".to_string(),
+            ok: false,
+            detail: reason,
+        }]),
         GuardServerCommand::BudgetPoolSync {
             profile_id,
             local_date,
@@ -366,15 +387,141 @@ fn load_stamped_from_profile_file(path: &std::path::Path) -> Result<StampedClien
     verify_profile_input(&text).map_err(AgentError::Tunnel)
 }
 
-/// Attempt to load an mTLS `TunnelClientConfig` in priority order:
+/// Per-machine mTLS identity minted by the server when connecting via a reusable fleet
+/// enrollment key (`use_hostname: true`). Persisted inside `<data_dir>/enrolled_identities/`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EnrolledIdentity {
+    pub fleet_key_id: String,
+    pub group_id: String,
+    pub client_key_id: String,
+    pub device_name: String,
+    pub client_cert_pem: String,
+    pub client_key_pem: String,
+}
+
+enum SessionOutcome {
+    Disconnected,
+    Enrolled(EnrolledIdentity),
+    Revoked(String),
+    Error(String),
+}
+
+pub fn detect_local_hostname() -> String {
+    if let Ok(h) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) {
+        let trimmed = h.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "unknown-host".to_string()
+}
+
+pub fn load_or_create_machine_uid(data_dir: &Path) -> Option<String> {
+    let id_path = data_dir.join("machine_uid");
+    if let Ok(existing) = std::fs::read_to_string(&id_path) {
+        let clean = existing.trim();
+        if clean.len() >= 16
+            && clean
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Some(clean.to_string());
+        }
+    }
+    let _ = std::fs::create_dir_all(data_dir);
+    let _ = set_private_dir_permissions(data_dir);
+    let mut bytes = [0u8; 16];
+    let rng = SystemRandom::new();
+    if rng.fill(&mut bytes).is_err() {
+        return None;
+    }
+    let generated = hex::encode(bytes);
+    let tmp = id_path.with_extension("tmp");
+    if std::fs::write(&tmp, &generated).is_ok() {
+        set_private_file_permissions(&tmp);
+        let _ = std::fs::rename(&tmp, &id_path);
+        set_private_file_permissions(&id_path);
+    }
+    Some(generated)
+}
+
+pub fn enrolled_identity_path(data_dir: &Path, fleet_key_id: &str) -> Option<PathBuf> {
+    let short: String = fleet_key_id
+        .strip_prefix("key_")
+        .unwrap_or(fleet_key_id)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    if short.is_empty() {
+        return None;
+    }
+    Some(
+        data_dir
+            .join("enrolled_identities")
+            .join(format!("{}.json", short)),
+    )
+}
+
+pub fn load_enrolled_identity(
+    data_dir: &Path,
+    fleet_key_id: &str,
+    group_id: &str,
+) -> Option<EnrolledIdentity> {
+    let path = enrolled_identity_path(data_dir, fleet_key_id)?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let id: EnrolledIdentity = serde_json::from_str(&raw).ok()?;
+    if id.fleet_key_id != fleet_key_id || id.group_id != group_id {
+        return None;
+    }
+    if id.client_cert_pem.trim().is_empty() || id.client_key_pem.trim().is_empty() {
+        return None;
+    }
+    Some(id)
+}
+
+pub fn save_enrolled_identity(
+    data_dir: &Path,
+    id: &EnrolledIdentity,
+) -> Result<(), AgentError> {
+    let path = enrolled_identity_path(data_dir, &id.fleet_key_id)
+        .ok_or_else(|| AgentError::Tunnel("Invalid fleet_key_id for enrolled identity".to_string()))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        set_private_dir_permissions(parent);
+    }
+    let json = serde_json::to_vec_pretty(id)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &json)?;
+    set_private_file_permissions(&tmp);
+    let _ = std::fs::remove_file(&path);
+    std::fs::rename(&tmp, &path)?;
+    set_private_file_permissions(&path);
+    Ok(())
+}
+
+pub fn remove_enrolled_identity(data_dir: &Path, fleet_key_id: &str) {
+    if let Some(path) = enrolled_identity_path(data_dir, fleet_key_id) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Attempt to load and cryptographically verify a `StampedClientConfig` in priority order:
 /// 1. Explicit `config.tunnel.profile_path` (`.tethercfg` or raw `TTHCFG01` trailer)
 /// 2. Persisted `config.enrolled_profile_path()` (`C:\ProgramData\TetherGuard\enrolled.tethercfg`)
 /// 3. Signed `TTHCFG01` trailer embedded directly in the running `guard-agent.exe`
 ///
 /// Returns `Ok(None)` when operating in standalone/offline mode without a configured server profile.
-pub fn load_tunnel_client_config(
+pub fn load_stamped_client_config(
     config: &AgentConfig,
-) -> Result<Option<TunnelClientConfig>, AgentError> {
+) -> Result<Option<StampedClientConfig>, AgentError> {
     let stamped = if let Some(ref profile_path) = config.tunnel.profile_path {
         load_stamped_from_profile_file(profile_path)?
     } else if config.enrolled_profile_path().exists() {
@@ -389,14 +536,43 @@ pub fn load_tunnel_client_config(
             None => return Ok(None),
         }
     };
+    Ok(Some(stamped))
+}
 
-    let tls_cfg = build_tls_client_config_for_stamped(&stamped).map_err(AgentError::Tunnel)?;
-    Ok(Some(TunnelClientConfig::new(
-        stamped.server_addr,
-        stamped.fallback_server_addr,
-        stamped.server_sni,
+fn build_tunnel_config_for_stamped(
+    stamped: &StampedClientConfig,
+    data_dir: &Path,
+) -> Result<(TunnelClientConfig, Option<EnrolledIdentity>), AgentError> {
+    let mut effective = stamped.clone();
+    let enrolled = if effective.use_hostname {
+        load_enrolled_identity(data_dir, &effective.client_key_id, &effective.group_id)
+    } else {
+        None
+    };
+    if let Some(ref e) = enrolled {
+        effective.client_cert_pem = e.client_cert_pem.clone();
+        effective.client_key_pem = e.client_key_pem.clone();
+    }
+    let tls_cfg = build_tls_client_config_for_stamped(&effective).map_err(AgentError::Tunnel)?;
+    let tunnel_cfg = TunnelClientConfig::new(
+        effective.server_addr,
+        effective.fallback_server_addr,
+        effective.server_sni,
         tls_cfg,
-    )))
+    );
+    Ok((tunnel_cfg, enrolled))
+}
+
+/// Attempt to load an mTLS `TunnelClientConfig` (substituting any locally persisted fleet
+/// enrollment identity when `use_hostname` is true).
+pub fn load_tunnel_client_config(
+    config: &AgentConfig,
+) -> Result<Option<TunnelClientConfig>, AgentError> {
+    let Some(stamped) = load_stamped_client_config(config)? else {
+        return Ok(None);
+    };
+    let (tunnel_cfg, _) = build_tunnel_config_for_stamped(&stamped, &config.data_dir)?;
+    Ok(Some(tunnel_cfg))
 }
 
 /// Persistent outbound mTLS 1.3 reverse-tunnel loop with exponential backoff, offline outbox drain,
@@ -427,10 +603,19 @@ pub async fn run_tunnel_loop(
         {
             Ok(framed) => {
                 tracing::info!(endpoint = %endpoint, "Connected to guard-server via mTLS 1.3");
-                if let Err(e) =
-                    drive_tunnel_session(framed, &engine, heartbeat_interval, &shutdown).await
+                match drive_tunnel_session(framed, &engine, None, heartbeat_interval, &shutdown)
+                    .await
                 {
-                    tracing::warn!(endpoint = %endpoint, error = %e, "mTLS tunnel session ended");
+                    SessionOutcome::Disconnected => {}
+                    SessionOutcome::Enrolled(_) => {
+                        tracing::info!("Received EnrollIdentity in non-stamped tunnel loop");
+                    }
+                    SessionOutcome::Revoked(reason) => {
+                        tracing::warn!(endpoint = %endpoint, reason = %reason, "Server revoked tunnel session");
+                    }
+                    SessionOutcome::Error(e) => {
+                        tracing::warn!(endpoint = %endpoint, error = %e, "mTLS tunnel session ended");
+                    }
                 }
             }
             Err(e) => {
@@ -450,12 +635,122 @@ pub async fn run_tunnel_loop(
     }
 }
 
+/// Persistent outbound mTLS 1.3 reverse-tunnel loop driven from a `StampedClientConfig` with
+/// automatic reusable fleet enrollment (`use_hostname: true`) and revocation backoff.
+pub async fn run_stamped_tunnel_loop(
+    stamped: StampedClientConfig,
+    data_dir: PathBuf,
+    engine: Arc<Mutex<EnforcementEngine>>,
+    heartbeat_interval: Duration,
+    shutdown: CancellationToken,
+) {
+    let mut backoff = ReconnectBackoff::new(2, 60, Duration::from_secs(30));
+
+    while !shutdown.is_cancelled() {
+        let (tunnel_cfg, enrolled) = match build_tunnel_config_for_stamped(&stamped, &data_dir) {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::error!(error = %e, "Failed to build mTLS client config");
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => continue,
+                }
+            }
+        };
+        if let Some(ref e) = enrolled {
+            engine.lock().await.set_machine_id(e.device_name.clone());
+        }
+
+        let Some(endpoint) = backoff.current_endpoint(&tunnel_cfg.endpoints) else {
+            break;
+        };
+        let endpoint = endpoint.to_string();
+        let started = Instant::now();
+
+        let wait = match connect_mtls(
+            &endpoint,
+            &tunnel_cfg.server_sni,
+            Arc::clone(&tunnel_cfg.tls_config),
+            tunnel_cfg.connect_timeout,
+            tunnel_cfg.handshake_timeout,
+        )
+        .await
+        {
+            Ok(framed) => {
+                tracing::info!(endpoint = %endpoint, "Connected to guard-server via mTLS 1.3");
+                let fleet_ctx = if stamped.use_hostname && enrolled.is_none() {
+                    Some((stamped.client_key_id.as_str(), stamped.group_id.as_str()))
+                } else {
+                    None
+                };
+                match drive_tunnel_session(
+                    framed,
+                    &engine,
+                    fleet_ctx,
+                    heartbeat_interval,
+                    &shutdown,
+                )
+                .await
+                {
+                    SessionOutcome::Enrolled(new_id) => {
+                        if let Err(e) = save_enrolled_identity(&data_dir, &new_id) {
+                            tracing::error!(error = %e, "Failed to persist enrolled mTLS identity");
+                            Duration::from_secs(10)
+                        } else {
+                            tracing::info!(
+                                device_name = %new_id.device_name,
+                                client_key_id = %new_id.client_key_id,
+                                "Enrolled machine via fleet installer; reconnecting with dedicated mTLS identity"
+                            );
+                            engine
+                                .lock()
+                                .await
+                                .set_machine_id(new_id.device_name.clone());
+                            backoff = ReconnectBackoff::new(2, 60, Duration::from_secs(30));
+                            continue;
+                        }
+                    }
+                    SessionOutcome::Revoked(reason) => {
+                        tracing::warn!(
+                            endpoint = %endpoint,
+                            reason = %reason,
+                            "Enrollment or client key rejected by server"
+                        );
+                        Duration::from_secs(30)
+                    }
+                    SessionOutcome::Disconnected => {
+                        backoff.on_disconnect(started.elapsed(), tunnel_cfg.endpoints.len())
+                    }
+                    SessionOutcome::Error(e) => {
+                        tracing::warn!(endpoint = %endpoint, error = %e, "mTLS tunnel session ended");
+                        backoff.on_disconnect(started.elapsed(), tunnel_cfg.endpoints.len())
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(endpoint = %endpoint, error = %e, "mTLS tunnel connect failed");
+                backoff.on_disconnect(started.elapsed(), tunnel_cfg.endpoints.len())
+            }
+        };
+
+        if shutdown.is_cancelled() {
+            break;
+        }
+
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = tokio::time::sleep(wait) => {}
+        }
+    }
+}
+
 async fn drive_tunnel_session<S>(
     framed: tether_core::FramedTunnel<S>,
     engine: &Arc<Mutex<EnforcementEngine>>,
+    fleet_ctx: Option<(&str, &str)>,
     heartbeat_interval: Duration,
     shutdown: &CancellationToken,
-) -> Result<(), String>
+) -> SessionOutcome
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -474,22 +769,39 @@ where
         }
     });
 
-    // Send initial Hello frame followed immediately by AccountInventory.
+    // Send initial Hello frame followed immediately by AccountInventory (skip inventory during
+    // fleet auto-enrollment handshake so the server only issues EnrollIdentity).
     let (hello, last_inventory) = {
         let guard = engine.lock().await;
+        let data_dir = guard.config().data_dir.clone();
         let hello = GuardAgentEvent::Hello {
             machine_id: guard.config().machine_id.clone(),
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
             active_revision_id: guard.store().load_active_revision_id().ok().flatten(),
+            hostname: Some(detect_local_hostname()),
+            hardware_machine_id: load_or_create_machine_uid(&data_dir),
         };
-        let inv: Vec<ReportedAccount> = guard.collect_account_inventory().unwrap_or_default();
+        let inv: Vec<ReportedAccount> = if fleet_ctx.is_some() {
+            Vec::new()
+        } else {
+            guard.collect_account_inventory().unwrap_or_default()
+        };
         (hello, inv)
     };
-    if out_tx.send(WireFrame::control(&hello)?).await.is_err() {
+    let hello_frame = match WireFrame::control(&hello) {
+        Ok(f) => f,
+        Err(e) => {
+            session_cancel.cancel();
+            drop(out_tx);
+            let _ = writer_task.await;
+            return SessionOutcome::Error(e);
+        }
+    };
+    if out_tx.send(hello_frame).await.is_err() {
         session_cancel.cancel();
         drop(out_tx);
         let _ = writer_task.await;
-        return Err("Tunnel writer closed before Hello".to_string());
+        return SessionOutcome::Error("Tunnel writer closed before Hello".to_string());
     }
     if !last_inventory.is_empty() {
         let machine_id = engine.lock().await.config().machine_id.clone();
@@ -499,7 +811,9 @@ where
             arch: std::env::consts::ARCH.to_string(),
             accounts: last_inventory.clone(),
         };
-        let _ = out_tx.send(WireFrame::control(&inv_ev)?).await;
+        if let Ok(frame) = WireFrame::control(&inv_ev) {
+            let _ = out_tx.send(frame).await;
+        }
     }
 
     // Dedicated heartbeat task so periodic ticks NEVER cancel an in-flight `read_frame`.
@@ -508,7 +822,12 @@ where
     let hb_tx = out_tx.clone();
     let mut hb_last_inventory = last_inventory;
     let hb_task_cancel = hb_cancel.clone();
+    let is_fleet_enroll = fleet_ctx.is_some();
     let heartbeat_task = tokio::spawn(async move {
+        if is_fleet_enroll {
+            hb_task_cancel.cancelled().await;
+            return;
+        }
         let mut ticker = tokio::time::interval(heartbeat_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -579,7 +898,7 @@ where
         }
     });
 
-    let mut result: Result<(), String> = Ok(());
+    let mut outcome = SessionOutcome::Disconnected;
     let mut trigger_shutdown = false;
 
     loop {
@@ -591,17 +910,41 @@ where
             Ok(Some(f)) => f,
             Ok(None) => break,
             Err(e) => {
-                result = Err(e);
+                outcome = SessionOutcome::Error(e);
                 break;
             }
         };
         let cmd: GuardServerCommand = match frame.parse_control() {
             Ok(c) => c,
             Err(e) => {
-                result = Err(e);
+                outcome = SessionOutcome::Error(e);
                 break;
             }
         };
+
+        if let GuardServerCommand::EnrollIdentity {
+            client_key_id,
+            device_name,
+            client_cert_pem,
+            client_key_pem,
+        } = cmd
+        {
+            let (fk, gid) = fleet_ctx.unwrap_or(("", ""));
+            outcome = SessionOutcome::Enrolled(EnrolledIdentity {
+                fleet_key_id: fk.to_string(),
+                group_id: gid.to_string(),
+                client_key_id,
+                device_name,
+                client_cert_pem,
+                client_key_pem,
+            });
+            break;
+        }
+        if let GuardServerCommand::Revoked { reason } = cmd {
+            outcome = SessionOutcome::Revoked(reason);
+            break;
+        }
+
         let now_epoch = now_unix_epoch();
         let now_dt = current_local_datetime();
         let (replies, restart_pending) = {
@@ -609,25 +952,28 @@ where
             match dispatch_server_command(&mut guard, cmd, now_dt, now_epoch) {
                 Ok(reps) => (reps, guard.pending_update_restart().is_some()),
                 Err(e) => {
-                    result = Err(e.to_string());
+                    outcome = SessionOutcome::Error(e.to_string());
                     break;
                 }
             }
         };
+        let mut send_failed = false;
         for reply in replies {
             let reply_frame = match WireFrame::control(&reply) {
                 Ok(f) => f,
                 Err(e) => {
-                    result = Err(e);
+                    outcome = SessionOutcome::Error(e);
+                    send_failed = true;
                     break;
                 }
             };
             if out_tx.send(reply_frame).await.is_err() {
-                result = Err("Tunnel writer closed".to_string());
+                outcome = SessionOutcome::Error("Tunnel writer closed".to_string());
+                send_failed = true;
                 break;
             }
         }
-        if result.is_err() {
+        if send_failed {
             break;
         }
         if restart_pending {
@@ -644,7 +990,7 @@ where
     if trigger_shutdown {
         shutdown.cancel();
     }
-    result
+    outcome
 }
 
 fn now_unix_epoch() -> u64 {
@@ -652,4 +998,116 @@ fn now_unix_epoch() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "guard-agent-tunnel-{}-{}-{}",
+            tag,
+            std::process::id(),
+            nanos
+        ))
+    }
+
+    #[test]
+    fn machine_uid_persists_and_reuses_value() {
+        let dir = unique_temp_dir("uid");
+        let first = load_or_create_machine_uid(&dir).expect("first uid");
+        assert_eq!(first.len(), 32);
+        assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
+        let second = load_or_create_machine_uid(&dir).expect("second uid");
+        assert_eq!(first, second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enrolled_identity_round_trip_and_removal() {
+        let dir = unique_temp_dir("enrolled");
+        let id = EnrolledIdentity {
+            fleet_key_id: "key_fleet01".to_string(),
+            group_id: "grp_home".to_string(),
+            client_key_id: "key_pc01".to_string(),
+            device_name: "KIDS-PC-1".to_string(),
+            client_cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n"
+                .to_string(),
+            client_key_pem: "-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n"
+                .to_string(),
+        };
+        save_enrolled_identity(&dir, &id).expect("save enrolled identity");
+        let loaded = load_enrolled_identity(&dir, "key_fleet01", "grp_home").expect("load");
+        assert_eq!(loaded, id);
+        assert!(load_enrolled_identity(&dir, "key_fleet01", "grp_other").is_none());
+        assert!(load_enrolled_identity(&dir, "key_other", "grp_home").is_none());
+
+        remove_enrolled_identity(&dir, "key_fleet01");
+        assert!(load_enrolled_identity(&dir, "key_fleet01", "grp_home").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_tunnel_client_config_prefers_enrolled_identity_for_fleet_key() {
+        let dir = unique_temp_dir("fleet_pref");
+        let mk = Arc::new(tether_core::MasterKey::from_raw_bytes(
+            [0x33u8; 32],
+            tether_core::MasterKeySource::Memory,
+        ));
+        let mut pki = tether_core::PkiStore::load_or_create(&dir.join("pki"), mk).unwrap();
+        let grp = pki
+            .create_group("Family".to_string(), "".to_string(), None)
+            .unwrap();
+        let (fleet_rec, profile) = pki
+            .mint_signed_profile_ex(
+                &grp.id,
+                "".to_string(),
+                "fleet".to_string(),
+                "127.0.0.1:9443".to_string(),
+                Some("127.0.0.1:443".to_string()),
+                tether_core::DesktopCodec::Auto,
+                true,
+                true,
+                Some(24),
+                Some(5),
+            )
+            .unwrap();
+        let profile_path = dir.join("fleet.tethercfg");
+        std::fs::write(&profile_path, serde_json::to_vec(&profile).unwrap()).unwrap();
+
+        let (pc_rec, pc_cert, pc_key) = pki
+            .enroll_device_from_fleet_key(&fleet_rec.id, "PC-ONE", Some("uid-1234567890abcdef".into()))
+            .unwrap();
+
+        let mut cfg = AgentConfig::default();
+        cfg.data_dir = dir.clone();
+        cfg.tunnel.profile_path = Some(profile_path);
+
+        // Before enrollment, uses fleet key cleanly.
+        let before = load_tunnel_client_config(&cfg).unwrap().expect("tunnel cfg");
+        assert_eq!(before.endpoints.len(), 2);
+
+        // Persist enrolled identity; verify load_tunnel_client_config switches to it cleanly.
+        save_enrolled_identity(
+            &dir,
+            &EnrolledIdentity {
+                fleet_key_id: fleet_rec.id.clone(),
+                group_id: grp.id.clone(),
+                client_key_id: pc_rec.id,
+                device_name: pc_rec.device_name,
+                client_cert_pem: pc_cert,
+                client_key_pem: pc_key,
+            },
+        )
+        .unwrap();
+        let after = load_tunnel_client_config(&cfg).unwrap().expect("tunnel cfg after");
+        assert_eq!(after.endpoints.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

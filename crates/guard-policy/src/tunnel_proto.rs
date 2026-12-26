@@ -350,6 +350,19 @@ pub enum GuardServerCommand {
         #[serde(default)]
         pooled_app_used_seconds: BTreeMap<String, u64>,
     },
+    /// Delivered over mTLS when an agent connects using a reusable fleet enrollment key
+    /// (`use_hostname: true`), assigning it a unique per-machine Ed25519 client certificate.
+    EnrollIdentity {
+        client_key_id: String,
+        device_name: String,
+        client_cert_pem: String,
+        client_key_pem: String,
+    },
+    /// Sent before closing the tunnel when a fleet enrollment key is expired, revoked,
+    /// or has reached its maximum enrollment cap.
+    Revoked {
+        reason: String,
+    },
 }
 
 /// Live per-kid session telemetry reported by `guard-agent` inside `GuardAgentEvent::Heartbeat`.
@@ -383,6 +396,10 @@ pub enum GuardAgentEvent {
         machine_id: String,
         agent_version: String,
         active_revision_id: Option<String>,
+        #[serde(default)]
+        hostname: Option<String>,
+        #[serde(default)]
+        hardware_machine_id: Option<String>,
     },
     AccountInventory {
         machine_id: String,

@@ -272,3 +272,59 @@ th { color: var(--muted); font-weight: 600; }
   .nav-list { flex-direction: row; flex-wrap: wrap; }
   .main-content { padding: 1rem; }
 }
+
+.builder-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 0.8rem;
+  align-items: start;
+}
+.fleet-options-box {
+  background: var(--surface-3);
+  border: 1px solid var(--primary);
+  border-radius: 9px;
+  padding: 0.85rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+.fleet-warn-banner {
+  padding: 0.55rem 0.8rem;
+  background: rgba(146, 64, 14, 0.28);
+  border: 1px solid #d97706;
+  border-radius: 7px;
+  color: #fde68a;
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+.addr-quick-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  align-items: center;
+  margin-top: 0.2rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.addr-chip {
+  background: var(--surface-2);
+  color: var(--primary);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.16rem 0.5rem;
+  font-size: 0.76rem;
+  cursor: pointer;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.addr-chip:hover { border-color: var(--primary); }
+.group-card {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 0.85rem 1rem;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.85rem;
+  flex-wrap: wrap;
+}

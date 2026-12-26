@@ -14,7 +14,7 @@ use crate::error::ServerError;
 use crate::event_bus::ServerEvent;
 use crate::state::AppState;
 use crate::storage::{EncryptedBackupBundle, ParentRecord};
-use crate::templates::{available_targets, load_agent_template};
+use crate::templates::{available_targets, host_default_target_id, load_agent_template};
 use crate::tunnel_server::{
     broadcast_offline_totp_secret, broadcast_policy_update, broadcast_rules_update,
     credit_and_sync_pool_bonus, current_local_date_str, issue_and_push_allow_installs_token,
@@ -106,9 +106,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/updates/{version}/push", post(post_push_update))
         .route("/api/v1/updates/{version}/binary", get(get_update_binary))
         .route("/api/v1/machines", get(get_machines))
+        .route(
+            "/api/v1/machines/groups",
+            post(post_create_machine_group),
+        )
+        .route(
+            "/api/v1/machines/groups/{group_id}",
+            delete(delete_machine_group),
+        )
         .route("/api/v1/machines/targets", get(get_machine_targets))
         .route("/api/v1/machines/generate-client", post(post_generate_client))
         .route("/api/v1/machines/enroll", post(post_enroll_machine))
+        .route("/api/v1/machines/{key_id}", delete(delete_machine_key))
         .route(
             "/api/v1/machines/{key_id}/revoke",
             post(post_revoke_machine),
@@ -1351,13 +1360,14 @@ async fn get_machines(
     let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
     let machines = state.store.list_machines()?;
     let online_ids = state.agents.online_machine_ids().await;
+    let online_key_ids = state.agents.online_key_ids().await;
     let (keys, groups) = {
         let pki = state
             .pki
             .lock()
             .map_err(|_| ServerError::Internal("PKI mutex poisoned".to_string()))?;
         let keys = pki.client_keys().to_vec();
-        let groups = pki.list_groups_public(|_| false);
+        let groups = pki.list_groups_public(|kid| online_key_ids.contains(kid));
         (keys, groups)
     };
     Ok(Json(json!({
@@ -1366,7 +1376,12 @@ async fn get_machines(
         "keys": keys,
         "groups": groups,
         "signing_pubkey_hex": state.signing_key.public_key_hex(),
-        "available_targets": available_targets(),
+        "available_targets": available_targets(Some(&state.data_dir)),
+        "tls_enabled": state.web_tls.is_some(),
+        "http_bind": state.config.server.http_bind,
+        "tunnel_bind": state.config.tunnel.bind_addr,
+        "dedicated_tunnel_port": !crate::config::is_dedicated_tunnel_disabled(&state.config.tunnel.bind_addr),
+        "server_now_epoch": now_unix_epoch(),
     })))
 }
 
@@ -1376,13 +1391,100 @@ async fn get_machine_targets(
 ) -> Result<Json<serde_json::Value>, ServerError> {
     let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
     Ok(Json(json!({
-        "targets": available_targets(),
+        "targets": available_targets(Some(&state.data_dir)),
+    })))
+}
+
+#[derive(Deserialize)]
+struct CreateKeyGroupRequest {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    permissions: Option<Vec<String>>,
+}
+
+async fn post_create_machine_group(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateKeyGroupRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ServerError> {
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
+    let group = {
+        let mut pki = state
+            .pki
+            .lock()
+            .map_err(|_| ServerError::Internal("PKI mutex poisoned".to_string()))?;
+        pki.create_group(req.name, req.description, req.permissions)
+            .map_err(ServerError::BadRequest)?
+    };
+    let public_view = json!({
+        "id": group.id,
+        "name": group.name,
+        "description": group.description,
+        "permissions": group.permissions,
+        "created_at": group.created_at,
+        "ca_fingerprint_sha256": group.ca_fingerprint_sha256,
+        "server_sni": tether_core::group_sni(&group.id),
+        "client_key_count": 0,
+        "active_key_count": 0,
+        "online_count": 0,
+    });
+    state.record_audit(
+        &actor.id,
+        &actor.display_name,
+        "create_key_group",
+        &group.id,
+        json!({ "name": group.name }),
+    )?;
+    Ok((StatusCode::CREATED, Json(json!({ "group": public_view }))))
+}
+
+async fn delete_machine_group(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(group_id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
+    let removed_client_keys = {
+        let mut pki = state
+            .pki
+            .lock()
+            .map_err(|_| ServerError::Internal("PKI mutex poisoned".to_string()))?;
+        pki.delete_group(&group_id)
+            .map_err(ServerError::NotFound)?
+    };
+    let disconnected = state.agents.disconnect_by_group_id(&group_id).await;
+    for mid in &disconnected {
+        let _ = state.store.set_machine_offline(mid);
+    }
+    state.record_audit(
+        &actor.id,
+        &actor.display_name,
+        "delete_key_group",
+        &group_id,
+        json!({
+            "removed_client_keys": removed_client_keys,
+            "disconnected_machines": disconnected,
+        }),
+    )?;
+    Ok(Json(json!({
+        "group_id": group_id,
+        "removed_client_keys": removed_client_keys,
+        "disconnected_machines": disconnected,
     })))
 }
 
 #[derive(Deserialize)]
 struct GenerateClientRequest {
+    #[serde(default)]
     device_name: String,
+    #[serde(default)]
+    use_hostname: bool,
+    #[serde(default)]
+    enrollment_ttl_hours: Option<u64>,
+    #[serde(default)]
+    max_enrollments: Option<u32>,
     #[serde(default = "default_machine_label")]
     label: String,
     #[serde(default)]
@@ -1393,10 +1495,16 @@ struct GenerateClientRequest {
     group_id: Option<String>,
     #[serde(default = "default_client_target")]
     target: String,
+    #[serde(default = "default_true_bool")]
+    auto_persist: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 fn default_client_target() -> String {
-    "windows-x64".to_string()
+    host_default_target_id().to_string()
 }
 
 fn sanitize_download_segment(raw: &str) -> String {
@@ -1426,9 +1534,10 @@ async fn post_generate_client(
 ) -> Result<Response, ServerError> {
     let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
     let device_name = req.device_name.trim().to_string();
-    if device_name.is_empty() {
+    if !req.use_hostname && device_name.is_empty() {
         return Err(ServerError::BadRequest(
-            "device_name must not be empty".to_string(),
+            "device_name must not be empty (or set use_hostname: true for a reusable fleet installer)"
+                .to_string(),
         ));
     }
     let group_id = match req.group_id {
@@ -1441,7 +1550,7 @@ async fn post_generate_client(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| state.config.tunnel.bind_addr.clone());
 
-    let (target, template_bytes) = load_agent_template(&req.target)?;
+    let (target, template_bytes) = load_agent_template(&req.target, Some(&state.data_dir))?;
 
     let (key_record, stamped_exe) = {
         let mut pki = state
@@ -1450,22 +1559,30 @@ async fn post_generate_client(
             .map_err(|_| ServerError::Internal("PKI mutex poisoned".to_string()))?;
         pki.mint_and_stamp_client_ex(
             &group_id,
-            device_name.clone(),
+            device_name,
             req.label.trim().to_string(),
             server_addr.clone(),
-            req.fallback_server_addr,
+            req.fallback_server_addr.clone(),
             DesktopCodec::Auto,
-            true,
-            false,
-            None,
-            None,
+            req.auto_persist,
+            req.use_hostname,
+            req.enrollment_ttl_hours,
+            req.max_enrollments,
             &template_bytes,
         )
         .map_err(ServerError::BadRequest)?
     };
 
     let sha256 = sha256_hex(&stamped_exe);
-    let safe_dev = sanitize_download_segment(&key_record.device_name);
+    let safe_dev = if key_record.is_enrollment_key {
+        let short_id = key_record
+            .id
+            .strip_prefix("key_")
+            .unwrap_or(&key_record.id);
+        format!("fleet-{}", sanitize_download_segment(short_id))
+    } else {
+        sanitize_download_segment(&key_record.device_name)
+    };
     let ext = if target.os_name() == "windows" { ".exe" } else { "" };
     let filename = format!("guard-agent-{}-{}{}", safe_dev, target.id(), ext);
 
@@ -1479,6 +1596,11 @@ async fn post_generate_client(
             "group_id": group_id,
             "target": target.id(),
             "server_addr": server_addr,
+            "fallback_server_addr": key_record.fallback_server_addr,
+            "auto_persist": key_record.auto_persist,
+            "use_hostname": key_record.is_enrollment_key,
+            "enrollment_expires_at": key_record.enrollment_expires_at,
+            "max_enrollments": key_record.max_enrollments,
             "sha256": sha256,
             "size_bytes": stamped_exe.len(),
         }),
@@ -1497,6 +1619,12 @@ async fn post_generate_client(
     if let Ok(v) = HeaderValue::from_str(&key_record.id) {
         resp_headers.insert(HeaderName::from_static("x-tetherguard-key-id"), v);
     }
+    if let Ok(v) = HeaderValue::from_str(&key_record.group_id) {
+        resp_headers.insert(HeaderName::from_static("x-tetherguard-group-id"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&key_record.cert_sha256) {
+        resp_headers.insert(HeaderName::from_static("x-tetherguard-cert-sha256"), v);
+    }
     if let Ok(v) = HeaderValue::from_str(&sha256) {
         resp_headers.insert(HeaderName::from_static("x-tetherguard-sha256"), v);
     }
@@ -1512,7 +1640,14 @@ async fn post_generate_client(
 
 #[derive(Deserialize)]
 struct EnrollMachineRequest {
+    #[serde(default)]
     device_name: String,
+    #[serde(default)]
+    use_hostname: bool,
+    #[serde(default)]
+    enrollment_ttl_hours: Option<u64>,
+    #[serde(default)]
+    max_enrollments: Option<u32>,
     #[serde(default = "default_machine_label")]
     label: String,
     #[serde(default)]
@@ -1521,6 +1656,8 @@ struct EnrollMachineRequest {
     fallback_server_addr: Option<String>,
     #[serde(default)]
     group_id: Option<String>,
+    #[serde(default = "default_true_bool")]
+    auto_persist: bool,
 }
 
 fn default_machine_label() -> String {
@@ -1533,6 +1670,13 @@ async fn post_enroll_machine(
     Json(req): Json<EnrollMachineRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
     let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
+    let device_name = req.device_name.trim().to_string();
+    if !req.use_hostname && device_name.is_empty() {
+        return Err(ServerError::BadRequest(
+            "device_name must not be empty (or set use_hostname: true for a reusable fleet profile)"
+                .to_string(),
+        ));
+    }
     let group_id = match req.group_id {
         Some(g) if !g.trim().is_empty() => g.trim().to_string(),
         _ => state.default_group_id()?,
@@ -1550,34 +1694,55 @@ async fn post_enroll_machine(
             .map_err(|_| ServerError::Internal("PKI mutex poisoned".to_string()))?;
         pki.mint_signed_profile_ex(
             &group_id,
-            req.device_name.trim().to_string(),
+            device_name,
             req.label.trim().to_string(),
             server_addr,
             req.fallback_server_addr,
             DesktopCodec::Auto,
-            true,
-            false,
-            None,
-            None,
+            req.auto_persist,
+            req.use_hostname,
+            req.enrollment_ttl_hours,
+            req.max_enrollments,
         )
         .map_err(ServerError::BadRequest)?
     };
 
     let profile_uri = encode_profile_uri(&signed_profile).map_err(ServerError::Crypto)?;
     let profile_json = serde_json::to_string_pretty(&signed_profile)?;
+    let qr_svg = render_qr_svg(&profile_uri).unwrap_or_default();
+    let short_id = key_record
+        .id
+        .strip_prefix("key_")
+        .unwrap_or(&key_record.id);
+    let safe_dev = if key_record.is_enrollment_key {
+        "fleet".to_string()
+    } else {
+        sanitize_download_segment(&key_record.device_name)
+    };
+    let filename = format!("tetherguard-profile-{}-{}.tethercfg", safe_dev, short_id);
 
     state.record_audit(
         &actor.id,
         &actor.display_name,
         "enroll_machine",
         &key_record.id,
-        json!({ "device_name": key_record.device_name, "group_id": group_id }),
+        json!({
+            "device_name": key_record.device_name,
+            "group_id": group_id,
+            "auto_persist": key_record.auto_persist,
+            "use_hostname": key_record.is_enrollment_key,
+            "enrollment_expires_at": key_record.enrollment_expires_at,
+            "max_enrollments": key_record.max_enrollments,
+            "fallback_server_addr": key_record.fallback_server_addr,
+        }),
     )?;
 
     Ok(Json(json!({
         "key_record": key_record,
         "profile_uri": profile_uri,
         "profile_json": profile_json,
+        "qr_svg": qr_svg,
+        "filename": filename,
         "signing_pubkey_hex": state.signing_key.public_key_hex(),
     })))
 }
@@ -1612,6 +1777,40 @@ async fn post_revoke_machine(
 
     Ok(Json(json!({
         "key_record": revoked_rec,
+        "disconnected_machines": disconnected,
+    })))
+}
+
+async fn delete_machine_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(key_id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
+    {
+        let mut pki = state
+            .pki
+            .lock()
+            .map_err(|_| ServerError::Internal("PKI mutex poisoned".to_string()))?;
+        pki.delete_client_key(&key_id)
+            .map_err(ServerError::NotFound)?;
+    }
+
+    let disconnected = state.agents.disconnect_by_key_id(&key_id).await;
+    for mid in &disconnected {
+        let _ = state.store.set_machine_offline(mid);
+    }
+
+    state.record_audit(
+        &actor.id,
+        &actor.display_name,
+        "delete_machine_key",
+        &key_id,
+        json!({ "disconnected_machines": disconnected }),
+    )?;
+
+    Ok(Json(json!({
+        "key_id": key_id,
         "disconnected_machines": disconnected,
     })))
 }

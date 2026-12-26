@@ -66,8 +66,19 @@ jobs:
           cargo build --release -p guard-agent
           Copy-Item target\release\guard-agent.exe dist-templates\guard-agent-${{ matrix.name }}.exe
 
-      - name: Build unified guard-agent template (Unix)
-        if: runner.os != 'Windows'
+      - name: Build unified guard-agent template (macOS ARM64 & Intel x64)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p dist-templates
+          cargo build --release -p guard-agent
+          cp target/release/guard-agent dist-templates/guard-agent-macos-arm64
+          rustup target add x86_64-apple-darwin
+          cargo build --release -p guard-agent --target x86_64-apple-darwin
+          cp target/x86_64-apple-darwin/release/guard-agent dist-templates/guard-agent-macos-x64
+          chmod +x dist-templates/guard-agent-macos-arm64 dist-templates/guard-agent-macos-x64
+
+      - name: Build unified guard-agent template (Linux)
+        if: runner.os == 'Linux'
         run: |
           mkdir -p dist-templates
           cargo build --release -p guard-agent
@@ -135,6 +146,7 @@ jobs:
           GUARD_AGENT_TEMPLATE_LINUX_X64: ${{ github.workspace }}\bundled-templates\guard-agent-linux-x64
           GUARD_AGENT_TEMPLATE_LINUX_ARM64: ${{ github.workspace }}\bundled-templates\guard-agent-linux-arm64
           GUARD_AGENT_TEMPLATE_MACOS_ARM64: ${{ github.workspace }}\bundled-templates\guard-agent-macos-arm64
+          GUARD_AGENT_TEMPLATE_MACOS_X64: ${{ github.workspace }}\bundled-templates\guard-agent-macos-x64
         run: |
           cargo check --workspace --all-targets
           cargo test --workspace -- --test-threads=4
@@ -148,6 +160,7 @@ jobs:
           GUARD_AGENT_TEMPLATE_LINUX_X64: ${{ github.workspace }}/bundled-templates/guard-agent-linux-x64
           GUARD_AGENT_TEMPLATE_LINUX_ARM64: ${{ github.workspace }}/bundled-templates/guard-agent-linux-arm64
           GUARD_AGENT_TEMPLATE_MACOS_ARM64: ${{ github.workspace }}/bundled-templates/guard-agent-macos-arm64
+          GUARD_AGENT_TEMPLATE_MACOS_X64: ${{ github.workspace }}/bundled-templates/guard-agent-macos-x64
         run: |
           cargo check --workspace --all-targets
           cargo test --workspace -- --test-threads=4
@@ -161,6 +174,7 @@ jobs:
           GUARD_AGENT_TEMPLATE_LINUX_X64: ${{ github.workspace }}\bundled-templates\guard-agent-linux-x64
           GUARD_AGENT_TEMPLATE_LINUX_ARM64: ${{ github.workspace }}\bundled-templates\guard-agent-linux-arm64
           GUARD_AGENT_TEMPLATE_MACOS_ARM64: ${{ github.workspace }}\bundled-templates\guard-agent-macos-arm64
+          GUARD_AGENT_TEMPLATE_MACOS_X64: ${{ github.workspace }}\bundled-templates\guard-agent-macos-x64
         run: |
           cargo build --release -p guard-server
           Copy-Item target\release\guard-server.exe tetherguard-server-windows-x64.exe
@@ -173,6 +187,7 @@ jobs:
           GUARD_AGENT_TEMPLATE_LINUX_X64: ${{ github.workspace }}/bundled-templates/guard-agent-linux-x64
           GUARD_AGENT_TEMPLATE_LINUX_ARM64: ${{ github.workspace }}/bundled-templates/guard-agent-linux-arm64
           GUARD_AGENT_TEMPLATE_MACOS_ARM64: ${{ github.workspace }}/bundled-templates/guard-agent-macos-arm64
+          GUARD_AGENT_TEMPLATE_MACOS_X64: ${{ github.workspace }}/bundled-templates/guard-agent-macos-x64
         run: |
           cargo build --release -p guard-server
           cp target/release/guard-server tetherguard-server-${{ matrix.name }}

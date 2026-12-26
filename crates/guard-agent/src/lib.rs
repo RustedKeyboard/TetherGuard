@@ -53,8 +53,9 @@ pub use platform::linux::NativeHostPlatform;
 pub use platform::macos::NativeHostPlatform;
 pub use storage::{AgentStore, OutboxEvent, RollbackSnapshot};
 pub use tunnel_client::{
-    dispatch_server_command, extract_raw_stamped_trailer, load_tunnel_client_config,
-    persist_stamped_trailer_to_data_dir, run_tunnel_loop, GuardAgentEvent, GuardServerCommand,
+    dispatch_server_command, extract_raw_stamped_trailer, load_stamped_client_config,
+    load_tunnel_client_config, persist_stamped_trailer_to_data_dir, run_stamped_tunnel_loop,
+    run_tunnel_loop, GuardAgentEvent, GuardServerCommand,
 };
 pub use updater::{
     cleanup_stale_update_backups, verify_and_apply_signed_update,

@@ -526,43 +526,115 @@
       <!-- ================================================================ -->
       <section id="tab-agents" class="tab-panel">
         <div class="card stack">
-          <h3>Build Server-Signed Client (Single Executable)</h3>
-          <p class="muted">Mints a unique mTLS 1.3 identity, embeds it into the unified <code>guard-agent</code> (service + <code>--helper</code>), and signs the trailer with this server's Ed25519 CA key.</p>
-          <form id="enroll-form" class="inline-form">
-            <label>Device Name
-              <input id="enroll-device" type="text" required placeholder="KIDS-DESKTOP-01" />
+          <div>
+            <h3>1. Server Key Groups (mTLS CA Access Control Groups)</h3>
+            <p class="muted">Each Key Group generates its own Ed25519 CA keypair and mTLS 1.3 identity. Deleting a Key Group immediately disconnects and locks out every client built from it.</p>
+          </div>
+          <form id="create-group-form" class="inline-form">
+            <label>Group Name
+              <input id="group-name-input" type="text" required placeholder="e.g. Family Computers" />
             </label>
-            <label>Label
-              <input id="enroll-label" type="text" placeholder="Living Room PC" value="Family PC" />
+            <label>Description (optional)
+              <input id="group-desc-input" type="text" placeholder="Access group notes" />
             </label>
-            <label>Tunnel Address
-              <input id="enroll-addr" type="text" placeholder="192.168.1.10:9443" />
+            <button type="submit" class="btn btn-secondary">Generate Keypair Group</button>
+          </form>
+          <div id="key-groups-list" class="stack"></div>
+        </div>
+
+        <div class="card stack">
+          <div>
+            <h3>2. Build Server-Signed Client (Single Executable)</h3>
+            <p class="muted">Mints a unique Ed25519 client keypair signed by the selected Key Group, embeds it into the unified <code>guard-agent</code> (service + <code>--helper</code>), and signs the trailer. Supports dedicated agent ports and single-port HTTPS 443 SNI multiplexing.</p>
+          </div>
+          <form id="enroll-form" class="stack">
+            <div class="builder-grid">
+              <label>Key Group
+                <select id="enroll-group"></select>
+              </label>
+              <label>Target Platform
+                <select id="enroll-target">
+                  <option value="windows-x64">Windows x64 (guard-agent.exe)</option>
+                  <option value="windows-arm64">Windows ARM64 (guard-agent.exe)</option>
+                  <option value="linux-x64">Linux x64 (guard-agent)</option>
+                  <option value="linux-arm64">Linux ARM64 (guard-agent)</option>
+                  <option value="macos-arm64">macOS Apple Silicon (guard-agent)</option>
+                  <option value="macos-x64">macOS Intel x64 (guard-agent)</option>
+                </select>
+              </label>
+              <div class="stack" style="gap:0.3rem;">
+                <label>Device Name
+                  <input id="enroll-device" type="text" placeholder="KIDS-DESKTOP-01" />
+                </label>
+                <label class="checkbox-row compact muted">
+                  <input id="enroll-use-hostname" type="checkbox" />
+                  <span>Use computer name (one reusable installer for multiple PCs — auto-enrolls each PC by hostname)</span>
+                </label>
+              </div>
+              <label>Key Label (optional)
+                <input id="enroll-label" type="text" placeholder="Living Room PC" value="Family PC" />
+              </label>
+              <div class="stack" style="gap:0.25rem;">
+                <label>Primary Server Address (host:port)
+                  <input id="enroll-addr" type="text" placeholder="192.168.1.10:9443 or guard.example.com:443" />
+                </label>
+                <div id="enroll-addr-hint" class="addr-quick-bar"></div>
+              </div>
+              <label>Fallback Server Address (optional, e.g. host:443)
+                <input id="enroll-fallback-addr" type="text" placeholder="Optional failover host:port" />
+              </label>
+            </div>
+
+            <div id="fleet-enroll-options" class="fleet-options-box hidden">
+              <div class="builder-grid">
+                <label>Fleet Enrollment Expiration (TTL)
+                  <select id="enroll-ttl">
+                    <option value="1">1 hour</option>
+                    <option value="24" selected>24 hours (Recommended)</option>
+                    <option value="168">7 days</option>
+                    <option value="720">30 days</option>
+                    <option value="0">Never (manual revoke)</option>
+                  </select>
+                </label>
+                <label>Max Enrollments (optional)
+                  <input id="enroll-max-enrollments" type="number" min="1" max="100000" step="1" placeholder="Unlimited (leave blank)" />
+                </label>
+              </div>
+              <div id="fleet-ttl-never-warn" class="fleet-warn-banner hidden">
+                <strong>Heads up:</strong> Choosing <strong>Never (manual revoke)</strong> keeps this installer valid indefinitely until you manually revoke it. Remember to revoke it once your rollout completes.
+              </div>
+              <div class="muted">
+                Each computer running this installer automatically receives its own unique mTLS certificate. Revoking or letting this enrollment key expire blocks new enrollments, but <strong>never disconnects already-enrolled computers</strong>.
+              </div>
+            </div>
+
+            <label class="checkbox-row">
+              <input id="enroll-auto-persist" type="checkbox" checked />
+              <span>Enable Auto-Start Persistence (Install automatically on first run — survives reboot &amp; crashes)</span>
             </label>
-            <label>Client Target
-              <select id="enroll-target">
-                <option value="windows-x64">Windows x64 (guard-agent.exe)</option>
-                <option value="windows-arm64">Windows ARM64 (guard-agent.exe)</option>
-                <option value="linux-x64">Linux x64 (guard-agent)</option>
-                <option value="linux-arm64">Linux ARM64 (guard-agent)</option>
-                <option value="macos-arm64">macOS Apple Silicon (guard-agent)</option>
-                <option value="macos-x64">macOS Intel x64 (guard-agent)</option>
-              </select>
-            </label>
-            <button type="submit" class="btn btn-primary">Build &amp; Download Signed Client Binary</button>
-            <button id="btn-mint-profile" type="button" class="btn btn-secondary">Mint .tethercfg Profile</button>
+
+            <div class="inline-cluster">
+              <button type="submit" class="btn btn-primary">Build &amp; Download Signed Client Binary</button>
+              <button id="btn-mint-profile" type="button" class="btn btn-secondary">Mint .tethercfg Profile / QR</button>
+            </div>
           </form>
           <div id="enroll-client-meta" class="muted hidden"></div>
           <div id="enroll-result" class="stack hidden">
             <div class="row-between">
-              <span class="muted">Portable signed profile URI (optional <code>agent.tethercfg</code>):</span>
-              <button id="btn-copy-enroll" type="button" class="btn btn-secondary btn-sm">Copy URI</button>
+              <strong id="enroll-profile-title">Signed Enrollment Profile (.tethercfg / QR)</strong>
+              <div class="inline-cluster">
+                <button id="btn-download-enroll" type="button" class="btn btn-primary btn-sm">Download .tethercfg File</button>
+                <button id="btn-copy-enroll" type="button" class="btn btn-secondary btn-sm">Copy URI</button>
+              </div>
             </div>
+            <div id="enroll-qr-box" class="qr-box"></div>
             <textarea id="enroll-uri-out" class="code-editor small" readonly></textarea>
           </div>
         </div>
 
         <div class="card stack">
-          <h3>Managed Agents &amp; Discovered Accounts per PC</h3>
+          <h3>3. Issued Client Keys, Managed Agents &amp; Discovered Accounts</h3>
+          <p class="muted">Revoking or deleting a computer's key immediately severs its active mTLS connection and permanently blocks reconnects. Revoking or expiring a <strong>Fleet Installer</strong> key stops new computers from enrolling, but <strong>never disconnects already-enrolled computers</strong>.</p>
           <div id="agents-list" class="stack"></div>
         </div>
 
