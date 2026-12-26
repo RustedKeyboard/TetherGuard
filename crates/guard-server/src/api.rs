@@ -1,4 +1,5 @@
-﻿use crate::actions::{
+﻿use crate::acme::UpdateAcmeConfigRequest;
+use crate::actions::{
     execute_kid_action, resolve_approval_item, ActionActor, KidActionRequest,
     ResolveApprovalRequest,
 };
@@ -136,6 +137,16 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/server/persistence",
             get(get_server_persistence).post(post_server_persistence),
         )
+        .route("/api/v1/server/tls", get(get_server_tls))
+        .route(
+            "/api/v1/server/tls/acme/config",
+            post(post_server_tls_acme_config),
+        )
+        .route(
+            "/api/v1/server/tls/acme/provision",
+            post(post_server_tls_acme_provision),
+        )
+        .route("/api/v1/server/tls/upload", post(post_server_tls_upload))
         .route("/api/v1/events/stream", get(events_sse))
         .route("/api/v1/ws", get(events_ws));
 
@@ -248,13 +259,14 @@ fn clear_rate_limit(state: &AppState, keys: &[String]) {
 }
 
 fn cookie_is_secure(state: &AppState) -> bool {
-    state
-        .config
-        .server
-        .public_url
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("https://")
+    state.web_tls.is_some()
+        || state
+            .config
+            .server
+            .public_url
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("https://")
 }
 
 // ---------------------------------------------------------------------------
@@ -2573,6 +2585,7 @@ async fn get_server_persistence(
         "runtime": {
             "http_bind": state.config.server.http_bind,
             "tunnel_bind": state.config.tunnel.bind_addr,
+            "tls_enabled": state.web_tls.is_some(),
             "data_dir": state.data_dir.to_string_lossy(),
             "signing_pubkey_hex": state.signing_key.public_key_hex(),
         }
@@ -2625,6 +2638,168 @@ async fn post_server_persistence(
         "ok": true,
         "message": message,
         "status": status,
+    })))
+}
+
+#[derive(Deserialize)]
+struct UploadTlsRequest {
+    cert_pem: String,
+    key_pem: String,
+}
+
+async fn get_server_tls(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let _actor = require_auth(&state, &headers, false, ParentRole::Admin)?;
+    let acme_view = state.acme.as_ref().map(|m| m.status_view());
+    if let Some(ref mgr) = state.web_tls {
+        let st = mgr.status();
+        Ok(Json(json!({
+            "enabled": st.enabled,
+            "mode": st.mode,
+            "source": st.source,
+            "fingerprint_sha256": st.fingerprint_sha256,
+            "acme_domain": st.acme_domain,
+            "not_before_epoch": st.not_before_epoch,
+            "not_after_epoch": st.not_after_epoch,
+            "last_updated_epoch": st.last_updated_epoch,
+            "acme": acme_view,
+        })))
+    } else {
+        Ok(Json(json!({
+            "enabled": false,
+            "mode": "plaintext",
+            "source": "disabled (--no-tls)",
+            "fingerprint_sha256": "",
+            "acme_domain": null,
+            "not_before_epoch": null,
+            "not_after_epoch": null,
+            "last_updated_epoch": 0,
+            "acme": null,
+        })))
+    }
+}
+
+async fn post_server_tls_acme_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateAcmeConfigRequest>,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
+    let acme_mgr = state.acme.as_ref().ok_or_else(|| {
+        ServerError::BadRequest(
+            "HTTPS TLS is not enabled on this server instance (restart without --no-tls)"
+                .to_string(),
+        )
+    })?;
+
+    let av = acme_mgr.update_config(req).map_err(ServerError::BadRequest)?;
+    let target_label = if av.domain.is_empty() {
+        "auto_ip"
+    } else {
+        av.domain.as_str()
+    };
+    state.record_audit(
+        &actor.id,
+        &actor.display_name,
+        "tls.acme_config_updated",
+        target_label,
+        json!({
+            "enabled": av.enabled,
+            "domain": av.domain,
+            "staging": av.staging,
+            "http_port": av.http_port,
+        }),
+    )?;
+
+    let tls_view = state.web_tls.as_ref().map(|m| m.status());
+    Ok(Json(json!({
+        "ok": true,
+        "tls": tls_view,
+        "acme": av,
+    })))
+}
+
+async fn post_server_tls_acme_provision(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
+    let acme_mgr = state.acme.as_ref().ok_or_else(|| {
+        ServerError::BadRequest(
+            "HTTPS TLS is not enabled on this server instance (restart without --no-tls)"
+                .to_string(),
+        )
+    })?;
+
+    match acme_mgr.run_check_once(true, true).await {
+        Ok(renewed) => {
+            let tls_view = state.web_tls.as_ref().map(|m| m.status());
+            let av = acme_mgr.status_view();
+            let _ = state.record_audit(
+                &actor.id,
+                &actor.display_name,
+                "tls.acme_provision_triggered",
+                av.active_target.as_deref().unwrap_or("auto_ip"),
+                json!({ "renewed": renewed, "state": av.state }),
+            );
+            Ok(Json(json!({
+                "ok": true,
+                "renewed": renewed,
+                "tls": tls_view,
+                "acme": av,
+            })))
+        }
+        Err(e) => Err(ServerError::BadRequest(e)),
+    }
+}
+
+async fn post_server_tls_upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UploadTlsRequest>,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
+    let mgr = state.web_tls.as_ref().ok_or_else(|| {
+        ServerError::BadRequest(
+            "HTTPS TLS is not enabled on this server instance (restart without --no-tls)"
+                .to_string(),
+        )
+    })?;
+
+    let st = mgr
+        .reload_from_pem(
+            &req.cert_pem,
+            &req.key_pem,
+            "uploaded",
+            "Uploaded via Settings API",
+            None,
+            "web_tls_cert.pem",
+            "web_tls_key.pem",
+        )
+        .map_err(ServerError::BadRequest)?;
+
+    if let Some(ref acme_mgr) = state.acme {
+        acme_mgr.disable_for_custom_upload();
+    }
+
+    state.record_audit(
+        &actor.id,
+        &actor.display_name,
+        "tls.certificate_reloaded",
+        "web_tls",
+        json!({
+            "fingerprint_sha256": st.fingerprint_sha256,
+            "mode": st.mode,
+        }),
+    )?;
+
+    let acme_view = state.acme.as_ref().map(|m| m.status_view());
+    Ok(Json(json!({
+        "ok": true,
+        "tls": st,
+        "acme": acme_view,
     })))
 }
 

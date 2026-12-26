@@ -73,6 +73,23 @@ impl ServerConfig {
                 "tunnel.bind_addr cannot be empty".to_string(),
             ));
         }
+        if self.server.tls.cert_path.is_some() != self.server.tls.key_path.is_some() {
+            return Err(ServerError::Config(
+                "Both server.tls.cert_path and server.tls.key_path must be provided together"
+                    .to_string(),
+            ));
+        }
+        if self.server.tls.acme_http_port == 0 {
+            return Err(ServerError::Config(
+                "server.tls.acme_http_port must be between 1 and 65535".to_string(),
+            ));
+        }
+        if is_dedicated_tunnel_disabled(&self.tunnel.bind_addr) && !self.server.tls.enabled {
+            return Err(ServerError::Config(
+                "tunnel.bind_addr = 'none' requires HTTPS/TLS enabled for single-port SNI agent multiplexing"
+                    .to_string(),
+            ));
+        }
         if self.auth.pairing_token_ttl_secs < 30 {
             return Err(ServerError::Config(
                 "auth.pairing_token_ttl_secs must be >= 30".to_string(),
@@ -118,6 +135,64 @@ impl ServerConfig {
     }
 }
 
+/// Returns `true` when the dedicated mTLS tunnel listener is disabled (`"none"` / `"off"` /
+/// `"disabled"`), meaning agents connect solely through single-port SNI multiplexing on the HTTPS
+/// listener.
+pub fn is_dedicated_tunnel_disabled(bind_addr: &str) -> bool {
+    matches!(
+        bind_addr.trim().to_ascii_lowercase().as_str(),
+        "none" | "off" | "disabled"
+    )
+}
+
+/// HTTPS & Let's Encrypt (ACME) configuration for the web dashboard and `/api/v1/*` listener.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServerTlsConfig {
+    /// Serve HTTPS on `server.http_bind` (default: `true`). Set `false` (or `--no-tls`) for plain HTTP.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional custom PEM TLS certificate file (must be paired with `key_path`).
+    #[serde(default)]
+    pub cert_path: Option<PathBuf>,
+    /// Optional custom PEM TLS private key file (must be paired with `cert_path`).
+    #[serde(default)]
+    pub key_path: Option<PathBuf>,
+    /// Enable zero-config automatic Let's Encrypt ACME provisioning & renewal (default: `true`).
+    #[serde(default = "default_true")]
+    pub auto_acme: bool,
+    /// Optional explicit domain or public IP for Let's Encrypt (overrides saved Web UI config).
+    #[serde(default)]
+    pub acme_domain: Option<String>,
+    /// Optional contact email for Let's Encrypt ACME account registration.
+    #[serde(default)]
+    pub acme_email: Option<String>,
+    /// Port for ACME HTTP-01 challenge listener fallback (default: `80`).
+    #[serde(default = "default_acme_http_port")]
+    pub acme_http_port: u16,
+    /// Use Let's Encrypt Staging directory instead of production (for testing without rate limits).
+    #[serde(default)]
+    pub acme_staging: bool,
+    /// Optional plain HTTP port (e.g. `80`) that redirects (301) visitors to HTTPS and serves HTTP-01 challenges.
+    #[serde(default)]
+    pub http_redirect_port: Option<u16>,
+}
+
+impl Default for ServerTlsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cert_path: None,
+            key_path: None,
+            auto_acme: true,
+            acme_domain: None,
+            acme_email: None,
+            acme_http_port: default_acme_http_port(),
+            acme_staging: false,
+            http_redirect_port: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HttpServerConfig {
     #[serde(default = "default_http_bind")]
@@ -128,6 +203,8 @@ pub struct HttpServerConfig {
     pub trust_proxy_headers: bool,
     #[serde(default = "default_true")]
     pub serve_embedded_ui: bool,
+    #[serde(default)]
+    pub tls: ServerTlsConfig,
 }
 
 impl Default for HttpServerConfig {
@@ -137,6 +214,7 @@ impl Default for HttpServerConfig {
             public_url: default_public_url(),
             trust_proxy_headers: false,
             serve_embedded_ui: true,
+            tls: ServerTlsConfig::default(),
         }
     }
 }
@@ -581,10 +659,13 @@ fn default_true() -> bool {
     true
 }
 fn default_http_bind() -> String {
-    "127.0.0.1:8443".to_string()
+    "0.0.0.0:443".to_string()
 }
 fn default_public_url() -> String {
-    "http://127.0.0.1:8443".to_string()
+    "https://localhost".to_string()
+}
+fn default_acme_http_port() -> u16 {
+    80
 }
 fn default_tunnel_bind() -> String {
     "0.0.0.0:9443".to_string()

@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tether_core::{
     accept_client_hello, complete_mtls_handshake, read_frame, write_frame, FramedTunnel,
-    HandshakeRateLimiter, WireFrame,
+    HandshakeRateLimiter, InspectedClientHello, WireFrame,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, RwLock};
@@ -194,6 +194,26 @@ async fn handle_incoming_tunnel(
             return;
         }
     };
+
+    handle_inspected_tunnel(inspected, state, limiter, shutdown).await;
+}
+
+/// Complete an mTLS 1.3 agent tunnel session from an already-inspected TLS `ClientHello`.
+/// Used by both the dedicated mTLS tunnel listener and single-port SNI multiplexing on HTTPS.
+pub async fn handle_inspected_tunnel(
+    inspected: InspectedClientHello,
+    state: AppState,
+    limiter: Arc<Mutex<HandshakeRateLimiter>>,
+    shutdown: CancellationToken,
+) {
+    {
+        if let Ok(mut lim) = limiter.lock() {
+            if lim.is_limited(&inspected.peer_ip) {
+                tracing::warn!(peer_ip = %inspected.peer_ip, "Rate-limited mTLS handshake attempt");
+                return;
+            }
+        }
+    }
 
     let tls_cfg = {
         let Ok(pki) = state.pki.lock() else {

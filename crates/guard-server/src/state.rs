@@ -1,3 +1,4 @@
+use crate::acme::AcmeManager;
 use crate::auth::{now_unix_epoch, LoginRateLimiter};
 use crate::config::ServerConfig;
 use crate::error::ServerError;
@@ -5,6 +6,7 @@ use crate::event_bus::{DomainEventKind, EventBus, ServerEvent};
 use crate::persistence::{NativeServerPersistence, ServerPersistenceBackend, ServerRuntimeSpec};
 use crate::storage::{AuditEntry, ServerStore};
 use crate::tunnel_server::AgentRegistry;
+use crate::web_tls::ReloadableWebTls;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use guard_policy::{
@@ -38,6 +40,8 @@ pub struct AppState {
     pub persistence: Arc<dyn ServerPersistenceBackend>,
     pub offline_totp_config: OfflineTotpConfig,
     pub login_limiter: Arc<Mutex<LoginRateLimiter>>,
+    pub web_tls: Option<Arc<ReloadableWebTls>>,
+    pub acme: Option<Arc<AcmeManager>>,
 }
 
 impl AppState {
@@ -181,7 +185,19 @@ impl AppState {
             persistence,
             offline_totp_config,
             login_limiter,
+            web_tls: None,
+            acme: None,
         })
+    }
+
+    pub fn with_tls(
+        mut self,
+        web_tls: Option<Arc<ReloadableWebTls>>,
+        acme: Option<Arc<AcmeManager>>,
+    ) -> Self {
+        self.web_tls = web_tls;
+        self.acme = acme;
+        self
     }
 
     pub fn default_group_id(&self) -> Result<String, ServerError> {

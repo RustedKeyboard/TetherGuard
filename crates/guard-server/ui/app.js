@@ -47,6 +47,7 @@
     updatesData: null,
     serverPersistence: null,
     serverRuntime: null,
+    serverTls: null,
     sessions: [],
     ws: null,
     wsRetryTimer: null,
@@ -1700,15 +1701,20 @@
   // -------------------------------------------------------------------------
 
   async function loadSettingsTab() {
-    const data = await apiFetch("/api/v1/server/persistence");
+    const [data, tlsData] = await Promise.all([
+      apiFetch("/api/v1/server/persistence"),
+      apiFetch("/api/v1/server/tls").catch(() => null),
+    ]);
     state.serverPersistence = data.status || null;
     state.serverRuntime = data.runtime || null;
+    state.serverTls = tlsData || null;
     renderSettingsTab();
   }
 
   function renderSettingsTab() {
     const st = state.serverPersistence;
     const rt = state.serverRuntime;
+    const tls = state.serverTls;
     const pill = $("srv-persist-pill");
     const btn = $("btn-toggle-server-persistence");
     if (!pill || !btn) return;
@@ -1734,8 +1740,64 @@
       btn.disabled = false;
     }
 
+    if (tls && $("srv-tls-pill")) {
+      const tlsEnabled = Boolean(tls.enabled);
+      const acme = tls.acme || null;
+      const tlsPill = $("srv-tls-pill");
+      tlsPill.textContent = !tlsEnabled
+        ? "Plain HTTP (--no-tls)"
+        : tls.mode === "acme"
+          ? "HTTPS (Let's Encrypt)"
+          : tls.mode === "uploaded" || tls.mode === "custom"
+            ? "HTTPS (Custom Cert)"
+            : "HTTPS (Self-Signed)";
+      tlsPill.classList.toggle("online", tlsEnabled);
+      tlsPill.classList.toggle("offline", !tlsEnabled);
+
+      $("srv-tls-mode").textContent = tls.mode || "—";
+      $("srv-tls-source").textContent = tls.source || "—";
+      $("srv-tls-fp").textContent = tls.fingerprint_sha256 || "—";
+      $("srv-tls-validity").textContent = tls.not_after_epoch
+        ? new Date(tls.not_after_epoch * 1000).toLocaleString()
+        : "—";
+
+      $("srv-acme-state").textContent = acme ? acme.state || "—" : "Unavailable";
+      $("srv-acme-method").textContent = acme
+        ? acme.tls_alpn01_ready
+          ? "TLS-ALPN-01 (Port 443)"
+          : "HTTP-01 Fallback (Port " + (acme.http_port || 80) + ")"
+        : "—";
+      $("srv-acme-detail").textContent = (acme && acme.detail) || "";
+      const errEl = $("srv-acme-error");
+      if (acme && acme.last_error) {
+        errEl.textContent = acme.last_error;
+        errEl.classList.remove("hidden");
+      } else {
+        errEl.textContent = "";
+        errEl.classList.add("hidden");
+      }
+
+      const acmeEnabledEl = $("acme-enabled");
+      const acmeDomainEl = $("acme-domain");
+      const acmeEmailEl = $("acme-email");
+      const acmePortEl = $("acme-http-port");
+      const acmeStagingEl = $("acme-staging");
+      if (acme && acmeEnabledEl) {
+        acmeEnabledEl.checked = Boolean(acme.enabled);
+        if (document.activeElement !== acmeDomainEl) acmeDomainEl.value = acme.domain || "";
+        if (document.activeElement !== acmeEmailEl) acmeEmailEl.value = acme.email || "";
+        if (document.activeElement !== acmePortEl) acmePortEl.value = String(acme.http_port || 80);
+        acmeStagingEl.checked = Boolean(acme.staging);
+      }
+      const disableAcmeInputs = !tlsEnabled || Boolean(acme && acme.custom_cli_tls);
+      if ($("btn-save-acme")) $("btn-save-acme").disabled = disableAcmeInputs;
+      if ($("btn-acme-provision")) $("btn-acme-provision").disabled = disableAcmeInputs;
+      if ($("btn-upload-tls")) $("btn-upload-tls").disabled = !tlsEnabled;
+    }
+
     if (rt) {
-      $("srv-runtime-http").textContent = rt.http_bind || "—";
+      const scheme = rt.tls_enabled ? "https://" : "http://";
+      $("srv-runtime-http").textContent = rt.http_bind ? scheme + rt.http_bind : "—";
       $("srv-runtime-tunnel").textContent = rt.tunnel_bind || "—";
       $("srv-runtime-pubkey").textContent = rt.signing_pubkey_hex || "—";
     }
@@ -2218,8 +2280,97 @@
     if (btnRefreshPersist) {
       btnRefreshPersist.addEventListener("click", () => {
         loadSettingsTab()
-          .then(() => showToast("Server persistence status refreshed"))
+          .then(() => showToast("Server settings refreshed"))
           .catch(reportErr);
+      });
+    }
+
+    const acmeForm = $("acme-config-form");
+    if (acmeForm) {
+      acmeForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        try {
+          const res = await apiFetch("/api/v1/server/tls/acme/config", {
+            method: "POST",
+            body: JSON.stringify({
+              enabled: Boolean($("acme-enabled").checked),
+              domain: $("acme-domain").value.trim(),
+              email: $("acme-email").value.trim(),
+              staging: Boolean($("acme-staging").checked),
+              http_port: Number($("acme-http-port").value) || 80,
+            }),
+          });
+          if (res && res.tls) {
+            state.serverTls = Object.assign({}, res.tls, { acme: res.acme || null });
+            renderSettingsTab();
+          } else {
+            await loadSettingsTab();
+          }
+          showToast("Let's Encrypt settings saved");
+          await loadAudit();
+        } catch (err) {
+          reportErr(err);
+        }
+      });
+    }
+
+    const btnAcmeProvision = $("btn-acme-provision");
+    if (btnAcmeProvision) {
+      btnAcmeProvision.addEventListener("click", async () => {
+        btnAcmeProvision.disabled = true;
+        try {
+          const res = await apiFetch("/api/v1/server/tls/acme/provision", {
+            method: "POST",
+            body: JSON.stringify({}),
+          });
+          await loadSettingsTab();
+          showToast(
+            res && res.renewed
+              ? "Let's Encrypt certificate provisioned & hot-reloaded!"
+              : "Let's Encrypt check completed"
+          );
+          await loadAudit();
+        } catch (err) {
+          reportErr(err);
+          await loadSettingsTab().catch(() => {});
+        } finally {
+          btnAcmeProvision.disabled = false;
+        }
+      });
+    }
+
+    const btnRefreshTls = $("btn-refresh-server-tls");
+    if (btnRefreshTls) {
+      btnRefreshTls.addEventListener("click", () => {
+        loadSettingsTab()
+          .then(() => showToast("TLS & ACME status refreshed"))
+          .catch(reportErr);
+      });
+    }
+
+    const tlsUploadForm = $("tls-upload-form");
+    if (tlsUploadForm) {
+      tlsUploadForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const certPem = $("tls-cert-pem").value.trim();
+        const keyPem = $("tls-key-pem").value.trim();
+        if (!certPem || !keyPem) {
+          showToast("Both Certificate PEM and Private Key PEM are required", true);
+          return;
+        }
+        try {
+          await apiFetch("/api/v1/server/tls/upload", {
+            method: "POST",
+            body: JSON.stringify({ cert_pem: certPem, key_pem: keyPem }),
+          });
+          $("tls-cert-pem").value = "";
+          $("tls-key-pem").value = "";
+          await loadSettingsTab();
+          showToast("Custom TLS certificate hot-reloaded");
+          await loadAudit();
+        } catch (err) {
+          reportErr(err);
+        }
       });
     }
 

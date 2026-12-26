@@ -31,6 +31,7 @@ pub struct ServerRuntimeSpec {
     pub data_dir: PathBuf,
     pub http_bind: String,
     pub tunnel_bind: String,
+    pub extra_args: Vec<String>,
     pub running_as_service: bool,
 }
 
@@ -41,6 +42,7 @@ impl ServerRuntimeSpec {
             data_dir,
             http_bind,
             tunnel_bind,
+            extra_args: Vec::new(),
             running_as_service: false,
         }
     }
@@ -147,6 +149,7 @@ pub fn build_server_args_vec(spec: &ServerRuntimeSpec, include_background: bool)
     parts.push(spec.http_bind.clone());
     parts.push("--tunnel-bind".to_string());
     parts.push(spec.tunnel_bind.clone());
+    parts.extend(spec.extra_args.iter().cloned());
     parts
 }
 
@@ -799,8 +802,9 @@ mod tests {
         ServerRuntimeSpec {
             config_path: Some(PathBuf::from(r"/etc/tetherguard/config.toml")),
             data_dir: PathBuf::from(r"/var/lib/tetherguard server"),
-            http_bind: "0.0.0.0:8443".to_string(),
+            http_bind: "0.0.0.0:443".to_string(),
             tunnel_bind: "0.0.0.0:9443".to_string(),
+            extra_args: vec!["--http-redirect-port".to_string(), "80".to_string()],
             running_as_service: false,
         }
     }
@@ -811,8 +815,9 @@ mod tests {
         let args = build_server_args_str(&spec, true);
         assert!(args.contains("--background"));
         assert!(args.contains("--config"));
-        assert!(args.contains("--http-bind 0.0.0.0:8443"));
+        assert!(args.contains("--http-bind 0.0.0.0:443"));
         assert!(args.contains("--tunnel-bind 0.0.0.0:9443"));
+        assert!(args.contains("--http-redirect-port 80"));
 
         let xml = build_windows_server_task_xml(
             Path::new(r"C:\TetherGuard & Co\guard-server.exe"),

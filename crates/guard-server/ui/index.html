@@ -680,10 +680,97 @@
         </div>
 
         <div class="card stack">
+          <div class="row-between">
+            <div>
+              <h3>HTTPS &amp; Let's Encrypt (ACME)</h3>
+              <p class="muted">Automatic Let's Encrypt HTTPS via TLS-ALPN-01 directly on port 443 (or HTTP-01 fallback on port 80), with silent self-signed fallback and zero-restart certificate reload.</p>
+            </div>
+            <span id="srv-tls-pill" class="status-pill offline">Checking...</span>
+          </div>
+
+          <div class="kid-metrics">
+            <div class="metric-cell">
+              <span class="metric-label">TLS Mode</span>
+              <span id="srv-tls-mode" class="metric-val">—</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">ACME Status</span>
+              <span id="srv-acme-state" class="metric-val">—</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">Validation Method</span>
+              <span id="srv-acme-method" class="metric-val">—</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">Certificate Valid Until</span>
+              <span id="srv-tls-validity" class="metric-val">—</span>
+            </div>
+          </div>
+
+          <div class="stack">
+            <div class="muted">Certificate Source: <code id="srv-tls-source" class="mono-inline">—</code></div>
+            <div class="muted">Leaf SHA-256 Fingerprint: <code id="srv-tls-fp" class="mono-inline">—</code></div>
+            <div id="srv-acme-detail" class="muted"></div>
+            <div id="srv-acme-error" class="form-error hidden"></div>
+          </div>
+
+          <form id="acme-config-form" class="stack">
+            <div class="grid-2">
+              <label class="field">
+                <span>Domain or Public IP (blank = auto-detect public IP)</span>
+                <input id="acme-domain" type="text" placeholder="guard.example.com or leave blank" />
+              </label>
+              <label class="field">
+                <span>Contact Email (optional)</span>
+                <input id="acme-email" type="email" placeholder="parent@example.com" />
+              </label>
+            </div>
+            <div class="grid-2">
+              <label class="field">
+                <span>HTTP-01 Fallback Port</span>
+                <input id="acme-http-port" type="number" min="1" max="65535" value="80" />
+              </label>
+              <div class="stack">
+                <label class="checkbox-row">
+                  <input id="acme-enabled" type="checkbox" checked />
+                  <span>Enable Automatic Let's Encrypt</span>
+                </label>
+                <label class="checkbox-row">
+                  <input id="acme-staging" type="checkbox" />
+                  <span>Use Let's Encrypt Staging (test certs, no rate limits)</span>
+                </label>
+              </div>
+            </div>
+            <div class="kid-actions">
+              <button id="btn-save-acme" type="submit" class="btn btn-primary">Save Let's Encrypt Settings</button>
+              <button id="btn-acme-provision" type="button" class="btn btn-secondary">Provision / Renew Now</button>
+              <button id="btn-refresh-server-tls" type="button" class="btn btn-secondary">Refresh TLS Status</button>
+            </div>
+          </form>
+
+          <details class="stack">
+            <summary class="muted">Upload Custom PEM Certificate &amp; Private Key (Hot-Reload)</summary>
+            <form id="tls-upload-form" class="stack">
+              <label class="field">
+                <span>Certificate Chain (PEM)</span>
+                <textarea id="tls-cert-pem" rows="4" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+              </label>
+              <label class="field">
+                <span>Private Key (PEM)</span>
+                <textarea id="tls-key-pem" rows="4" placeholder="-----BEGIN PRIVATE KEY-----"></textarea>
+              </label>
+              <div class="kid-actions">
+                <button id="btn-upload-tls" type="submit" class="btn btn-secondary">Upload &amp; Hot-Reload Certificate</button>
+              </div>
+            </form>
+          </details>
+        </div>
+
+        <div class="card stack">
           <h3>Server Runtime Information</h3>
           <div class="kid-metrics">
             <div class="metric-cell">
-              <span class="metric-label">Web UI / HTTP Bind</span>
+              <span class="metric-label">Web UI / HTTPS Bind</span>
               <span id="srv-runtime-http" class="metric-val mono-inline">—</span>
             </div>
             <div class="metric-cell">

@@ -48,6 +48,7 @@ fn test_server_config(dir: &std::path::Path) -> ServerConfig {
     let mut cfg = ServerConfig::default();
     cfg.server.http_bind = "127.0.0.1:0".to_string();
     cfg.server.public_url = "http://127.0.0.1:8443".to_string();
+    cfg.server.tls.enabled = false;
     cfg.tunnel.bind_addr = "127.0.0.1:0".to_string();
     cfg.storage.sqlite_path = dir.join("tetherguard.db");
     cfg.storage.snapshots_dir = dir.join("snapshots");
@@ -5439,4 +5440,394 @@ async fn phase15_optional_adapters_adguard_schedules_router_and_ollama_triage_e2
     mock_shutdown.cancel();
     let _ = mock_task.await;
     let _ = std::fs::remove_dir_all(&triage_dir);
+}
+
+#[derive(Debug)]
+struct AcceptAnyServerCert;
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls_pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        _server_name: &rustls_pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls_pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls_pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls_pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[tokio::test]
+async fn https_default_port_443_acme_alpn_redirect_hot_reload_and_sni_multiplexing() {
+    // 1. Verify production defaults use HTTPS on port 443 with automatic Let's Encrypt enabled.
+    let defaults = ServerConfig::default();
+    assert_eq!(defaults.server.http_bind, "0.0.0.0:443");
+    assert_eq!(defaults.server.public_url, "https://localhost");
+    assert!(defaults.server.tls.enabled);
+    assert!(defaults.server.tls.auto_acme);
+    assert_eq!(defaults.server.tls.acme_http_port, 80);
+
+    // 2. Start guard-server with HTTPS enabled on loopback ephemeral port and single-port SNI multiplexing ("none").
+    let dir = temp_test_dir("https_acme_e2e");
+    let mut cfg = test_server_config(&dir);
+    cfg.server.tls.enabled = true;
+    cfg.server.tls.auto_acme = true;
+    cfg.tunnel.bind_addr = "none".to_string();
+
+    let server = start_server(cfg, dir.clone())
+        .await
+        .expect("start HTTPS guard-server");
+    assert!(server.tls_enabled);
+    assert!(!server.dedicated_tunnel_listener);
+    assert_eq!(server.tunnel_addr, server.http_addr);
+
+    let https_base = format!("https://{}", server.http_addr);
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .expect("build HTTPS reqwest client");
+
+    // 3. Health endpoint responds over HTTPS.
+    let health_resp = client
+        .get(format!("{}/api/v1/health", https_base))
+        .send()
+        .await
+        .expect("HTTPS GET /api/v1/health");
+    assert_eq!(health_resp.status(), StatusCode::OK);
+
+    // 4. First-run parent setup sets Secure session cookie over HTTPS.
+    let setup_resp = client
+        .post(format!("{}/api/v1/auth/setup", https_base))
+        .json(&json!({
+            "id": "parent_tls",
+            "display_name": "TLS Admin",
+            "password": "VeryStrongPassword123!",
+            "enable_mfa": false
+        }))
+        .send()
+        .await
+        .expect("HTTPS auth setup");
+    assert_eq!(setup_resp.status(), StatusCode::OK);
+    let set_cookie = setup_resp
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        set_cookie.contains("; Secure"),
+        "HTTPS session cookie must include Secure attribute: {}",
+        set_cookie
+    );
+    let setup_body: Value = setup_resp.json().await.expect("parse setup JSON");
+    let token = setup_body["token"]
+        .as_str()
+        .expect("session token")
+        .to_string();
+
+    // 5. Same-port plain HTTP request to the HTTPS listener gets 301 redirect to https://...
+    {
+        let mut sock = tokio::net::TcpStream::connect(server.http_addr)
+            .await
+            .expect("plain TCP connect to HTTPS port");
+        sock.write_all(b"GET /api/v1/health HTTP/1.1\r\nHost: guard.example.com\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("send plain HTTP request");
+        let mut resp_bytes = Vec::new();
+        sock.read_to_end(&mut resp_bytes).await.expect("read redirect");
+        let resp_text = String::from_utf8_lossy(&resp_bytes);
+        assert!(
+            resp_text.starts_with("HTTP/1.1 301 Moved Permanently"),
+            "expected 301 redirect, got: {}",
+            resp_text
+        );
+        let expected_loc = format!(
+            "Location: https://guard.example.com:{}/api/v1/health\r\n",
+            server.http_addr.port()
+        );
+        assert!(
+            resp_text.contains(&expected_loc),
+            "expected {}, got: {}",
+            expected_loc,
+            resp_text
+        );
+    }
+
+    // 6. Active ACME HTTP-01 challenge token is answered with 200 OK before redirect.
+    let acme_mgr = server.state.acme.clone().expect("AcmeManager initialized");
+    acme_mgr
+        .challenges()
+        .insert("tok_e2e_123".to_string(), "tok_e2e_123.thumbprint".to_string());
+    {
+        let mut sock = tokio::net::TcpStream::connect(server.http_addr)
+            .await
+            .expect("TCP connect for HTTP-01");
+        sock.write_all(
+            b"GET /.well-known/acme-challenge/tok_e2e_123 HTTP/1.1\r\nHost: guard.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("send HTTP-01 probe");
+        let mut resp_bytes = Vec::new();
+        sock.read_to_end(&mut resp_bytes).await.expect("read HTTP-01 response");
+        let resp_text = String::from_utf8_lossy(&resp_bytes);
+        assert!(resp_text.starts_with("HTTP/1.1 200 OK"), "resp={}", resp_text);
+        assert!(resp_text.contains("tok_e2e_123.thumbprint"), "resp={}", resp_text);
+    }
+    acme_mgr.challenges().remove("tok_e2e_123");
+
+    // 7. ACME TLS-ALPN-01 (`acme-tls/1`) handshake on the HTTPS listener serves the ephemeral challenge cert.
+    let alpn_cfg = guard_server::acme::build_tls_alpn01_server_config(
+        "guard.example.com",
+        "tok_alpn.thumb",
+    )
+    .expect("build ALPN-01 config");
+    acme_mgr
+        .challenges()
+        .insert_tls_alpn("guard.example.com".to_string(), alpn_cfg);
+    {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls_client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
+        .with_no_client_auth();
+        tls_client_cfg.alpn_protocols = vec![guard_server::acme::ACME_TLS_ALPN_PROTO.to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_client_cfg));
+        let tcp = tokio::net::TcpStream::connect(server.http_addr)
+            .await
+            .expect("connect for ALPN-01");
+        let sni = rustls_pki_types::ServerName::try_from("guard.example.com".to_string()).unwrap();
+        let tls_stream = connector
+            .connect(sni, tcp)
+            .await
+            .expect("TLS-ALPN-01 handshake must succeed");
+        let (_, conn) = tls_stream.get_ref();
+        assert_eq!(
+            conn.alpn_protocol(),
+            Some(guard_server::acme::ACME_TLS_ALPN_PROTO)
+        );
+    }
+    acme_mgr.challenges().remove_tls_alpn("guard.example.com");
+
+    // 8. Admin TLS status, ACME config validation (reject private IP, persist valid domain), and live cert upload/hot-reload.
+    let tls_status: Value = client
+        .get(format!("{}/api/v1/server/tls", https_base))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("GET /api/v1/server/tls")
+        .json()
+        .await
+        .expect("parse TLS status");
+    assert_eq!(tls_status["enabled"], json!(true));
+    let initial_fp = tls_status["fingerprint_sha256"]
+        .as_str()
+        .expect("initial cert fingerprint")
+        .to_string();
+    assert!(!initial_fp.is_empty());
+
+    let bad_ip_resp = client
+        .post(format!("{}/api/v1/server/tls/acme/config", https_base))
+        .bearer_auth(&token)
+        .json(&json!({
+            "enabled": true,
+            "domain": "192.168.1.50",
+            "email": "parent@example.com",
+            "staging": true,
+            "http_port": 80
+        }))
+        .send()
+        .await
+        .expect("POST private IP to acme config");
+    assert_eq!(bad_ip_resp.status(), StatusCode::BAD_REQUEST);
+
+    let ok_acme_resp = client
+        .post(format!("{}/api/v1/server/tls/acme/config", https_base))
+        .bearer_auth(&token)
+        .json(&json!({
+            "enabled": false,
+            "domain": "guard.example.com",
+            "email": "parent@example.com",
+            "staging": true,
+            "http_port": 8080
+        }))
+        .send()
+        .await
+        .expect("POST valid acme config");
+    assert_eq!(ok_acme_resp.status(), StatusCode::OK);
+    let persisted_acme = guard_server::acme::AcmePersistedConfig::load_or_default(&dir);
+    assert_eq!(persisted_acme.domain, "guard.example.com");
+    assert_eq!(persisted_acme.http_port, 8080);
+    assert!(persisted_acme.staging);
+
+    let (new_cert_pem, new_key_pem) =
+        guard_server::web_tls::generate_self_signed_web_cert(server.http_addr.ip())
+            .expect("generate replacement PEM cert");
+    let upload_resp = client
+        .post(format!("{}/api/v1/server/tls/upload", https_base))
+        .bearer_auth(&token)
+        .json(&json!({
+            "cert_pem": new_cert_pem,
+            "key_pem": new_key_pem
+        }))
+        .send()
+        .await
+        .expect("POST /api/v1/server/tls/upload");
+    assert_eq!(upload_resp.status(), StatusCode::OK);
+    let upload_body: Value = upload_resp.json().await.expect("parse upload response");
+    let new_fp = upload_body["tls"]["fingerprint_sha256"]
+        .as_str()
+        .expect("new fingerprint")
+        .to_string();
+    assert_ne!(new_fp, initial_fp);
+
+    // Fresh TLS handshake must immediately present the hot-reloaded leaf certificate!
+    {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls_client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
+        .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_client_cfg));
+        let tcp = tokio::net::TcpStream::connect(server.http_addr)
+            .await
+            .expect("connect to verify hot-reloaded cert");
+        let sni = rustls_pki_types::ServerName::try_from("localhost".to_string()).unwrap();
+        let tls_stream = connector.connect(sni, tcp).await.expect("TLS handshake");
+        let (_, conn) = tls_stream.get_ref();
+        let leaf = conn
+            .peer_certificates()
+            .and_then(|c| c.first())
+            .expect("server leaf cert");
+        let observed_fp = tether_core::sha256_hex(leaf.as_ref());
+        assert_eq!(observed_fp, new_fp);
+    }
+
+    // 9. Single-port SNI multiplexing: enroll an agent and connect it directly to `server.http_addr`.
+    let enroll_resp = client
+        .post(format!("{}/api/v1/machines/enroll", https_base))
+        .bearer_auth(&token)
+        .json(&json!({
+            "device_name": "SNI-MUX-PC",
+            "server_addr": server.http_addr.to_string()
+        }))
+        .send()
+        .await
+        .expect("enroll agent for SNI mux");
+    assert_eq!(enroll_resp.status(), StatusCode::OK);
+    let enroll_json: Value = enroll_resp.json().await.expect("parse enroll JSON");
+    let profile_uri = enroll_json["profile_uri"].as_str().expect("profile_uri");
+    let signing_pubkey_hex = enroll_json["signing_pubkey_hex"]
+        .as_str()
+        .expect("signing_pubkey_hex")
+        .to_string();
+
+    let agent_dir = temp_test_dir("sni_mux_agent");
+    let profile_path = agent_dir.join("agent.tethercfg");
+    std::fs::write(&profile_path, profile_uri).expect("write .tethercfg");
+
+    let mut agent_cfg = AgentConfig::default();
+    agent_cfg.machine_id = "SNI-MUX-PC".to_string();
+    agent_cfg.data_dir = agent_dir.clone();
+    agent_cfg.tunnel.profile_path = Some(profile_path);
+    agent_cfg.tunnel.parent_signing_pubkey_hex = Some(signing_pubkey_hex);
+
+    let agent_store = AgentStore::open(
+        &agent_dir.join("agent.db"),
+        MasterKey::load_or_create_with_env(&agent_dir, "TG_SNI_MUX_AGENT_KEY").unwrap(),
+    )
+    .expect("open agent store");
+    let init_policy =
+        PolicyDocument::from_json_str(include_str!("../../../config/policy.example.json"))
+            .expect("parse example policy");
+    let init_rules =
+        RulesDocument::from_toml_str(include_str!("../../../config/rules.example.toml"))
+            .expect("parse example rules");
+    let dns_state = Arc::new(RwLock::new(
+        DnsRuntimeState::new(
+            init_policy.clone(),
+            Some(&init_rules),
+            agent_cfg.self_protection_scope(),
+            agent_cfg.dns_proxy.sinkhole_mode,
+        )
+        .expect("create dns state"),
+    ));
+    let engine = EnforcementEngine::new(
+        agent_cfg.clone(),
+        agent_store,
+        Arc::new(MockHostPlatform::new()),
+        init_policy,
+        Some(init_rules),
+        dns_state,
+    )
+    .expect("init engine");
+    let tunnel_cfg = load_tunnel_client_config(&agent_cfg)
+        .expect("load tunnel config")
+        .expect("tunnel config present");
+    let engine_arc = Arc::new(tokio::sync::Mutex::new(engine));
+    let agent_shutdown = CancellationToken::new();
+    let agent_task = tokio::spawn(run_tunnel_loop(
+        tunnel_cfg,
+        Arc::clone(&engine_arc),
+        Duration::from_millis(120),
+        agent_shutdown.clone(),
+    ));
+
+    let mut online = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if server
+            .state
+            .agents
+            .online_machine_ids()
+            .await
+            .iter()
+            .any(|id| id == "SNI-MUX-PC")
+        {
+            online = true;
+            break;
+        }
+    }
+    assert!(
+        online,
+        "guard-agent must connect over mTLS 1.3 via single-port SNI multiplexing on the HTTPS port"
+    );
+
+    agent_shutdown.cancel();
+    let _ = agent_task.await;
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&agent_dir);
 }

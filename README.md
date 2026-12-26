@@ -72,7 +72,7 @@ cargo build --release -p guard-server
 ./target/release/guard-server --data-dir ./tetherguard-server-data
 ```
 
-> **Note:** Open `http://127.0.0.1:8443` in a browser on first boot to complete parent account setup and configure your offline emergency override TOTP secret. See `config/config.example.toml` for custom bind addresses, retention rules, and optional adapters.
+> **Note:** `guard-server` binds **HTTPS on `0.0.0.0:443`** by default with automatic **Let's Encrypt** provisioning (TLS-ALPN-01 directly on port 443, HTTP-01 fallback on port 80, and silent self-signed fallback). Open `https://<server-host>/` (or pass `--http-bind 127.0.0.1:8443` for unprivileged local testing) on first boot to complete parent setup and configure your offline emergency override TOTP secret. See `config/config.example.toml` for custom bind addresses, TLS/ACME options, retention rules, and optional adapters.
 
 #### Android Parent Companion App
 ```bash
@@ -119,9 +119,14 @@ See [DEPLOYMENT.md](DEPLOYMENT.md) for the full firmware hardening, `systemd-res
 
 ### `guard-server`
 - `-c, --config <FILE>` — Path to TOML server config file (defaults to `<data-dir>/config.toml` if present, otherwise built-in self-contained defaults)
-- `--data-dir <DIR>` — Persistent storage directory for `master.key`, encrypted SQLite DB, snapshots, and PKI store (default: `./tetherguard-server-data`)
-- `--http-bind <ADDR>` — Override Web UI & `/api/v1/*` HTTP bind address (default: `127.0.0.1:8443`)
-- `--tunnel-bind <ADDR>` — Override mTLS 1.3 agent tunnel bind address (default: `0.0.0.0:9443`)
+- `--data-dir <DIR>` — Persistent storage directory for `master.key`, encrypted SQLite DB, snapshots, TLS/ACME certs, and PKI store (default: `./tetherguard-server-data`)
+- `--http-bind <ADDR>` (alias `--bind-addr`) — Override Web UI & `/api/v1/*` HTTPS bind address (default: `0.0.0.0:443`)
+- `--tunnel-bind <ADDR>` (alias `--agent-bind-addr`) — Override dedicated mTLS 1.3 agent tunnel bind address (default: `0.0.0.0:9443`, or `none` to accept agents solely on `--http-bind` via SNI multiplexing)
+- `--http-redirect-port <PORT>` — Optional plain HTTP port (e.g. `80`) that redirects (301) visitors to HTTPS and serves ACME HTTP-01 challenges
+- `--acme-domain <DOMAIN_OR_IP>` / `--acme-email <EMAIL>` / `--acme-http-port <PORT>` / `--acme-staging` — Configure automatic Let's Encrypt HTTPS from the CLI (also configurable in **Settings → HTTPS & Let's Encrypt**)
+- `--no-auto-tls` — Stay on the auto-generated self-signed HTTPS certificate without contacting Let's Encrypt
+- `--tls-cert <FILE>` & `--tls-key <FILE>` — Supply a custom PEM certificate chain and private key
+- `--no-tls` — Disable HTTPS and serve plain HTTP (e.g. behind a reverse proxy or for localhost development)
 - `service <install|uninstall|status>` — Manage opt-in OS auto-start persistence for `guard-server` from the CLI
 - `--background` — Detach console window on Windows (used by non-elevated logon Scheduled Task)
 - `--service <NAME>` — Internal flag passed by Windows Service Control Manager

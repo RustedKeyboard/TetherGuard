@@ -58,8 +58,9 @@ To embed cross-compiled `guard-agent` templates for additional OS/arch targets i
 1. **Create Server Data Directory & Starter Configs**
    - Copy `config/config.example.toml` → `config.toml`, `config/policy.example.json` → `policy.json`, and `config/rules.example.toml` → `rules.toml` inside your server directory (e.g., `C:\TetherGuardServer` or `/var/lib/tetherguard`).
    - Edit `config.toml`:
-     - Set `server.http_bind` (e.g., `0.0.0.0:8443` behind LAN TLS or reverse proxy, or `127.0.0.1:8443` for local-only).
-     - Set `tunnel.bind_addr` (e.g., `0.0.0.0:9443`) to accept outbound mTLS 1.3 agent connections.
+     - Set `server.http_bind` (defaults to `0.0.0.0:443` with HTTPS + automatic Let's Encrypt TLS-ALPN-01 on port 443 and silent self-signed fallback; use `127.0.0.1:8443` for unprivileged local testing, or set `server.tls.enabled = false` / `--no-tls` behind a reverse proxy). On Linux, grant port 443 bind capability to non-root binaries with `sudo setcap cap_net_bind_service=+ep ./guard-server`.
+     - Optionally set `[server.tls]` (`acme_domain`, `acme_email`, `http_redirect_port = 80`) or manage Let's Encrypt / custom PEM certificates directly in **Settings → HTTPS & Let's Encrypt**.
+     - Set `tunnel.bind_addr` (e.g., `0.0.0.0:9443`, or `"none"` to accept agents exclusively on port 443 via single-port SNI multiplexing) to accept outbound mTLS 1.3 agent connections.
      - Keep optional adapters (`discord`, `home_assistant`, `adguard_home`, `push`) disabled until core deployment is verified.
 2. **Initialize Cryptographic Keys Automatically on First Boot**
    - Start `guard-server`:
@@ -68,11 +69,12 @@ To embed cross-compiled `guard-agent` templates for additional OS/arch targets i
      ```
    - On first start, `guard-server` automatically generates and persists inside `--data-dir`:
      - **At-rest Master Key** (`master.key`, 256-bit CSPRNG, `0600` / Admin+SYSTEM ACL) encrypting `guard-server.db` and triggered snapshots via ChaCha20-Poly1305.
+     - **Web Dashboard HTTPS TLS & ACME** (`acme_cert.pem`/`acme_key.pem` via Let's Encrypt TLS-ALPN-01 on port 443 or HTTP-01 on port 80, with automatic persistent ECDSA P-256 self-signed fallback in `web_tls_{cert,key}.pem`).
      - **mTLS 1.3 PKI** (`pki.json` with an Ed25519 Root CA and server TLS certificate).
      - **Parent Ed25519 Signing Key** (`parent-signing.key`, PKCS#8 DER) used to sign `AllowInstalls` tokens and OTA agent updates.
      - **Offline Emergency Override TOTP Secret** (stored encrypted inside SQLite).
 3. **Create Primary Parent Account, Scan Offline TOTP & Enable Optional Persistence**
-   - Open `http://<server-host>:8443/` in a browser and complete first-run parent setup (Argon2id password + optional MFA + optional second parent account).
+   - Open `https://<server-host>/` in a browser and complete first-run parent setup (Argon2id password + optional MFA + optional second parent account).
    - Open **Policies & Rules → Offline Emergency Override TOTP**, scan the QR code into your authenticator app (Aegis / 1Password / Google Authenticator), and verify 6-digit code generation.
    - Export an encrypted backup bundle (**Policies & Rules → Export Encrypted Backup**) and store it offline.
    - *(Optional)* To make `guard-server` start automatically on reboot or login, open **Settings → Server Persistence (Auto-Start)** in the Web UI and click **Enable Server Persistence**, or run `./guard-server service install` (run as Administrator / `sudo` for a boot-time system service).
