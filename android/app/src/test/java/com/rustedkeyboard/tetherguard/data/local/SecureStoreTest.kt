@@ -12,6 +12,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.BeforeClass
 import org.junit.Test
+import java.util.Base64
 
 class SecureStoreTest {
 
@@ -102,12 +103,13 @@ class SecureStoreTest {
             )
         )
 
-        // Flip a character inside the persisted Base64 ciphertext and confirm AEAD rejects it.
+        // Flip a bit in the decoded AEAD ciphertext/tag and confirm AEAD rejects it deterministically.
         val original = backing.readString(SecureStore.KEY_CREDENTIALS_V1)!!
-        val tamperedChar = if (original.last() == 'A') 'B' else 'A'
+        val tamperedBytes = Base64.getDecoder().decode(original)
+        tamperedBytes[tamperedBytes.lastIndex] = (tamperedBytes.last().toInt() xor 0x01).toByte()
         backing.writeString(
             SecureStore.KEY_CREDENTIALS_V1,
-            original.dropLast(2) + tamperedChar + original.last(),
+            Base64.getEncoder().encodeToString(tamperedBytes),
         )
 
         assertThrows(SecureStoreException::class.java) {
