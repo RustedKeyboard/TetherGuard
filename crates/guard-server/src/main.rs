@@ -267,117 +267,225 @@ fn load_effective_config(cli: &Cli) -> Result<(ServerConfig, ServerRuntimeSpec),
     Ok((cfg, spec))
 }
 
+fn load_config_for_restart(
+    active_cfg_path: &std::path::Path,
+    prev_cfg: &ServerConfig,
+    prev_spec: &ServerRuntimeSpec,
+) -> Result<(ServerConfig, ServerRuntimeSpec), Box<dyn std::error::Error>> {
+    let cfg = if active_cfg_path.is_file() {
+        ServerConfig::load_from_file(active_cfg_path)?
+    } else {
+        prev_cfg.clone()
+    };
+    let spec = ServerRuntimeSpec {
+        config_path: prev_spec.config_path.clone(),
+        data_dir: prev_spec.data_dir.clone(),
+        http_bind: cfg.server.http_bind.clone(),
+        tunnel_bind: cfg.tunnel.bind_addr.clone(),
+        extra_args: prev_spec.extra_args.clone(),
+        running_as_service: prev_spec.running_as_service,
+    };
+    Ok((cfg, spec))
+}
+
 fn run_server_blocking(
-    cfg: ServerConfig,
-    spec: ServerRuntimeSpec,
+    initial_cfg: ServerConfig,
+    initial_spec: ServerRuntimeSpec,
     scm_stop_flag: Option<Arc<AtomicBool>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     rt.block_on(async move {
-        let data_dir_display = spec.data_dir.display().to_string();
-        let data_dir = spec.data_dir.clone();
-        let bind_hint = cfg.server.http_bind.clone();
-        let running = match start_server_with_options(
-            cfg,
-            data_dir,
-            spec,
-            Arc::new(NativeServerPersistence),
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                if matches!(&e, guard_server::error::ServerError::Io(io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied)
-                {
-                    eprintln!(
-                        "Failed to bind '{}': permission denied. Binding privileged port 443/80 requires Administrator/root privileges (or `sudo setcap cap_net_bind_service=+ep <binary>` on Linux). For local unprivileged testing, pass `--http-bind 127.0.0.1:8443`.",
-                        bind_hint
-                    );
+        let mut current_cfg = initial_cfg;
+        let mut current_spec = initial_spec;
+        let mut last_good: Option<(ServerConfig, ServerRuntimeSpec)> = None;
+
+        loop {
+            let data_dir_display = current_spec.data_dir.display().to_string();
+            let data_dir = current_spec.data_dir.clone();
+            let bind_hint = current_cfg.server.http_bind.clone();
+            let running = match start_server_with_options(
+                current_cfg.clone(),
+                data_dir,
+                current_spec.clone(),
+                Arc::new(NativeServerPersistence),
+            )
+            .await
+            {
+                Ok(r) => {
+                    last_good = Some((current_cfg.clone(), current_spec.clone()));
+                    r
                 }
-                return Err(Box::new(e) as Box<dyn std::error::Error>);
-            }
-        };
-        let scheme = if running.tls_enabled { "https" } else { "http" };
-        let tunnel_display = if running.dedicated_tunnel_listener {
-            running.tunnel_addr.to_string()
-        } else {
-            format!("{} (single-port SNI multiplexed)", running.http_addr)
-        };
-        eprintln!(
-            "TetherGuard server running:\n  Web UI & API  : {}://{}\n  mTLS Tunnel   : {}\n  Data Dir      : {}\n  Signing PubKey: {}",
-            scheme,
-            running.http_addr,
-            tunnel_display,
-            data_dir_display,
-            running.state.signing_key.public_key_hex()
-        );
-        if let Some(ref tls_mgr) = running.state.web_tls {
-            let st = tls_mgr.status();
-            eprintln!(
-                "  Dashboard TLS : {} (single-port SNI agent multiplexing + HTTP->HTTPS auto-redirect enabled)",
-                st.source
-            );
-            if let Some(ref acme_mgr) = running.state.acme {
-                let av = acme_mgr.status_view();
-                let method = if av.tls_alpn01_ready {
-                    "TLS-ALPN-01 on port 443"
-                } else {
-                    "HTTP-01 fallback on port 80"
-                };
-                let target_desc = if av.enabled {
-                    if av.domain.is_empty() {
-                        format!("enabled — Auto Public IP [{}]", av.state)
-                    } else {
-                        format!("enabled — {} [{}]", av.domain, av.state)
+                Err(e) => {
+                    if matches!(&e, guard_server::error::ServerError::Io(io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied)
+                    {
+                        eprintln!(
+                            "Failed to bind '{}': permission denied. Binding privileged port 443/80 requires Administrator/root privileges (or `sudo setcap cap_net_bind_service=+ep <binary>` on Linux). For local unprivileged testing, pass `--http-bind 127.0.0.1:8443`.",
+                            bind_hint
+                        );
                     }
-                } else {
-                    "disabled".to_string()
-                };
-                eprintln!("  Let's Encrypt : {} ({})", target_desc, method);
-            }
-        } else {
-            eprintln!("  Dashboard TLS : disabled (--no-tls / server.tls.enabled = false)");
-        }
-        if let Some(redir) = running.http_redirect_addr {
-            eprintln!(
-                "  HTTP Redirect : http://{} -> {}://{} (also serves ACME HTTP-01)",
-                redir, scheme, running.http_addr
-            );
-        }
+                    if let Some((fallback_cfg, fallback_spec)) = last_good.clone() {
+                        eprintln!(
+                            "Failed to restart with updated config ({}). Reverting to last known-good configuration...",
+                            e
+                        );
+                        current_cfg = fallback_cfg;
+                        current_spec = fallback_spec;
+                        start_server_with_options(
+                            current_cfg.clone(),
+                            current_spec.data_dir.clone(),
+                            current_spec.clone(),
+                            Arc::new(NativeServerPersistence),
+                        )
+                        .await
+                        .map_err(|fe| Box::new(fe) as Box<dyn std::error::Error>)?
+                    } else {
+                        return Err(Box::new(e) as Box<dyn std::error::Error>);
+                    }
+                }
+            };
 
-        if let Some(flag) = scm_stop_flag {
-            while !flag.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        } else {
-            #[cfg(unix)]
-            {
-                let mut term = tokio::signal::unix::signal(
-                    tokio::signal::unix::SignalKind::terminate(),
-                )
-                .ok();
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = async {
-                        if let Some(ref mut s) = term {
-                            let _ = s.recv().await;
+            let scheme = if running.tls_enabled { "https" } else { "http" };
+            let tunnel_display = if running.dedicated_tunnel_listener {
+                running.tunnel_addr.to_string()
+            } else {
+                format!("{} (single-port SNI multiplexed)", running.http_addr)
+            };
+            eprintln!(
+                "TetherGuard server running:\n  Web UI & API  : {}://{}\n  mTLS Tunnel   : {}\n  Data Dir      : {}\n  Signing PubKey: {}",
+                scheme,
+                running.http_addr,
+                tunnel_display,
+                data_dir_display,
+                running.state.signing_key.public_key_hex()
+            );
+            if let Some(ref tls_mgr) = running.state.web_tls {
+                let st = tls_mgr.status();
+                eprintln!(
+                    "  Dashboard TLS : {} (single-port SNI agent multiplexing + HTTP->HTTPS auto-redirect enabled)",
+                    st.source
+                );
+                if let Some(ref acme_mgr) = running.state.acme {
+                    let av = acme_mgr.status_view();
+                    let method = if av.tls_alpn01_ready {
+                        "TLS-ALPN-01 on port 443"
+                    } else {
+                        "HTTP-01 fallback on port 80"
+                    };
+                    let target_desc = if av.enabled {
+                        if av.domain.is_empty() {
+                            format!("enabled — Auto Public IP [{}]", av.state)
                         } else {
-                            std::future::pending::<()>().await;
+                            format!("enabled — {} [{}]", av.domain, av.state)
                         }
-                    } => {}
+                    } else {
+                        "disabled".to_string()
+                    };
+                    eprintln!("  Let's Encrypt : {} ({})", target_desc, method);
+                }
+            } else {
+                eprintln!("  Dashboard TLS : disabled (--no-tls / server.tls.enabled = false)");
+            }
+            if let Some(redir) = running.http_redirect_addr {
+                eprintln!(
+                    "  HTTP Redirect : http://{} -> {}://{} (also serves ACME HTTP-01)",
+                    redir, scheme, running.http_addr
+                );
+            }
+
+            let mut should_restart = false;
+            if let Some(ref flag) = scm_stop_flag {
+                loop {
+                    if flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if running.state.is_restart_requested() {
+                        should_restart = true;
+                        break;
+                    }
+                    tokio::select! {
+                        _ = running.state.restart_notify.notified() => {
+                            if running.state.is_restart_requested() {
+                                should_restart = true;
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                    }
+                }
+            } else {
+                #[cfg(unix)]
+                {
+                    let mut term = tokio::signal::unix::signal(
+                        tokio::signal::unix::SignalKind::terminate(),
+                    )
+                    .ok();
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = async {
+                            if let Some(ref mut s) = term {
+                                let _ = s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {}
+                        _ = async {
+                            if !running.state.is_restart_requested() {
+                                running.state.restart_notify.notified().await;
+                            }
+                        } => {
+                            should_restart = true;
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    tokio::select! {
+                        res = tokio::signal::ctrl_c() => { res?; }
+                        _ = async {
+                            if !running.state.is_restart_requested() {
+                                running.state.restart_notify.notified().await;
+                            }
+                        } => {
+                            should_restart = true;
+                        }
+                    }
                 }
             }
-            #[cfg(not(unix))]
-            {
-                tokio::signal::ctrl_c().await?;
+
+            let active_cfg_path = running.state.active_config_path();
+            if should_restart {
+                eprintln!("Restarting TetherGuard server with updated configuration...");
+            } else {
+                eprintln!("Shutting down TetherGuard server...");
+            }
+            running.shutdown().await;
+
+            if !should_restart {
+                return Ok(());
+            }
+
+            // Give the OS a brief window to release listening sockets before rebinding.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            match load_config_for_restart(&active_cfg_path, &current_cfg, &current_spec) {
+                Ok((next_cfg, next_spec)) => {
+                    current_cfg = next_cfg;
+                    current_spec = next_spec;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "Failed to reload '{}' ({}). Keeping last known-good configuration.",
+                        active_cfg_path.display(),
+                        e
+                    );
+                    if let Some((fallback_cfg, fallback_spec)) = last_good.clone() {
+                        current_cfg = fallback_cfg;
+                        current_spec = fallback_spec;
+                    }
+                }
             }
         }
-
-        eprintln!("Shutting down TetherGuard server...");
-        running.shutdown().await;
-        Ok(())
     })
 }
 

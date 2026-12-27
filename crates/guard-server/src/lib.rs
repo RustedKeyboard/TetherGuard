@@ -11,6 +11,7 @@ pub mod event_bus;
 pub mod persistence;
 pub mod state;
 pub mod storage;
+pub mod strict_de;
 pub mod templates;
 pub mod tunnel_server;
 pub mod web_tls;
@@ -69,8 +70,14 @@ pub struct RunningServer {
 impl RunningServer {
     pub async fn shutdown(self) {
         self.shutdown.cancel();
-        for task in self.tasks {
-            let _ = task.await;
+        for mut task in self.tasks {
+            tokio::select! {
+                _ = &mut task => {}
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {
+                    task.abort();
+                    let _ = task.await;
+                }
+            }
         }
     }
 }

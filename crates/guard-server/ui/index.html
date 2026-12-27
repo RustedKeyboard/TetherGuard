@@ -99,6 +99,9 @@
         <button class="nav-item" data-tab="settings" role="tab" aria-selected="false">
           <span>Settings</span>
         </button>
+        <button class="nav-item" data-tab="config-editor" role="tab" aria-selected="false">
+          <span>Config Editor</span>
+        </button>
       </nav>
 
       <div class="sidebar-footer">
@@ -1100,6 +1103,98 @@
           </div>
           <div class="muted">Parent Ed25519 Signing Public Key: <code id="srv-runtime-pubkey" class="mono-inline">—</code></div>
           <p class="muted">CLI equivalent: <code>guard-server service install</code>, <code>guard-server service uninstall</code>, or <code>guard-server service status</code> (run elevated/root for a boot-time system service).</p>
+          <div class="kid-actions">
+            <button id="btn-open-config-editor" type="button" class="btn btn-secondary">Open Config &amp; JSON File Editor</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- VIEW 7: CONFIG & JSON EDITOR                                     -->
+      <!-- ================================================================ -->
+      <section id="tab-config-editor" class="tab-panel">
+        <div id="cfg-restart-banner" class="cfg-restart-banner hidden" role="status" aria-live="polite">
+          <span class="cfg-pulse-dot" aria-hidden="true"></span>
+          <div class="stack" style="gap:0.15rem;">
+            <strong id="cfg-restart-title">Server is restarting…</strong>
+            <span id="cfg-restart-detail" class="muted">Waiting for TetherGuard to come back online. If you changed the listen port or TLS mode, open the new URL once ready.</span>
+          </div>
+        </div>
+
+        <div class="card stack">
+          <div class="row-between">
+            <div>
+              <h3>Direct Config &amp; JSON File Editor</h3>
+              <p id="cfg-file-desc" class="muted">Edit server TOML/JSON configuration files directly with live validation, highlighted key settings, and one-click Save &amp; Restart.</p>
+            </div>
+            <div class="inline-cluster">
+              <span id="cfg-file-format" class="badge info">TOML</span>
+              <span id="cfg-file-mode" class="badge warn">Restart Required</span>
+              <span id="cfg-dirty-badge" class="badge sev-high hidden">Unsaved Changes</span>
+            </div>
+          </div>
+
+          <div class="row-between">
+            <div id="cfg-file-tabs" class="chip-bar" role="tablist" aria-label="Configuration Files"></div>
+            <span class="muted">Source: <code id="cfg-file-path" class="mono-inline">—</code></span>
+          </div>
+
+          <div class="cfg-toolbar">
+            <div class="inline-cluster">
+              <button id="btn-cfg-reload" type="button" class="btn btn-secondary btn-sm">Reload</button>
+              <button id="btn-cfg-validate" type="button" class="btn btn-secondary btn-sm">Validate</button>
+              <button id="btn-cfg-format" type="button" class="btn btn-secondary btn-sm hidden">Format JSON</button>
+            </div>
+            <div class="inline-cluster">
+              <button id="btn-cfg-save" type="button" class="btn btn-primary btn-sm">Save</button>
+              <button id="btn-cfg-save-restart" type="button" class="btn btn-warn btn-sm">Save &amp; Restart Server</button>
+              <button id="btn-cfg-restart-only" type="button" class="btn btn-ghost btn-sm">Restart Server</button>
+            </div>
+          </div>
+
+          <div id="cfg-validation-msg" class="cfg-validation-msg hidden" role="status"></div>
+
+          <div class="cfg-workspace">
+            <div class="cfg-editor-pane">
+              <div class="cfg-legend">
+                <span class="cfg-legend-item"><i class="cfg-swatch swatch-key-hi"></i>Key Setting (Highlighted)</span>
+                <span class="cfg-legend-item"><i class="cfg-swatch swatch-section"></i>Section</span>
+                <span class="cfg-legend-item"><i class="cfg-swatch swatch-string"></i>String</span>
+                <span class="cfg-legend-item"><i class="cfg-swatch swatch-num"></i>Number / Bool</span>
+                <span class="cfg-legend-item"><i class="cfg-swatch swatch-comment"></i>Comment</span>
+                <span class="muted" style="margin-left:auto;font-size:0.78rem;">Ctrl+S to save · Tab inserts 2 spaces</span>
+              </div>
+              <div class="cfg-editor-shell">
+                <div id="cfg-gutter" class="cfg-gutter" aria-hidden="true"></div>
+                <div class="cfg-editor-stage">
+                  <pre id="cfg-highlight" class="cfg-highlight" aria-hidden="true"><code id="cfg-highlight-code"></code></pre>
+                  <textarea
+                    id="cfg-textarea"
+                    class="cfg-textarea"
+                    spellcheck="false"
+                    autocomplete="off"
+                    autocapitalize="off"
+                    autocorrect="off"
+                    aria-label="Configuration file text editor"
+                  ></textarea>
+                </div>
+              </div>
+              <div class="cfg-statusbar">
+                <span id="cfg-status-cursor">Ln 1, Col 1</span>
+                <span id="cfg-status-lines">0 lines</span>
+                <span id="cfg-status-keys">0 highlighted key settings</span>
+              </div>
+            </div>
+
+            <aside class="cfg-key-sidebar">
+              <div class="row-between">
+                <h4>Highlighted Key Settings</h4>
+                <span id="cfg-key-count" class="badge warn">0</span>
+              </div>
+              <input id="cfg-key-filter" type="text" placeholder="Filter key settings..." aria-label="Filter key settings" />
+              <div id="cfg-key-list" class="cfg-key-list"></div>
+            </aside>
+          </div>
         </div>
       </section>
     </main>

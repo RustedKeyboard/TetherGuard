@@ -15,9 +15,11 @@ use guard_policy::{
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tether_core::{Ed25519SigningKey, MasterKey, PkiStore};
+use tokio::sync::Notify;
 
 pub use crate::bundled_assets::{DEFAULT_POLICY_JSON, DEFAULT_RULES_TOML};
 pub const DEFAULT_GROUP_NAME: &str = "TetherGuard";
@@ -42,6 +44,8 @@ pub struct AppState {
     pub login_limiter: Arc<Mutex<LoginRateLimiter>>,
     pub web_tls: Option<Arc<ReloadableWebTls>>,
     pub acme: Option<Arc<AcmeManager>>,
+    pub restart_requested: Arc<AtomicBool>,
+    pub restart_notify: Arc<Notify>,
 }
 
 impl AppState {
@@ -187,6 +191,8 @@ impl AppState {
             login_limiter,
             web_tls: None,
             acme: None,
+            restart_requested: Arc::new(AtomicBool::new(false)),
+            restart_notify: Arc::new(Notify::new()),
         })
     }
 
@@ -358,6 +364,22 @@ impl AppState {
             .ok()
             .and_then(|map| map.get(profile_id).copied())
             .unwrap_or(false)
+    }
+
+    pub fn active_config_path(&self) -> PathBuf {
+        self.runtime_spec
+            .config_path
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("config.toml"))
+    }
+
+    pub fn request_restart(&self) {
+        self.restart_requested.store(true, Ordering::SeqCst);
+        self.restart_notify.notify_waiters();
+    }
+
+    pub fn is_restart_requested(&self) -> bool {
+        self.restart_requested.load(Ordering::SeqCst)
     }
 }
 

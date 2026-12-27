@@ -386,3 +386,339 @@ th { color: var(--muted); font-weight: 600; }
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   gap: 0.65rem;
 }
+
+/* ------------------------------------------------------------------------- */
+/* Direct Config & JSON File Editor                                          */
+/* ------------------------------------------------------------------------- */
+.cfg-restart-banner {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+  padding: 0.9rem 1.1rem;
+  border-radius: var(--radius);
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  color: var(--text);
+}
+.cfg-pulse-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: var(--warn);
+  flex-shrink: 0;
+  box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.7);
+  animation: cfg-pulse 1.3s ease-in-out infinite;
+}
+@keyframes cfg-pulse {
+  0% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.7); }
+  70% { box-shadow: 0 0 0 10px rgba(245, 158, 11, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0); }
+}
+
+.cfg-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  padding: 0.65rem 0.8rem;
+  background: var(--surface-3);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.cfg-validation-msg {
+  padding: 0.6rem 0.85rem;
+  border-radius: 8px;
+  font-size: 0.86rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+  border: 1px solid var(--border);
+  background: var(--surface-3);
+}
+.cfg-validation-msg.ok {
+  color: #bbf7d0;
+  border-color: rgba(34, 197, 94, 0.5);
+  background: rgba(34, 197, 94, 0.12);
+}
+.cfg-validation-msg.err {
+  color: #fecaca;
+  border-color: rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.14);
+}
+
+.cfg-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: 1rem;
+  align-items: start;
+}
+@media (max-width: 1080px) {
+  .cfg-workspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.cfg-editor-pane {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  overflow: hidden;
+  background: #090e1a;
+}
+
+.cfg-legend {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+  flex-wrap: wrap;
+  padding: 0.45rem 0.75rem;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.cfg-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+.cfg-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+}
+.swatch-key-hi { background: #fde047; box-shadow: 0 0 6px rgba(250, 204, 21, 0.5); }
+.swatch-section { background: #c084fc; }
+.swatch-string { background: #86efac; }
+.swatch-num { background: #60a5fa; }
+.swatch-comment { background: #64748b; }
+
+.cfg-editor-shell {
+  display: flex;
+  position: relative;
+  height: min(62vh, 620px);
+  min-height: 360px;
+  background: #090e1a;
+  overflow: hidden;
+}
+
+.cfg-gutter {
+  width: 56px;
+  flex-shrink: 0;
+  padding: 12px 8px 12px 6px;
+  text-align: right;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 13px;
+  line-height: 20px;
+  color: #475569;
+  background: #060a14;
+  border-right: 1px solid #1e293b;
+  overflow: hidden;
+  user-select: none;
+}
+.cfg-gutter-line {
+  height: 20px;
+  line-height: 20px;
+  position: relative;
+}
+.cfg-gutter-line.is-key {
+  color: #fbbf24;
+  font-weight: 700;
+}
+.cfg-gutter-line.is-key::before {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: #f59e0b;
+  margin-right: 5px;
+  vertical-align: middle;
+}
+
+.cfg-editor-stage {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+.cfg-highlight,
+.cfg-textarea {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  padding: 12px 14px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 13px;
+  line-height: 20px;
+  tab-size: 2;
+  white-space: pre;
+  word-wrap: normal;
+  overflow-wrap: normal;
+  overflow: auto;
+  box-sizing: border-box;
+}
+
+.cfg-highlight {
+  pointer-events: none;
+  background: transparent;
+  color: #e2e8f0;
+  z-index: 1;
+}
+.cfg-highlight code {
+  display: block;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.cfg-textarea {
+  z-index: 2;
+  color: transparent;
+  background: transparent;
+  caret-color: #f8fafc;
+  resize: none;
+  outline: none;
+  -webkit-text-fill-color: transparent;
+}
+.cfg-textarea:focus {
+  outline: none;
+  box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45);
+}
+.cfg-textarea::selection {
+  background: rgba(56, 189, 248, 0.3);
+}
+
+.cfg-line {
+  display: block;
+  min-height: 20px;
+  padding: 0 4px;
+  margin: 0 -4px;
+  border-radius: 2px;
+}
+.cfg-line-key {
+  background: rgba(245, 158, 11, 0.12);
+  box-shadow: inset 3px 0 0 #f59e0b;
+}
+.cfg-line-flash {
+  background: rgba(56, 189, 248, 0.28);
+  box-shadow: inset 3px 0 0 #38bdf8;
+}
+
+.tok-comment { color: #64748b; font-style: italic; }
+.tok-section { color: #c084fc; font-weight: 700; }
+.tok-key { color: #7dd3fc; }
+.tok-key-important {
+  color: #fde047;
+  font-weight: 700;
+  text-shadow: 0 0 10px rgba(250, 204, 21, 0.25);
+}
+.tok-string { color: #86efac; }
+.tok-number { color: #60a5fa; }
+.tok-bool { color: #f472b6; font-weight: 600; }
+.tok-punct { color: #94a3b8; }
+
+.cfg-statusbar {
+  display: flex;
+  align-items: center;
+  gap: 1.25rem;
+  flex-wrap: wrap;
+  padding: 0.4rem 0.75rem;
+  background: var(--surface-2);
+  border-top: 1px solid var(--border);
+  font-size: 0.76rem;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+}
+
+.cfg-key-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  background: var(--surface-3);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 0.85rem;
+  max-height: calc(min(62vh, 620px) + 74px);
+}
+.cfg-key-sidebar h4 {
+  margin: 0;
+  font-size: 0.94rem;
+  color: var(--warn);
+}
+.cfg-key-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  overflow-y: auto;
+  padding-right: 0.15rem;
+}
+.cfg-key-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+  width: 100%;
+  text-align: left;
+  padding: 0.55rem 0.65rem;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  border-left: 3px solid #f59e0b;
+  background: var(--surface-2);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+.cfg-key-item:hover {
+  background: #263449;
+  border-color: var(--primary);
+  border-left-color: #fde047;
+}
+.cfg-key-item.missing {
+  border-left-color: #475569;
+  opacity: 0.72;
+  cursor: default;
+}
+.cfg-key-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+}
+.cfg-key-name {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: #fde047;
+}
+.cfg-key-item.missing .cfg-key-name {
+  color: var(--muted);
+}
+.cfg-key-line-pill {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 0.7rem;
+  padding: 0.08rem 0.4rem;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.2);
+  color: #fcd34d;
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  white-space: nowrap;
+}
+.cfg-key-val {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 0.76rem;
+  color: #86efac;
+  word-break: break-all;
+}
+.cfg-key-desc {
+  font-size: 0.76rem;
+  color: var(--muted);
+  line-height: 1.3;
+}

@@ -30,7 +30,7 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 use std::net::{IpAddr, SocketAddr};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -158,6 +158,12 @@ pub fn build_router(state: AppState) -> Router {
             post(post_server_tls_acme_provision),
         )
         .route("/api/v1/server/tls/upload", post(post_server_tls_upload))
+        .route("/api/v1/server/config-files", get(get_server_config_files))
+        .route(
+            "/api/v1/server/config-files/{file_id}",
+            put(put_server_config_file),
+        )
+        .route("/api/v1/server/restart", post(post_server_restart))
         .route("/api/v1/events/stream", get(events_sse))
         .route("/api/v1/ws", get(events_ws));
 
@@ -2145,13 +2151,30 @@ async fn events_ws(
 ) -> Result<Response, ServerError> {
     let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
     let bus = state.event_bus.clone();
-    Ok(ws.on_upgrade(move |socket| drive_ws(socket, bus)))
+    let restart_requested = state.restart_requested.clone();
+    let restart_notify = state.restart_notify.clone();
+    Ok(ws.on_upgrade(move |socket| drive_ws(socket, bus, restart_requested, restart_notify)))
 }
 
-async fn drive_ws(mut socket: WebSocket, bus: crate::event_bus::EventBus) {
+async fn drive_ws(
+    mut socket: WebSocket,
+    bus: crate::event_bus::EventBus,
+    restart_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    restart_notify: std::sync::Arc<tokio::sync::Notify>,
+) {
     let mut rx = bus.subscribe();
     loop {
+        if restart_requested.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = socket.send(WsMessage::Close(None)).await;
+            break;
+        }
         tokio::select! {
+            _ = restart_notify.notified() => {
+                if restart_requested.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _ = socket.send(WsMessage::Close(None)).await;
+                    break;
+                }
+            }
             recv = rx.recv() => {
                 match recv {
                     Ok(ev) => {
@@ -3003,6 +3026,439 @@ async fn post_server_tls_upload(
         "ok": true,
         "tls": st,
         "acme": acme_view,
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// Direct Config & JSON/TOML File Editor + Graceful Server Restart
+// ---------------------------------------------------------------------------
+
+fn key_setting_meta(
+    key: &str,
+    section: &str,
+    label: &str,
+    description: &str,
+    category: &str,
+) -> serde_json::Value {
+    json!({
+        "key": key,
+        "section": section,
+        "label": label,
+        "description": description,
+        "category": category,
+    })
+}
+
+fn config_toml_key_settings() -> Vec<serde_json::Value> {
+    vec![
+        key_setting_meta("http_bind", "[server]", "HTTP/HTTPS Bind", "Web UI & API listen address (host:port)", "Network"),
+        key_setting_meta("public_url", "[server]", "Public URL", "External URL used for QR pairing & webhook links", "Network"),
+        key_setting_meta("trust_proxy_headers", "[server]", "Trust Proxy Headers", "Trust X-Forwarded-* headers from a reverse proxy", "Security"),
+        key_setting_meta("enabled", "[server.tls] / [adapters.*]", "Enabled Toggle", "Enable HTTPS/TLS, DNS proxy, or optional external adapters", "Core"),
+        key_setting_meta("auto_acme", "[server.tls]", "Auto Let's Encrypt", "Automatic Let's Encrypt HTTPS certificate provisioning", "TLS"),
+        key_setting_meta("acme_domain", "[server.tls]", "ACME Domain", "Domain or public IP for Let's Encrypt certificate", "TLS"),
+        key_setting_meta("http_redirect_port", "[server.tls]", "HTTP Redirect Port", "Plain HTTP redirect & ACME HTTP-01 fallback port", "TLS"),
+        key_setting_meta("bind_addr", "[tunnel]", "Agent Tunnel Bind", "Dedicated mTLS agent port (or \"none\" for single-port 443 SNI)", "Tunnel"),
+        key_setting_meta("require_mfa", "[auth]", "Require MFA", "Require TOTP MFA for parent logins", "Security"),
+        key_setting_meta("session_ttl_hours", "[auth]", "Session TTL (hrs)", "Parent session lifetime in hours", "Security"),
+        key_setting_meta("offline_alert_grace_secs", "[agent_defaults]", "Offline Grace (s)", "Seconds before a missing heartbeat triggers an alert", "Agents"),
+        key_setting_meta("upstream_url", "[agent_defaults.dns_proxy]", "Upstream DNS URL", "Default encrypted DoH/DoT upstream resolver URL", "DNS"),
+        key_setting_meta("min_severity", "[adapters.*]", "Min Alert Severity", "Minimum severity forwarded to external adapters", "Adapters"),
+    ]
+}
+
+fn policy_json_key_settings() -> Vec<serde_json::Value> {
+    vec![
+        key_setting_meta("exempt_admin_accounts", "defaults", "Exempt Admin Accounts", "Windows Admin safety invariant (must stay true)", "Safety"),
+        key_setting_meta("timezone", "defaults", "Timezone", "Household timezone for curfews & daily reset", "Schedule"),
+        key_setting_meta("profile_id", "profiles", "Profile ID", "Unique kid profile identifier", "Profile"),
+        key_setting_meta("display_name", "profiles", "Display Name", "Kid profile display name", "Profile"),
+        key_setting_meta("weekday_minutes", "budget", "Weekday Minutes", "Mon-Fri daily screen-time budget (minutes)", "Screen Time"),
+        key_setting_meta("weekend_minutes", "budget", "Weekend Minutes", "Sat-Sun daily screen-time budget (minutes)", "Screen Time"),
+        key_setting_meta("curfews", "profiles", "Curfews", "Scheduled bedtimes & lockout windows", "Schedule"),
+        key_setting_meta("homework_mode", "profiles", "Homework Mode", "Strict allowlist-only study mode settings", "Focus"),
+        key_setting_meta("blocked_domains", "web_filter", "Blocked Domains", "Explicitly blocked domain names", "Web Filter"),
+        key_setting_meta("blocked_processes", "app_filter", "Blocked Processes", "Blocked executable names", "App Filter"),
+        key_setting_meta("trust_mode", "profiles", "Trust Mode", "Toggle strict blocking vs audit/trust mode", "Enforcement"),
+        key_setting_meta("block_usb_storage", "usb_control", "Block USB Storage", "Block removable USB storage drives", "Hardware"),
+        key_setting_meta("machine_overrides", "profiles", "Device Overrides", "Per-computer schedule/filter overrides", "Per-PC"),
+        key_setting_meta("bound_accounts", "profiles", "Bound Accounts", "OS user accounts bound to this profile", "Accounts"),
+    ]
+}
+
+fn rules_toml_key_settings() -> Vec<serde_json::Value> {
+    vec![
+        key_setting_meta("schema_version", "root", "Schema Version", "Safety rules schema version", "Schema"),
+        key_setting_meta("id", "[[rules]]", "Rule ID", "Unique safety rule identifier", "Rule"),
+        key_setting_meta("severity", "[[rules]]", "Severity", "Alert severity (Low, Medium, High, Critical)", "Alerting"),
+        key_setting_meta("enabled", "[[rules]]", "Enabled", "Toggle rule evaluation on or off", "Rule"),
+        key_setting_meta("keywords", "[[rules]]", "Keywords", "Keyword trigger list", "Detection"),
+        key_setting_meta("regex_patterns", "[[rules]]", "Regex Patterns", "Regular expression trigger patterns", "Detection"),
+        key_setting_meta("capture_snapshot", "[[rules]]", "Capture Snapshot", "Capture encrypted screenshot on rule trigger", "Privacy"),
+        key_setting_meta("notify_parent", "[[rules]]", "Notify Parent", "Push real-time parent notification on trigger", "Alerting"),
+        key_setting_meta("cooldown_secs", "[[rules]]", "Cooldown (s)", "Minimum seconds between repeat alerts", "Rate Limit"),
+    ]
+}
+
+fn dns_config_key_settings() -> Vec<serde_json::Value> {
+    vec![
+        key_setting_meta("enabled", "root", "Enabled", "Enable local agent DNS filtering proxy", "DNS"),
+        key_setting_meta("listen_addr", "root", "Listen Address", "Local DNS proxy bind address (127.0.0.1:53)", "Network"),
+        key_setting_meta("upstream_protocol", "root", "Upstream Protocol", "Encrypted DNS protocol (doh or dot)", "Upstream"),
+        key_setting_meta("upstream_url", "root", "Upstream URL", "Encrypted upstream DNS endpoint URL", "Upstream"),
+        key_setting_meta("upstream_bootstrap_ips", "root", "Bootstrap IPs", "Bootstrap IPs used to resolve upstream hostname", "Upstream"),
+        key_setting_meta("failsafe_fallback_dns", "root", "Failsafe DNS", "Fallback resolvers applied on clean agent stop", "Safety"),
+        key_setting_meta("always_exempt_domains", "root", "Always Exempt Domains", "Domains never sinkholed (server & upstream)", "Safety"),
+    ]
+}
+
+fn schedule_delayed_restart(state: &AppState) {
+    let st = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        st.request_restart();
+    });
+}
+
+fn load_config_toml_text(state: &AppState) -> (String, String, bool) {
+    let path = state.active_config_path();
+    if path.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            return (raw, path.display().to_string(), true);
+        }
+    }
+    let rendered = match toml::to_string_pretty(&*state.config) {
+        Ok(s) => format!(
+            "# TetherGuard server configuration (active runtime defaults)\n# Saving writes this file to: {}\n\n{}",
+            path.display(),
+            s
+        ),
+        Err(_) => crate::bundled_assets::DEFAULT_CONFIG_TOML.to_string(),
+    };
+    (rendered, path.display().to_string(), false)
+}
+
+fn write_config_toml_atomic(path: &std::path::Path, content: &str) -> Result<(), ServerError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_path = path.with_extension("toml.tmp");
+    std::fs::write(&tmp_path, content.as_bytes())?;
+    if let Err(rename_err) = std::fs::rename(&tmp_path, path) {
+        // On Windows, replacing an existing file via rename can fail if target exists; write directly as fallback.
+        let _ = std::fs::remove_file(&tmp_path);
+        std::fs::write(path, content.as_bytes()).map_err(|_| ServerError::Io(rename_err))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+async fn get_server_config_files(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let _actor = require_auth(&state, &headers, false, ParentRole::Admin)?;
+    let (config_toml, config_path, config_exists_on_disk) = load_config_toml_text(&state);
+    let (policy, policy_rev) = state.current_policy()?;
+    let policy_json = serde_json::to_string_pretty(&policy)?;
+    let rules_toml = state.current_rules_toml()?;
+    let dns_cfg = state.current_dns_config()?;
+    let dns_json = serde_json::to_string_pretty(&dns_cfg)?;
+
+    Ok(Json(json!({
+        "active_config_path": config_path,
+        "files": [
+            {
+                "id": "config.toml",
+                "filename": "config.toml",
+                "format": "toml",
+                "requires_restart": true,
+                "exists_on_disk": config_exists_on_disk,
+                "disk_path": config_path,
+                "description": "Server listeners, HTTPS/ACME TLS, storage retention, auth, agent defaults, and optional external adapters.",
+                "content": config_toml,
+                "key_settings": config_toml_key_settings(),
+            },
+            {
+                "id": "policy.json",
+                "filename": "policy.json",
+                "format": "json",
+                "requires_restart": false,
+                "exists_on_disk": true,
+                "disk_path": format!("Encrypted SQLite (live revision: {})", policy_rev),
+                "description": "Kid profiles, budgets, curfews, homework mode, web/app filters, USB controls, and per-device overrides (hot-pushes to connected agents).",
+                "content": policy_json,
+                "key_settings": policy_json_key_settings(),
+            },
+            {
+                "id": "rules.toml",
+                "filename": "rules.toml",
+                "format": "toml",
+                "requires_restart": false,
+                "exists_on_disk": true,
+                "disk_path": "Encrypted SQLite (active safety rules)",
+                "description": "Safety detection rules, severity levels, keyword/regex triggers, and slang lexicon (hot-pushes to connected agents).",
+                "content": rules_toml,
+                "key_settings": rules_toml_key_settings(),
+            },
+            {
+                "id": "dns_config.json",
+                "filename": "dns_config.json",
+                "format": "json",
+                "requires_restart": false,
+                "exists_on_disk": true,
+                "disk_path": "Encrypted SQLite (active agent DNS proxy config)",
+                "description": "Embedded agent DNS proxy settings: DoH/DoT upstream, bootstrap IPs, failsafe resolvers, and exempt domains (hot-pushes to connected agents).",
+                "content": dns_json,
+                "key_settings": dns_config_key_settings(),
+            }
+        ]
+    })))
+}
+
+#[derive(Deserialize)]
+struct PutConfigFileRequest {
+    content: String,
+    #[serde(default)]
+    validate_only: bool,
+    #[serde(default)]
+    restart: bool,
+}
+
+fn reject_unknown_fields(file_label: &str, unknown: Vec<String>) -> Result<(), ServerError> {
+    if !unknown.is_empty() {
+        return Err(ServerError::BadRequest(format!(
+            "Invalid {}: unknown or misspelled setting(s): {}",
+            file_label,
+            unknown.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+async fn put_server_config_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(file_id): AxumPath<String>,
+    Json(req): Json<PutConfigFileRequest>,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
+    let now = now_unix_epoch();
+
+    let mut revision_id: Option<String> = None;
+    let mut pushed_machines: Option<Vec<String>> = None;
+    let mut rule_count: Option<usize> = None;
+    let requires_restart: bool;
+    let mut message: String;
+
+    match file_id.as_str() {
+        "config.toml" => {
+            requires_restart = true;
+            let parsed = crate::config::ServerConfig::from_toml_str(&req.content)
+                .map_err(|e| ServerError::BadRequest(format!("Invalid config.toml: {}", e)))?;
+            let unknown =
+                crate::strict_de::find_unknown_toml_fields::<crate::config::ServerConfig>(
+                    &req.content,
+                )
+                .map_err(|e| ServerError::BadRequest(format!("Invalid config.toml: {}", e)))?;
+            reject_unknown_fields("config.toml", unknown)?;
+            parsed.server.http_bind.trim().parse::<SocketAddr>().map_err(|e| {
+                ServerError::BadRequest(format!(
+                    "Invalid server.http_bind '{}': {}",
+                    parsed.server.http_bind, e
+                ))
+            })?;
+            if !crate::config::is_dedicated_tunnel_disabled(&parsed.tunnel.bind_addr) {
+                parsed
+                    .tunnel
+                    .bind_addr
+                    .trim()
+                    .parse::<SocketAddr>()
+                    .map_err(|e| {
+                        ServerError::BadRequest(format!(
+                            "Invalid tunnel.bind_addr '{}': {} (use host:port or \"none\")",
+                            parsed.tunnel.bind_addr, e
+                        ))
+                    })?;
+            }
+            if !req.validate_only {
+                let path = state.active_config_path();
+                write_config_toml_atomic(&path, &req.content)?;
+                message = format!("Saved config.toml to {}", path.display());
+            } else {
+                message = "config.toml is valid.".to_string();
+            }
+        }
+        "policy.json" => {
+            requires_restart = false;
+            let parsed = PolicyDocument::from_json_str(&req.content)
+                .map_err(|e| ServerError::BadRequest(format!("Invalid policy.json: {}", e)))?;
+            let unknown =
+                crate::strict_de::find_unknown_json_fields::<PolicyDocument>(&req.content)
+                    .map_err(|e| ServerError::BadRequest(format!("Invalid policy.json: {}", e)))?;
+            reject_unknown_fields("policy.json", unknown)?;
+            if !req.validate_only {
+                let rev = format!("rev-{}", Uuid::new_v4().simple());
+                state.store.save_policy(&parsed, &rev, now)?;
+                let dns_cfg = state.current_dns_config().ok();
+                let pushed = broadcast_policy_update(&state, &rev, parsed, dns_cfg).await;
+                let pushed_len = pushed.len();
+                state.event_bus.publish(ServerEvent::PolicyUpdated {
+                    revision_id: rev.clone(),
+                    updated_by: actor.display_name.clone(),
+                });
+                revision_id = Some(rev.clone());
+                pushed_machines = Some(pushed);
+                message = format!(
+                    "Saved policy.json (revision {}) and pushed to {} online agent(s).",
+                    rev, pushed_len
+                );
+            } else {
+                message = format!(
+                    "policy.json is valid ({} profile(s)).",
+                    parsed.profiles.len()
+                );
+            }
+        }
+        "rules.toml" => {
+            requires_restart = false;
+            let parsed = RulesDocument::from_toml_str(&req.content)
+                .map_err(|e| ServerError::BadRequest(format!("Invalid rules.toml: {}", e)))?;
+            let unknown =
+                crate::strict_de::find_unknown_toml_fields::<RulesDocument>(&req.content)
+                    .map_err(|e| ServerError::BadRequest(format!("Invalid rules.toml: {}", e)))?;
+            reject_unknown_fields("rules.toml", unknown)?;
+            let count = parsed.rules.len();
+            rule_count = Some(count);
+            if !req.validate_only {
+                state.store.save_rules_toml(&req.content, now)?;
+                let pushed = broadcast_rules_update(&state, req.content.clone()).await;
+                let pushed_len = pushed.len();
+                state.event_bus.publish(ServerEvent::RulesUpdated {
+                    updated_by: actor.display_name.clone(),
+                    rule_count: count,
+                });
+                pushed_machines = Some(pushed);
+                message = format!(
+                    "Saved rules.toml ({} rule(s)) and pushed to {} online agent(s).",
+                    count, pushed_len
+                );
+            } else {
+                message = format!("rules.toml is valid ({} rule(s)).", count);
+            }
+        }
+        "dns_config.json" => {
+            requires_restart = false;
+            let parsed: DnsProxyConfig = serde_json::from_str(&req.content)
+                .map_err(|e| ServerError::BadRequest(format!("Invalid dns_config.json: {}", e)))?;
+            let unknown =
+                crate::strict_de::find_unknown_json_fields::<DnsProxyConfig>(&req.content).map_err(
+                    |e| ServerError::BadRequest(format!("Invalid dns_config.json: {}", e)),
+                )?;
+            reject_unknown_fields("dns_config.json", unknown)?;
+            if parsed.listen_addr.trim().is_empty() {
+                return Err(ServerError::BadRequest(
+                    "dns_config.json: listen_addr cannot be empty".to_string(),
+                ));
+            }
+            if parsed.enabled {
+                let up = parsed.upstream_url.trim();
+                if up.is_empty() {
+                    return Err(ServerError::BadRequest(
+                        "dns_config.json: upstream_url cannot be empty when enabled = true"
+                            .to_string(),
+                    ));
+                }
+                let lower = up.to_ascii_lowercase();
+                if !(lower.starts_with("https://")
+                    || lower.starts_with("tls://")
+                    || lower.contains('.'))
+                {
+                    return Err(ServerError::BadRequest(format!(
+                        "dns_config.json: upstream_url '{}' must be a valid DoH (https://...), DoT (tls://...), or hostname",
+                        up
+                    )));
+                }
+            }
+            if !req.validate_only {
+                state.store.save_dns_config(&parsed, now)?;
+                let (policy, rev) = state.current_policy()?;
+                let pushed = broadcast_policy_update(&state, &rev, policy, Some(parsed)).await;
+                let pushed_len = pushed.len();
+                revision_id = Some(rev);
+                pushed_machines = Some(pushed);
+                message = format!(
+                    "Saved dns_config.json and pushed to {} online agent(s).",
+                    pushed_len
+                );
+            } else {
+                message = "dns_config.json is valid.".to_string();
+            }
+        }
+        other => {
+            return Err(ServerError::NotFound(format!(
+                "Unknown config file '{}'. Expected one of: config.toml, policy.json, rules.toml, dns_config.json",
+                other
+            )));
+        }
+    }
+
+    let restarting = !req.validate_only && req.restart;
+    if !req.validate_only {
+        state.record_audit(
+            &actor.id,
+            &actor.display_name,
+            "update_config_file",
+            &file_id,
+            json!({
+                "bytes": req.content.len(),
+                "restart": restarting,
+                "revision_id": revision_id,
+                "pushed_machines": pushed_machines,
+                "rule_count": rule_count,
+            }),
+        )?;
+        if restarting {
+            message.push_str(" Server restart initiated.");
+            schedule_delayed_restart(&state);
+        }
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "file_id": file_id,
+        "validated": true,
+        "saved": !req.validate_only,
+        "restarting": restarting,
+        "requires_restart": requires_restart,
+        "revision_id": revision_id,
+        "pushed_machines": pushed_machines,
+        "rule_count": rule_count,
+        "message": message,
+    })))
+}
+
+async fn post_server_restart(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
+    state.record_audit(
+        &actor.id,
+        &actor.display_name,
+        "restart_server",
+        "guard-server",
+        json!({ "source": "web_ui" }),
+    )?;
+    schedule_delayed_restart(&state);
+    Ok(Json(json!({
+        "ok": true,
+        "restarting": true,
+        "message": "Server restart initiated.",
     })))
 }
 

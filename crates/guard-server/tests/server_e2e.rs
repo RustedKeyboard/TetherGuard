@@ -6336,3 +6336,300 @@ async fn profile_lifecycle_machine_overrides_and_per_client_controls_e2e() {
     server.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn config_editor_api_reads_validates_saves_and_triggers_restart() {
+    let dir = temp_test_dir("config-editor-e2e");
+    let cfg = test_server_config(&dir);
+    let server = start_server(cfg, dir.clone())
+        .await
+        .expect("start server");
+    let base = format!("http://{}", server.http_addr);
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("http client");
+
+    // Initial setup as admin parent.
+    let setup: Value = http
+        .post(format!("{}/api/v1/auth/setup", base))
+        .json(&json!({
+            "id": "parent_admin",
+            "display_name": "Admin Parent",
+            "password": "StrongPassword!1",
+            "enable_mfa": false
+        }))
+        .send()
+        .await
+        .expect("setup")
+        .json()
+        .await
+        .expect("setup json");
+    let token = setup["token"].as_str().expect("token").to_string();
+    let auth_hdr = format!("Bearer {}", token);
+
+    // 1. GET /api/v1/server/config-files returns all 4 files with curated key_settings.
+    let list_resp = http
+        .get(format!("{}/api/v1/server/config-files", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .expect("get config files");
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json: Value = list_resp.json().await.expect("list json");
+    let files = list_json["files"].as_array().expect("files array");
+    assert_eq!(files.len(), 4);
+
+    for id in ["config.toml", "policy.json", "rules.toml", "dns_config.json"] {
+        let entry = files
+            .iter()
+            .find(|f| f["id"] == id)
+            .unwrap_or_else(|| panic!("missing file {}", id));
+        assert!(
+            !entry["content"].as_str().unwrap_or("").trim().is_empty(),
+            "file {} content must be non-empty",
+            id
+        );
+        assert!(
+            !entry["key_settings"].as_array().unwrap().is_empty(),
+            "file {} key_settings must be non-empty",
+            id
+        );
+    }
+
+    let orig_config_toml = files
+        .iter()
+        .find(|f| f["id"] == "config.toml")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let orig_policy_json = files
+        .iter()
+        .find(|f| f["id"] == "policy.json")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let orig_rules_toml = files
+        .iter()
+        .find(|f| f["id"] == "rules.toml")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let orig_dns_json = files
+        .iter()
+        .find(|f| f["id"] == "dns_config.json")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Reject invalid config.toml.
+    let bad_toml = http
+        .put(format!("{}/api/v1/server/config-files/config.toml", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "content": "this is = [not valid toml" }))
+        .send()
+        .await
+        .expect("bad config.toml");
+    assert_eq!(bad_toml.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Reject invalid http_bind address in config.toml.
+    let bad_bind_toml = orig_config_toml.replace(
+        "127.0.0.1:0",
+        "not-a-socket-addr",
+    );
+    let bad_bind_resp = http
+        .put(format!("{}/api/v1/server/config-files/config.toml", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "content": bad_bind_toml }))
+        .send()
+        .await
+        .expect("bad bind");
+    assert_eq!(bad_bind_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 4. validate_only = true does NOT write config.toml to disk.
+    let cfg_path = dir.join("config.toml");
+    assert!(!cfg_path.exists());
+    let val_resp = http
+        .put(format!("{}/api/v1/server/config-files/config.toml", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "content": orig_config_toml,
+            "validate_only": true
+        }))
+        .send()
+        .await
+        .expect("validate config.toml");
+    assert_eq!(val_resp.status(), StatusCode::OK);
+    let val_json: Value = val_resp.json().await.unwrap();
+    assert_eq!(val_json["validated"], true);
+    assert_eq!(val_json["saved"], false);
+    assert!(!cfg_path.exists());
+
+    // 5. Save config.toml with modified public_url -> persisted to disk.
+    let updated_toml = orig_config_toml.replace(
+        "http://127.0.0.1",
+        "https://guard.family.test",
+    );
+    let updated_toml = if updated_toml == orig_config_toml {
+        orig_config_toml.replace(
+            "https://guard.example.lan",
+            "https://guard.family.test",
+        )
+    } else {
+        updated_toml
+    };
+    let save_cfg_resp = http
+        .put(format!("{}/api/v1/server/config-files/config.toml", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "content": updated_toml,
+            "restart": false
+        }))
+        .send()
+        .await
+        .expect("save config.toml");
+    assert_eq!(save_cfg_resp.status(), StatusCode::OK);
+    let save_cfg_json: Value = save_cfg_resp.json().await.unwrap();
+    assert_eq!(save_cfg_json["saved"], true);
+    assert_eq!(save_cfg_json["restarting"], false);
+    assert_eq!(save_cfg_json["requires_restart"], true);
+    assert!(cfg_path.is_file());
+    let disk_toml = std::fs::read_to_string(&cfg_path).expect("read config.toml");
+    assert!(disk_toml.contains("guard.family.test") || disk_toml == updated_toml);
+
+    // 6. policy.json rejects exempt_admin_accounts = false and accepts valid edit.
+    let mut bad_policy: Value = serde_json::from_str(&orig_policy_json).unwrap();
+    bad_policy["defaults"]["exempt_admin_accounts"] = json!(false);
+    let bad_pol_resp = http
+        .put(format!("{}/api/v1/server/config-files/policy.json", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "content": serde_json::to_string_pretty(&bad_policy).unwrap() }))
+        .send()
+        .await
+        .expect("bad policy");
+    assert_eq!(bad_pol_resp.status(), StatusCode::BAD_REQUEST);
+
+    let ok_pol_resp = http
+        .put(format!("{}/api/v1/server/config-files/policy.json", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "content": orig_policy_json }))
+        .send()
+        .await
+        .expect("ok policy");
+    assert_eq!(ok_pol_resp.status(), StatusCode::OK);
+    let ok_pol_json: Value = ok_pol_resp.json().await.unwrap();
+    assert!(ok_pol_json["revision_id"].is_string());
+
+    // 7. rules.toml and dns_config.json save cleanly.
+    let ok_rules_resp = http
+        .put(format!("{}/api/v1/server/config-files/rules.toml", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "content": orig_rules_toml }))
+        .send()
+        .await
+        .expect("ok rules");
+    assert_eq!(ok_rules_resp.status(), StatusCode::OK);
+
+    let ok_dns_resp = http
+        .put(format!("{}/api/v1/server/config-files/dns_config.json", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "content": orig_dns_json }))
+        .send()
+        .await
+        .expect("ok dns");
+    assert_eq!(ok_dns_resp.status(), StatusCode::OK);
+
+    // 8. Reject misspelled/unknown keys across all 4 config files.
+    let typo_cfg = orig_config_toml.replace("http_bind =", "htp_bind =");
+    assert_ne!(typo_cfg, orig_config_toml);
+    let typo_cfg_resp = http
+        .put(format!("{}/api/v1/server/config-files/config.toml", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "content": typo_cfg }))
+        .send()
+        .await
+        .expect("typo config.toml");
+    assert_eq!(typo_cfg_resp.status(), StatusCode::BAD_REQUEST);
+    let typo_cfg_body = typo_cfg_resp.text().await.unwrap();
+    assert!(
+        typo_cfg_body.contains("server.htp_bind"),
+        "expected server.htp_bind in error, got: {}",
+        typo_cfg_body
+    );
+
+    let mut typo_pol: Value = serde_json::from_str(&orig_policy_json).unwrap();
+    typo_pol["profiles"][0]["weekday_minuts"] = json!(30);
+    let typo_pol_resp = http
+        .put(format!("{}/api/v1/server/config-files/policy.json", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "content": serde_json::to_string_pretty(&typo_pol).unwrap() }))
+        .send()
+        .await
+        .expect("typo policy.json");
+    assert_eq!(typo_pol_resp.status(), StatusCode::BAD_REQUEST);
+    let typo_pol_body = typo_pol_resp.text().await.unwrap();
+    assert!(
+        typo_pol_body.contains("weekday_minuts"),
+        "expected weekday_minuts in error, got: {}",
+        typo_pol_body
+    );
+
+    let typo_rules = format!("{}\nseverty = \"High\"\n", orig_rules_toml.trim_end());
+    let typo_rules_resp = http
+        .put(format!("{}/api/v1/server/config-files/rules.toml", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "content": typo_rules }))
+        .send()
+        .await
+        .expect("typo rules.toml");
+    assert_eq!(typo_rules_resp.status(), StatusCode::BAD_REQUEST);
+    let typo_rules_body = typo_rules_resp.text().await.unwrap();
+    assert!(
+        typo_rules_body.contains("severty"),
+        "expected severty in error, got: {}",
+        typo_rules_body
+    );
+
+    let mut typo_dns: Value = serde_json::from_str(&orig_dns_json).unwrap();
+    typo_dns["upstrem_url"] = json!("https://family.adguard-dns.com/dns-query");
+    let typo_dns_resp = http
+        .put(format!("{}/api/v1/server/config-files/dns_config.json", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "content": serde_json::to_string_pretty(&typo_dns).unwrap() }))
+        .send()
+        .await
+        .expect("typo dns_config.json");
+    assert_eq!(typo_dns_resp.status(), StatusCode::BAD_REQUEST);
+    let typo_dns_body = typo_dns_resp.text().await.unwrap();
+    assert!(
+        typo_dns_body.contains("upstrem_url"),
+        "expected upstrem_url in error, got: {}",
+        typo_dns_body
+    );
+
+    // 9. Save & Restart triggers delayed restart signal on AppState without dropping HTTP response.
+    assert!(!server.state.is_restart_requested());
+    let restart_resp = http
+        .put(format!("{}/api/v1/server/config-files/config.toml", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "content": updated_toml,
+            "restart": true
+        }))
+        .send()
+        .await
+        .expect("save and restart");
+    assert_eq!(restart_resp.status(), StatusCode::OK);
+    let restart_json: Value = restart_resp.json().await.unwrap();
+    assert_eq!(restart_json["restarting"], true);
+
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    assert!(server.state.is_restart_requested());
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

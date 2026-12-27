@@ -26,6 +26,10 @@
       title: "Settings",
       subtitle: "Opt-in server auto-start persistence, service status, and runtime configuration",
     },
+    "config-editor": {
+      title: "Config Editor",
+      subtitle: "Edit server TOML & JSON configuration files directly with key-setting highlighting and Save & Restart",
+    },
   };
 
   const state = {
@@ -48,6 +52,13 @@
     serverPersistence: null,
     serverRuntime: null,
     serverTls: null,
+    configFiles: [],
+    activeConfigFileId: "config.toml",
+    configDrafts: {},
+    configSavedSnapshots: {},
+    configJumpLine: null,
+    configJumpTimer: null,
+    configRestarting: false,
     sessions: [],
     ws: null,
     wsRetryTimer: null,
@@ -206,6 +217,7 @@
     if (tabName === "policy") loadPolicyTab().catch(reportErr);
     if (tabName === "agents") loadAgentsTab().catch(reportErr);
     if (tabName === "settings") loadSettingsTab().catch(reportErr);
+    if (tabName === "config-editor") loadConfigEditorTab(false).catch(reportErr);
   }
 
   function reportErr(err) {
@@ -3683,6 +3695,663 @@
     $("btn-close-lightbox").addEventListener("click", () => {
       $("lightbox").classList.add("hidden");
       $("lightbox-img").removeAttribute("src");
+    });
+
+    // Settings shortcut -> Config Editor tab
+    const btnOpenCfg = $("btn-open-config-editor");
+    if (btnOpenCfg) {
+      btnOpenCfg.addEventListener("click", () => switchTab("config-editor"));
+    }
+
+    // Config & JSON Editor wiring
+    wireConfigEditorEvents();
+  }
+
+  // -------------------------------------------------------------------------
+  // VIEW 7: DIRECT CONFIG & JSON FILE EDITOR (ZERO-DEPENDENCY HIGHLIGHTER)
+  // -------------------------------------------------------------------------
+
+  function getActiveConfigFile() {
+    return (
+      state.configFiles.find((f) => f.id === state.activeConfigFileId) ||
+      state.configFiles[0] ||
+      null
+    );
+  }
+
+  function getActiveConfigText() {
+    const f = getActiveConfigFile();
+    if (!f) return "";
+    if (Object.prototype.hasOwnProperty.call(state.configDrafts, f.id)) {
+      return state.configDrafts[f.id];
+    }
+    return f.content || "";
+  }
+
+  function isConfigFileDirty(fileId) {
+    if (!Object.prototype.hasOwnProperty.call(state.configDrafts, fileId)) return false;
+    const saved = Object.prototype.hasOwnProperty.call(state.configSavedSnapshots, fileId)
+      ? state.configSavedSnapshots[fileId]
+      : "";
+    return state.configDrafts[fileId] !== saved;
+  }
+
+  function showCfgValidation(msg, isError) {
+    const box = $("cfg-validation-msg");
+    if (!box) return;
+    if (!msg) {
+      box.classList.add("hidden");
+      box.textContent = "";
+      box.classList.remove("ok", "err");
+      return;
+    }
+    box.textContent = msg;
+    box.classList.remove("hidden", "ok", "err");
+    box.classList.add(isError ? "err" : "ok");
+  }
+
+  function setCfgControlsDisabled(disabled) {
+    [
+      "btn-cfg-reload",
+      "btn-cfg-validate",
+      "btn-cfg-format",
+      "btn-cfg-save",
+      "btn-cfg-save-restart",
+      "btn-cfg-restart-only",
+      "cfg-textarea",
+    ].forEach((id) => {
+      const node = $(id);
+      if (node) node.disabled = disabled;
+    });
+  }
+
+  function appendTok(parent, className, text) {
+    if (!text) return;
+    if (!className) {
+      parent.appendChild(document.createTextNode(text));
+    } else {
+      const s = document.createElement("span");
+      s.className = className;
+      s.textContent = text;
+      parent.appendChild(s);
+    }
+  }
+
+  function appendValueTokens(parent, valueText, format) {
+    let i = 0;
+    const n = valueText.length;
+    while (i < n) {
+      const ch = valueText[i];
+
+      // TOML trailing comment
+      if (format === "toml" && ch === "#") {
+        appendTok(parent, "tok-comment", valueText.slice(i));
+        break;
+      }
+
+      // Quoted string (double or single in TOML)
+      if (ch === '"' || (format === "toml" && ch === "'")) {
+        const quote = ch;
+        let j = i + 1;
+        while (j < n) {
+          if (quote === '"' && valueText[j] === "\\") {
+            j += 2;
+            continue;
+          }
+          if (valueText[j] === quote) {
+            j += 1;
+            break;
+          }
+          j += 1;
+        }
+        appendTok(parent, "tok-string", valueText.slice(i, j));
+        i = j;
+        continue;
+      }
+
+      // Whitespace
+      if (/\s/.test(ch)) {
+        let j = i + 1;
+        while (j < n && /\s/.test(valueText[j])) j += 1;
+        appendTok(parent, null, valueText.slice(i, j));
+        i = j;
+        continue;
+      }
+
+      // Punctuation
+      if ("[]{},=".includes(ch)) {
+        appendTok(parent, "tok-punct", ch);
+        i += 1;
+        continue;
+      }
+
+      // Bare word / number / boolean / null
+      let j = i;
+      while (j < n && !/[\s\[\]{},="#']/.test(valueText[j])) j += 1;
+      const word = valueText.slice(i, j);
+      if (!word) {
+        appendTok(parent, null, ch);
+        i += 1;
+        continue;
+      }
+      if (word === "true" || word === "false" || word === "null") {
+        appendTok(parent, "tok-bool", word);
+      } else if (/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(word)) {
+        appendTok(parent, "tok-number", word);
+      } else {
+        appendTok(parent, null, word);
+      }
+      i = j;
+    }
+  }
+
+  function renderHighlightedEditor(text, format, keyMetaList) {
+    const codeEl = $("cfg-highlight-code");
+    const gutterEl = $("cfg-gutter");
+    if (!codeEl || !gutterEl) return { foundMap: {}, keyLineCount: 0, totalLines: 0 };
+
+    const keySet = new Set((keyMetaList || []).map((k) => k.key));
+    const lines = String(text || "").split("\n");
+    const codeFrag = document.createDocumentFragment();
+    const gutterFrag = document.createDocumentFragment();
+    const foundMap = {};
+    let keyLineCount = 0;
+    let charOffset = 0;
+
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const lineNum = idx + 1;
+      const line = lines[idx];
+      const lineLen = line.length;
+      const lineEl = document.createElement("span");
+      let isKeyLine = false;
+
+      if (format === "toml") {
+        const trimmed = line.trim();
+        if (trimmed.startsWith("#")) {
+          appendTok(lineEl, "tok-comment", line);
+        } else if (/^\s*\[\[?[^\]]+\]?\]\s*(#.*)?$/.test(line)) {
+          const hashIdx = line.indexOf("#");
+          if (hashIdx >= 0) {
+            appendTok(lineEl, "tok-section", line.slice(0, hashIdx));
+            appendTok(lineEl, "tok-comment", line.slice(hashIdx));
+          } else {
+            appendTok(lineEl, "tok-section", line);
+          }
+        } else {
+          const m = line.match(/^(\s*)([A-Za-z0-9_.-]+)(\s*=\s*)(.*)$/);
+          if (m) {
+            const [, indent, rawKey, eqPart, valPart] = m;
+            isKeyLine = keySet.has(rawKey);
+            appendTok(lineEl, null, indent);
+            appendTok(lineEl, isKeyLine ? "tok-key-important" : "tok-key", rawKey);
+            appendTok(lineEl, "tok-punct", eqPart);
+            appendValueTokens(lineEl, valPart, "toml");
+            if (isKeyLine) {
+              keyLineCount += 1;
+              if (!foundMap[rawKey]) foundMap[rawKey] = [];
+              foundMap[rawKey].push({
+                lineNumber: lineNum,
+                valuePreview: valPart.replace(/\s+#.*$/, "").trim().slice(0, 64),
+                charStart: charOffset + indent.length + rawKey.length + eqPart.length,
+                charEnd: charOffset + lineLen,
+              });
+            }
+          } else {
+            appendValueTokens(lineEl, line, "toml");
+          }
+        }
+      } else {
+        // JSON line highlighting
+        const m = line.match(/^(\s*)"([^"\\]+)"(\s*:\s*)(.*)$/);
+        if (m) {
+          const [, indent, rawKey, colonPart, valPart] = m;
+          isKeyLine = keySet.has(rawKey);
+          appendTok(lineEl, null, indent);
+          appendTok(
+            lineEl,
+            isKeyLine ? "tok-key-important" : "tok-key",
+            '"' + rawKey + '"'
+          );
+          appendTok(lineEl, "tok-punct", colonPart);
+          appendValueTokens(lineEl, valPart, "json");
+          if (isKeyLine) {
+            keyLineCount += 1;
+            if (!foundMap[rawKey]) foundMap[rawKey] = [];
+            foundMap[rawKey].push({
+              lineNumber: lineNum,
+              valuePreview: valPart.trim().replace(/,$/, "").slice(0, 64),
+              charStart: charOffset + indent.length + rawKey.length + 2 + colonPart.length,
+              charEnd: charOffset + lineLen,
+            });
+          }
+        } else {
+          appendValueTokens(lineEl, line, "json");
+        }
+      }
+
+      if (line.length === 0) {
+        lineEl.appendChild(document.createTextNode(" "));
+      }
+
+      const cls = ["cfg-line"];
+      if (isKeyLine) cls.push("cfg-line-key");
+      if (state.configJumpLine === lineNum) cls.push("cfg-line-flash");
+      lineEl.className = cls.join(" ");
+      codeFrag.appendChild(lineEl);
+
+      const gLine = document.createElement("div");
+      gLine.className = isKeyLine ? "cfg-gutter-line is-key" : "cfg-gutter-line";
+      gLine.textContent = String(lineNum);
+      gutterFrag.appendChild(gLine);
+
+      charOffset += lineLen + 1;
+    }
+
+    codeEl.textContent = "";
+    codeEl.appendChild(codeFrag);
+    gutterEl.textContent = "";
+    gutterEl.appendChild(gutterFrag);
+
+    const statusLines = $("cfg-status-lines");
+    if (statusLines) statusLines.textContent = lines.length + " lines";
+    const statusKeys = $("cfg-status-keys");
+    if (statusKeys) {
+      statusKeys.textContent = keyLineCount + " highlighted key setting" + (keyLineCount === 1 ? "" : "s");
+    }
+
+    return { foundMap, keyLineCount, totalLines: lines.length };
+  }
+
+  function renderKeySettingsSidebar(file, foundMap) {
+    const listEl = $("cfg-key-list");
+    const countEl = $("cfg-key-count");
+    const filterEl = $("cfg-key-filter");
+    if (!listEl || !file) return;
+
+    const filterText = (filterEl ? filterEl.value : "").trim().toLowerCase();
+    const metaList = file.key_settings || [];
+    const present = [];
+    const missing = [];
+
+    metaList.forEach((meta) => {
+      const occs = foundMap[meta.key] || [];
+      if (filterText) {
+        const hay = (meta.key + " " + meta.label + " " + meta.section + " " + meta.description + " " + meta.category).toLowerCase();
+        if (!hay.includes(filterText)) return;
+      }
+      if (occs.length > 0) {
+        present.push({ meta, occs });
+      } else {
+        missing.push({ meta, occs: [] });
+      }
+    });
+
+    if (countEl) {
+      countEl.textContent = String(present.length) + " / " + String(metaList.length);
+    }
+
+    listEl.textContent = "";
+    if (present.length === 0 && missing.length === 0) {
+      listEl.appendChild(el("div", { className: "muted" }, "No matching key settings."));
+      return;
+    }
+
+    present.forEach(({ meta, occs }) => {
+      const first = occs[0];
+      const btn = el("button", { type: "button", className: "cfg-key-item" });
+      const top = el("div", { className: "cfg-key-item-top" });
+      top.appendChild(el("span", { className: "cfg-key-name" }, meta.key));
+      const pillLabel = occs.length > 1 ? "L" + first.lineNumber + " (+" + (occs.length - 1) + ")" : "L" + first.lineNumber;
+      top.appendChild(el("span", { className: "cfg-key-line-pill" }, pillLabel));
+      btn.appendChild(top);
+      if (first.valuePreview) {
+        btn.appendChild(el("div", { className: "cfg-key-val" }, first.valuePreview));
+      }
+      btn.appendChild(el("div", { className: "cfg-key-desc" }, meta.section + " — " + meta.description));
+      btn.addEventListener("click", () => {
+        jumpToConfigLine(first.lineNumber, first.charStart, first.charEnd);
+      });
+      listEl.appendChild(btn);
+    });
+
+    missing.forEach(({ meta }) => {
+      const box = el("div", { className: "cfg-key-item missing" });
+      const top = el("div", { className: "cfg-key-item-top" });
+      top.appendChild(el("span", { className: "cfg-key-name" }, meta.key));
+      top.appendChild(el("span", { className: "badge" }, "Not set"));
+      box.appendChild(top);
+      box.appendChild(el("div", { className: "cfg-key-desc" }, meta.section + " — " + meta.description));
+      listEl.appendChild(box);
+    });
+  }
+
+  function updateCfgCursorStatus() {
+    const ta = $("cfg-textarea");
+    const out = $("cfg-status-cursor");
+    if (!ta || !out) return;
+    const pos = ta.selectionStart || 0;
+    const before = ta.value.slice(0, pos);
+    const lines = before.split("\n");
+    out.textContent = "Ln " + lines.length + ", Col " + (lines[lines.length - 1].length + 1);
+  }
+
+  function syncCfgScroll() {
+    const ta = $("cfg-textarea");
+    const pre = $("cfg-highlight");
+    const gutter = $("cfg-gutter");
+    if (!ta || !pre || !gutter) return;
+    pre.scrollTop = ta.scrollTop;
+    pre.scrollLeft = ta.scrollLeft;
+    gutter.scrollTop = ta.scrollTop;
+  }
+
+  function jumpToConfigLine(lineNumber, charStart, charEnd) {
+    const ta = $("cfg-textarea");
+    if (!ta) return;
+    const lineHeight = 20;
+    ta.scrollTop = Math.max(0, (lineNumber - 4) * lineHeight);
+    ta.focus();
+    if (typeof charStart === "number" && typeof charEnd === "number") {
+      try {
+        ta.setSelectionRange(charStart, charEnd);
+      } catch (_) {}
+    }
+    syncCfgScroll();
+    updateCfgCursorStatus();
+
+    state.configJumpLine = lineNumber;
+    const f = getActiveConfigFile();
+    if (f) {
+      const res = renderHighlightedEditor(ta.value, f.format, f.key_settings);
+      renderKeySettingsSidebar(f, res.foundMap);
+    }
+    clearTimeout(state.configJumpTimer);
+    state.configJumpTimer = setTimeout(() => {
+      state.configJumpLine = null;
+      const cur = getActiveConfigFile();
+      if (cur && $("cfg-textarea")) {
+        renderHighlightedEditor($("cfg-textarea").value, cur.format, cur.key_settings);
+      }
+    }, 1500);
+  }
+
+  function renderConfigEditorTabs() {
+    const bar = $("cfg-file-tabs");
+    if (!bar) return;
+    bar.textContent = "";
+    state.configFiles.forEach((f) => {
+      const active = f.id === state.activeConfigFileId;
+      const dirty = isConfigFileDirty(f.id);
+      const chip = el(
+        "button",
+        {
+          type: "button",
+          className: active ? "chip active" : "chip",
+          role: "tab",
+          "aria-selected": active ? "true" : "false",
+        },
+        f.filename + (dirty ? " *" : "")
+      );
+      chip.addEventListener("click", () => {
+        state.activeConfigFileId = f.id;
+        showCfgValidation("", false);
+        renderConfigEditor();
+      });
+      bar.appendChild(chip);
+    });
+  }
+
+  function renderConfigEditor() {
+    const f = getActiveConfigFile();
+    if (!f) return;
+    renderConfigEditorTabs();
+
+    $("cfg-file-desc").textContent = f.description || "";
+    $("cfg-file-path").textContent = f.disk_path || f.filename;
+    const fmtBadge = $("cfg-file-format");
+    fmtBadge.textContent = String(f.format || "text").toUpperCase();
+    const modeBadge = $("cfg-file-mode");
+    if (f.requires_restart) {
+      modeBadge.textContent = "Restart Required";
+      modeBadge.className = "badge warn";
+    } else {
+      modeBadge.textContent = "Hot-Reloads Live";
+      modeBadge.className = "badge ok";
+    }
+    $("cfg-dirty-badge").classList.toggle("hidden", !isConfigFileDirty(f.id));
+    $("btn-cfg-format").classList.toggle("hidden", f.format !== "json");
+
+    const text = getActiveConfigText();
+    const ta = $("cfg-textarea");
+    if (ta && ta.value !== text) {
+      ta.value = text;
+    }
+    const res = renderHighlightedEditor(text, f.format, f.key_settings);
+    renderKeySettingsSidebar(f, res.foundMap);
+    syncCfgScroll();
+    updateCfgCursorStatus();
+  }
+
+  async function loadConfigEditorTab(forceReload) {
+    if (forceReload || state.configFiles.length === 0) {
+      const data = await apiFetch("/api/v1/server/config-files");
+      state.configFiles = data.files || [];
+      state.configFiles.forEach((f) => {
+        state.configSavedSnapshots[f.id] = f.content || "";
+        if (forceReload || !Object.prototype.hasOwnProperty.call(state.configDrafts, f.id)) {
+          state.configDrafts[f.id] = f.content || "";
+        }
+      });
+      if (!state.configFiles.some((f) => f.id === state.activeConfigFileId) && state.configFiles[0]) {
+        state.activeConfigFileId = state.configFiles[0].id;
+      }
+    }
+    renderConfigEditor();
+  }
+
+  async function waitForServerAfterRestart() {
+    const banner = $("cfg-restart-banner");
+    const title = $("cfg-restart-title");
+    const detail = $("cfg-restart-detail");
+    state.configRestarting = true;
+    setCfgControlsDisabled(true);
+    closeWebSocket(true);
+    if (banner) banner.classList.remove("hidden");
+    if (title) title.textContent = "Server is restarting…";
+    if (detail) {
+      detail.textContent =
+        "Waiting for TetherGuard to come back online. If you changed http_bind or tls.enabled, navigate to the new URL.";
+    }
+
+    await new Promise((r) => setTimeout(r, 900));
+
+    const maxAttempts = 40;
+    let online = false;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        const resp = await fetch("/api/v1/health", {
+          cache: "no-store",
+          credentials: "same-origin",
+        });
+        if (resp.ok) {
+          online = true;
+          break;
+        }
+      } catch (_) {}
+      if (detail) {
+        detail.textContent =
+          "Waiting for TetherGuard to come back online… (check " + attempt + "/" + maxAttempts + ")";
+      }
+      await new Promise((r) => setTimeout(r, 1200));
+    }
+
+    state.configRestarting = false;
+    setCfgControlsDisabled(false);
+    if (online) {
+      if (banner) banner.classList.add("hidden");
+      state.wsClosedByLogout = false;
+      connectWebSocket();
+      try {
+        await refreshAll();
+        await loadConfigEditorTab(true);
+      } catch (_) {}
+      showCfgValidation("Server restarted and is back online.", false);
+      showToast("Server restarted and back online!");
+    } else {
+      if (title) title.textContent = "Still waiting for server…";
+      if (detail) {
+        detail.textContent =
+          "The server has not answered on this address yet. If you changed the listen port or TLS setting in config.toml, open the new URL.";
+      }
+    }
+  }
+
+  async function saveOrValidateConfigFile(options) {
+    const f = getActiveConfigFile();
+    if (!f || state.configRestarting) return;
+    const content = $("cfg-textarea").value;
+    state.configDrafts[f.id] = content;
+
+    if (options.restart) {
+      const ok = window.confirm(
+        "Save " + f.filename + " and restart TetherGuard server?\n\nConnected browsers and agents will briefly reconnect."
+      );
+      if (!ok) return;
+    }
+
+    setCfgControlsDisabled(true);
+    try {
+      const res = await apiFetch(
+        "/api/v1/server/config-files/" + encodeURIComponent(f.id),
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            content,
+            validate_only: Boolean(options.validateOnly),
+            restart: Boolean(options.restart),
+          }),
+        }
+      );
+      showCfgValidation(res.message || (options.validateOnly ? "Valid!" : "Saved!"), false);
+      if (!options.validateOnly) {
+        state.configSavedSnapshots[f.id] = content;
+        f.content = content;
+        renderConfigEditorTabs();
+        $("cfg-dirty-badge").classList.add("hidden");
+        showToast(res.message || "Saved " + f.filename);
+      }
+      if (res.restarting) {
+        await waitForServerAfterRestart();
+        return;
+      }
+      if (!options.validateOnly && (f.id === "policy.json" || f.id === "rules.toml" || f.id === "dns_config.json")) {
+        await Promise.all([loadPolicyTab(), loadOverview(), loadAudit()]).catch(() => {});
+      }
+    } catch (err) {
+      showCfgValidation(err && err.message ? err.message : String(err), true);
+      reportErr(err);
+    } finally {
+      if (!state.configRestarting) setCfgControlsDisabled(false);
+    }
+  }
+
+  async function restartServerOnly() {
+    if (state.configRestarting) return;
+    const ok = window.confirm(
+      "Restart TetherGuard server now?\n\nUnsaved edits in the editor will NOT be saved first."
+    );
+    if (!ok) return;
+    setCfgControlsDisabled(true);
+    try {
+      await apiFetch("/api/v1/server/restart", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      await waitForServerAfterRestart();
+    } catch (err) {
+      showCfgValidation(err && err.message ? err.message : String(err), true);
+      reportErr(err);
+      setCfgControlsDisabled(false);
+    }
+  }
+
+  function wireConfigEditorEvents() {
+    const ta = $("cfg-textarea");
+    if (!ta) return;
+
+    ta.addEventListener("input", () => {
+      const f = getActiveConfigFile();
+      if (!f) return;
+      state.configDrafts[f.id] = ta.value;
+      const res = renderHighlightedEditor(ta.value, f.format, f.key_settings);
+      renderKeySettingsSidebar(f, res.foundMap);
+      $("cfg-dirty-badge").classList.toggle("hidden", !isConfigFileDirty(f.id));
+      renderConfigEditorTabs();
+      updateCfgCursorStatus();
+    });
+
+    ta.addEventListener("scroll", syncCfgScroll);
+    ta.addEventListener("click", updateCfgCursorStatus);
+    ta.addEventListener("keyup", updateCfgCursorStatus);
+
+    ta.addEventListener("keydown", (e) => {
+      if (e.key === "Tab") {
+        e.preventDefault();
+        const start = ta.selectionStart;
+        const end = ta.selectionEnd;
+        ta.value = ta.value.slice(0, start) + "  " + ta.value.slice(end);
+        ta.selectionStart = ta.selectionEnd = start + 2;
+        ta.dispatchEvent(new Event("input"));
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        saveOrValidateConfigFile({ validateOnly: false, restart: false });
+      }
+    });
+
+    const filterEl = $("cfg-key-filter");
+    if (filterEl) {
+      filterEl.addEventListener("input", () => {
+        const f = getActiveConfigFile();
+        if (!f) return;
+        const res = renderHighlightedEditor(ta.value, f.format, f.key_settings);
+        renderKeySettingsSidebar(f, res.foundMap);
+      });
+    }
+
+    $("btn-cfg-reload").addEventListener("click", () => {
+      showCfgValidation("", false);
+      loadConfigEditorTab(true)
+        .then(() => showToast("Reloaded config files from server"))
+        .catch(reportErr);
+    });
+
+    $("btn-cfg-validate").addEventListener("click", () => {
+      saveOrValidateConfigFile({ validateOnly: true, restart: false });
+    });
+
+    $("btn-cfg-format").addEventListener("click", () => {
+      const f = getActiveConfigFile();
+      if (!f || f.format !== "json") return;
+      try {
+        const parsed = JSON.parse(ta.value);
+        ta.value = JSON.stringify(parsed, null, 2);
+        ta.dispatchEvent(new Event("input"));
+        showCfgValidation("Formatted JSON cleanly.", false);
+      } catch (err) {
+        showCfgValidation("Invalid JSON: " + err.message, true);
+      }
+    });
+
+    $("btn-cfg-save").addEventListener("click", () => {
+      saveOrValidateConfigFile({ validateOnly: false, restart: false });
+    });
+
+    $("btn-cfg-save-restart").addEventListener("click", () => {
+      saveOrValidateConfigFile({ validateOnly: false, restart: true });
+    });
+
+    $("btn-cfg-restart-only").addEventListener("click", () => {
+      restartServerOnly();
     });
   }
 
