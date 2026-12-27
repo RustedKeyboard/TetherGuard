@@ -37,9 +37,9 @@ pub use schema::{
     AppRule, AppRulesConfig, BindingSource, BoundAccount, BudgetConfig, BudgetedAppRule,
     ChoreDefinition, CurfewConfig, CurfewWindow, HardwareControlsConfig, HolidayDateRange,
     HomeworkModeConfig, HomeworkSchedule, InstallBlockerConfig, InstallWhitelist, KidProfile,
-    PolicyDefaults, PolicyDocument, ProfileDnsConfig, RecurrenceOverride, SoftLandingConfig,
-    TamperDetectionConfig, TimeBankConfig, TimeRange, UiaProbeConfig, UnassignedAccountMode,
-    UsbWhitelistEntry, POLICY_SCHEMA_VERSION,
+    MachinePolicyOverride, PolicyDefaults, PolicyDocument, ProfileDnsConfig, RecurrenceOverride,
+    SoftLandingConfig, TamperDetectionConfig, TimeBankConfig, TimeRange, UiaProbeConfig,
+    UnassignedAccountMode, UsbWhitelistEntry, POLICY_SCHEMA_VERSION,
 };
 pub use sid_binding::{
     bind_discovered_account, bound_account_matches, is_builtin_admin_or_system_sid,

@@ -6158,3 +6158,181 @@ async fn server_builder_key_groups_dropin_templates_and_fleet_auto_enrollment() 
     server.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn profile_lifecycle_machine_overrides_and_per_client_controls_e2e() {
+    let dir = temp_test_dir("profile_lifecycle");
+    let cfg = test_server_config(&dir);
+    let server = start_server(cfg, dir.clone()).await.expect("start server");
+    let base = format!("http://{}", server.http_addr);
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // Setup admin.
+    let setup_resp: Value = http
+        .post(format!("{}/api/v1/auth/setup", base))
+        .json(&json!({
+            "id": "admin",
+            "display_name": "Admin",
+            "password": "StrongPassword!123",
+            "enable_mfa": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let auth_hdr = format!("Bearer {}", setup_resp["token"].as_str().unwrap());
+
+    // 1. Create a new profile from preset.
+    let p_preset_resp = http
+        .post(format!("{}/api/v1/profiles", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "profile_id": "kid_alex",
+            "display_name": "Alex",
+            "auto_match_usernames": ["alex"],
+            "preset_id": "ages_10_12"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p_preset_resp.status(), StatusCode::CREATED);
+
+    // 2. Duplicate profile_id rejected with 400.
+    let dup_resp = http
+        .post(format!("{}/api/v1/profiles", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "profile_id": "kid_alex",
+            "display_name": "Alex Dup"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Create by cloning an existing profile and create blank profile.
+    let p_clone_resp = http
+        .post(format!("{}/api/v1/profiles", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "profile_id": "kid_alex_clone",
+            "display_name": "Alex Clone",
+            "clone_from_profile_id": "kid_alex"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p_clone_resp.status(), StatusCode::CREATED);
+
+    let p_blank_resp = http
+        .post(format!("{}/api/v1/profiles", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "profile_id": "kid_blank",
+            "display_name": "Blank Kid"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p_blank_resp.status(), StatusCode::CREATED);
+
+    // 4. PUT /api/v1/policy with per-device machine_overrides.
+    let mut policy_doc: Value = http
+        .get(format!("{}/api/v1/policy", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["policy"]
+        .clone();
+    let alex = policy_doc["profiles"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p["profile_id"] == "kid_alex")
+        .expect("kid_alex present");
+    alex["machine_overrides"] = json!({
+        "ALEX-LAPTOP": {
+            "trust_mode": true,
+            "weekday_budget_minutes": 45,
+            "extra_blocked_domains": ["twitch.tv"],
+            "dns_service_overrides": { "youtube": false }
+        }
+    });
+    let put_resp = http
+        .put(format!("{}/api/v1/policy", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "policy": policy_doc }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+
+    // 5. GET /api/v1/machines exposes live_kid_statuses.
+    let machines_json: Value = http
+        .get(format!("{}/api/v1/machines", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(machines_json["live_kid_statuses"].is_object());
+
+    // 6. Seed a bound account for kid_alex, then DELETE /api/v1/profiles/kid_alex and confirm unbind.
+    server
+        .state
+        .store
+        .upsert_discovered_account(&guard_server::storage::DiscoveredAccountRecord {
+            machine_id: "ALEX-LAPTOP".to_string(),
+            os_user_id: "S-1-5-21-999-888-777-1010".to_string(),
+            username: "alex".to_string(),
+            display_name: "Alex".to_string(),
+            is_admin: false,
+            group_sids: vec!["S-1-5-32-545".to_string()],
+            bound_profile_id: Some("kid_alex".to_string()),
+            last_seen_epoch: now_unix_epoch(),
+            os_family: Some(guard_policy::OsFamily::Windows),
+        })
+        .expect("seed discovered account");
+
+    let del_resp = http
+        .delete(format!("{}/api/v1/profiles/kid_alex", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+    let del_json: Value = del_resp.json().await.unwrap();
+    assert_eq!(del_json["deleted"], json!(true));
+    assert_eq!(del_json["unbound_accounts"], json!(1));
+
+    let accounts = server
+        .state
+        .store
+        .list_discovered_accounts(Some("ALEX-LAPTOP"), false)
+        .unwrap();
+    assert!(accounts[0].bound_profile_id.is_none());
+
+    // 7. Per-machine kid action on remaining profile returns 200.
+    let act_resp = http
+        .post(format!("{}/api/v1/kids/kid_alex_clone/actions", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "action": "toggle_homework",
+            "enabled": true,
+            "machine_id": "ALEX-LAPTOP"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(act_resp.status(), StatusCode::OK);
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -91,6 +91,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/accounts/bind", post(post_bind_account))
         .route("/api/v1/accounts/unbind", post(post_unbind_account))
         .route("/api/v1/policy", get(get_policy).put(put_policy))
+        .route("/api/v1/profiles", post(post_create_profile))
+        .route("/api/v1/profiles/{profile_id}", delete(delete_profile))
         .route("/api/v1/presets", get(get_age_presets))
         .route("/api/v1/presets/apply", post(post_apply_age_preset))
         .route("/api/v1/digest/weekly", get(get_weekly_digest))
@@ -1370,9 +1372,11 @@ async fn get_machines(
         let groups = pki.list_groups_public(|kid| online_key_ids.contains(kid));
         (keys, groups)
     };
+    let live_kid_statuses = state.live_kid_statuses.read().await.clone();
     Ok(Json(json!({
         "machines": machines,
         "online_machine_ids": online_ids,
+        "live_kid_statuses": live_kid_statuses,
         "keys": keys,
         "groups": groups,
         "signing_pubkey_hex": state.signing_key.public_key_hex(),
@@ -3005,6 +3009,226 @@ async fn post_server_tls_upload(
 // ---------------------------------------------------------------------------
 // Phase 14: Age-Tiered Starter Presets & Weekly Family Digests
 // ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct CreateProfileRequest {
+    profile_id: String,
+    display_name: String,
+    #[serde(default)]
+    auto_match_usernames: Vec<String>,
+    #[serde(default)]
+    preset_id: Option<String>,
+    #[serde(default)]
+    clone_from_profile_id: Option<String>,
+}
+
+async fn post_create_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateProfileRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ServerError> {
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
+    let pid = req.profile_id.trim();
+    if pid.is_empty()
+        || pid.len() > 64
+        || !pid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(ServerError::BadRequest(
+            "profile_id must be 1-64 chars containing only letters, digits, '_', or '-'".to_string(),
+        ));
+    }
+    let display_name = req.display_name.trim();
+    let eff_name = if display_name.is_empty() {
+        pid
+    } else {
+        display_name
+    };
+    let usernames: Vec<String> = req
+        .auto_match_usernames
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let (mut policy, _) = state.current_policy()?;
+    if policy.profile(pid).is_some() {
+        return Err(ServerError::BadRequest(format!(
+            "Profile '{}' already exists",
+            pid
+        )));
+    }
+
+    let source_kind = if let Some(preset_id) = req
+        .preset_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let prof = guard_policy::build_profile_from_preset(preset_id, pid, eff_name, usernames)?;
+        policy.profiles.push(prof);
+        format!("preset:{}", preset_id)
+    } else if let Some(clone_id) = req
+        .clone_from_profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut cloned = policy
+            .profile(clone_id)
+            .cloned()
+            .ok_or_else(|| ServerError::NotFound(format!("Source profile '{}' not found", clone_id)))?;
+        cloned.profile_id = pid.to_string();
+        cloned.display_name = eff_name.to_string();
+        cloned.auto_match_usernames = usernames;
+        cloned.bound_accounts.clear();
+        policy.profiles.push(cloned);
+        format!("clone:{}", clone_id)
+    } else {
+        let enabled_services: std::collections::BTreeMap<String, bool> = policy
+            .service_bundles
+            .keys()
+            .map(|k| (k.clone(), true))
+            .collect();
+        let blank = guard_policy::KidProfile {
+            profile_id: pid.to_string(),
+            display_name: eff_name.to_string(),
+            auto_match_usernames: usernames,
+            bound_accounts: Vec::new(),
+            trust_mode: false,
+            holiday_override_active: false,
+            holiday_date_ranges: Vec::new(),
+            budgets: guard_policy::BudgetConfig {
+                weekday_minutes: 90,
+                weekend_minutes: 150,
+                time_bank: guard_policy::TimeBankConfig {
+                    enabled: true,
+                    rollover_percent: 50,
+                    max_bank_minutes: 60,
+                },
+            },
+            curfews: guard_policy::CurfewConfig {
+                weekday: guard_policy::CurfewWindow {
+                    allow_start: "07:00".to_string(),
+                    allow_end: "20:30".to_string(),
+                },
+                weekend: guard_policy::CurfewWindow {
+                    allow_start: "07:30".to_string(),
+                    allow_end: "22:00".to_string(),
+                },
+                recurrence_overrides: Vec::new(),
+            },
+            homework_mode: guard_policy::HomeworkModeConfig {
+                enabled_manual: false,
+                schedules: Vec::new(),
+                allowed_apps: Vec::new(),
+                allowed_service_bundles: Vec::new(),
+                allowed_domains: Vec::new(),
+            },
+            app_rules: guard_policy::AppRulesConfig::default(),
+            install_whitelist: guard_policy::InstallWhitelist::default(),
+            usb_whitelist: Vec::new(),
+            dns: guard_policy::ProfileDnsConfig {
+                safe_search_enforced: true,
+                enabled_services,
+                custom_allow: Vec::new(),
+                custom_block: Vec::new(),
+            },
+            hardware_controls: guard_policy::HardwareControlsConfig {
+                mic_curfew_disable: true,
+                webcam_curfew_disable: true,
+                mic_alert_after_curfew: true,
+                night_audio_mute: false,
+            },
+            chores: Vec::new(),
+            machine_overrides: std::collections::BTreeMap::new(),
+        };
+        policy.profiles.push(blank);
+        "blank".to_string()
+    };
+
+    policy.validate()?;
+    let now = now_unix_epoch();
+    let new_rev = format!("rev-{}", Uuid::new_v4().simple());
+    state.store.save_policy(&policy, &new_rev, now)?;
+    let dns_cfg = state.current_dns_config().ok();
+    let pushed_machines = broadcast_policy_update(&state, &new_rev, policy.clone(), dns_cfg).await;
+    state.event_bus.publish(ServerEvent::PolicyUpdated {
+        revision_id: new_rev.clone(),
+        updated_by: actor.display_name.clone(),
+    });
+    state.record_audit(
+        &actor.id,
+        &actor.display_name,
+        "create_profile",
+        pid,
+        json!({
+            "display_name": eff_name,
+            "source": source_kind,
+            "revision_id": new_rev,
+            "pushed_machines": pushed_machines,
+        }),
+    )?;
+
+    let created = policy.profile(pid).cloned();
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "profile": created,
+            "revision_id": new_rev,
+            "pushed_machines": pushed_machines,
+        })),
+    ))
+}
+
+async fn delete_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(profile_id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
+    let (mut policy, _) = state.current_policy()?;
+    let before = policy.profiles.len();
+    policy.profiles.retain(|p| p.profile_id != profile_id);
+    if policy.profiles.len() == before {
+        return Err(ServerError::NotFound(format!(
+            "Kid profile '{}' not found",
+            profile_id
+        )));
+    }
+    policy.validate()?;
+
+    let unbound_accounts = state.store.unbind_all_for_profile(&profile_id)?;
+    let now = now_unix_epoch();
+    let new_rev = format!("rev-{}", Uuid::new_v4().simple());
+    state.store.save_policy(&policy, &new_rev, now)?;
+    let dns_cfg = state.current_dns_config().ok();
+    let pushed_machines = broadcast_policy_update(&state, &new_rev, policy, dns_cfg).await;
+    state.event_bus.publish(ServerEvent::PolicyUpdated {
+        revision_id: new_rev.clone(),
+        updated_by: actor.display_name.clone(),
+    });
+    state.record_audit(
+        &actor.id,
+        &actor.display_name,
+        "delete_profile",
+        &profile_id,
+        json!({
+            "unbound_accounts": unbound_accounts,
+            "revision_id": new_rev,
+            "pushed_machines": pushed_machines,
+        }),
+    )?;
+
+    Ok(Json(json!({
+        "deleted": true,
+        "profile_id": profile_id,
+        "unbound_accounts": unbound_accounts,
+        "revision_id": new_rev,
+        "pushed_machines": pushed_machines,
+    })))
+}
 
 async fn get_age_presets(
     State(state): State<AppState>,

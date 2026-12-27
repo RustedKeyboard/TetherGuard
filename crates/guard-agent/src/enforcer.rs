@@ -146,6 +146,12 @@ impl EnforcementEngine {
             };
         }
 
+        if let Ok(mut guard) = dns_state.write() {
+            if guard.machine_id.is_empty() {
+                guard.set_machine_id(effective_cfg.machine_id.clone());
+            }
+        }
+
         Ok(Self {
             config: effective_cfg,
             store,
@@ -186,6 +192,9 @@ impl EnforcementEngine {
         let trimmed = machine_id.trim();
         if !trimmed.is_empty() {
             self.config.machine_id = trimmed.to_string();
+            if let Ok(mut guard) = self.dns_state.write() {
+                guard.set_machine_id(trimmed.to_string());
+            }
         }
     }
 
@@ -579,7 +588,10 @@ impl EnforcementEngine {
                 }
             };
 
-            let Some(profile) = self.policy.profile(&profile_id).cloned() else {
+            let Some(profile) = self
+                .policy
+                .effective_profile_for_machine(&profile_id, &self.config.machine_id)
+            else {
                 continue;
             };
             if active_kid_profile_for_host.is_none() {
@@ -1346,10 +1358,21 @@ impl EnforcementEngine {
         enabled: bool,
         now_epoch: u64,
     ) -> Result<bool, AgentError> {
+        let machine_id = self.config.machine_id.clone();
         let Some(profile) = self.policy.profile_mut(profile_id) else {
             return Ok(false);
         };
         profile.homework_mode.enabled_manual = enabled;
+        if let Some(ov) = profile
+            .machine_overrides
+            .iter_mut()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(machine_id.trim()))
+            .map(|(_, v)| v)
+        {
+            if let Some(ref mut hw) = ov.homework_mode {
+                hw.enabled_manual = enabled;
+            }
+        }
         self.store.save_policy(&self.policy, now_epoch)?;
         self.refresh_dns_runtime_state();
         let _ = self.platform.flush_dns_cache();
@@ -1363,10 +1386,21 @@ impl EnforcementEngine {
         enabled: bool,
         now_epoch: u64,
     ) -> Result<bool, AgentError> {
+        let machine_id = self.config.machine_id.clone();
         let Some(profile) = self.policy.profile_mut(profile_id) else {
             return Ok(false);
         };
         profile.trust_mode = enabled;
+        if let Some(ov) = profile
+            .machine_overrides
+            .iter_mut()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(machine_id.trim()))
+            .map(|(_, v)| v)
+        {
+            if ov.trust_mode.is_some() {
+                ov.trust_mode = Some(enabled);
+            }
+        }
         self.store.save_policy(&self.policy, now_epoch)?;
         Ok(true)
     }
@@ -1393,10 +1427,21 @@ impl EnforcementEngine {
         controls: HardwareControlsConfig,
         now_epoch: u64,
     ) -> Result<bool, AgentError> {
+        let machine_id = self.config.machine_id.clone();
         let Some(profile) = self.policy.profile_mut(profile_id) else {
             return Ok(false);
         };
-        profile.hardware_controls = controls;
+        profile.hardware_controls = controls.clone();
+        if let Some(ov) = profile
+            .machine_overrides
+            .iter_mut()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(machine_id.trim()))
+            .map(|(_, v)| v)
+        {
+            if ov.hardware_controls.is_some() {
+                ov.hardware_controls = Some(controls);
+            }
+        }
         self.store.save_policy(&self.policy, now_epoch)?;
         Ok(true)
     }
@@ -1502,7 +1547,10 @@ impl EnforcementEngine {
                 | AccountResolution::AutoMatched { profile_id, .. } => profile_id,
                 AccountResolution::Unassigned { .. } => continue,
             };
-            let Some(profile) = self.policy.profile(&profile_id).cloned() else {
+            let Some(profile) = self
+                .policy
+                .effective_profile_for_machine(&profile_id, &self.config.machine_id)
+            else {
                 continue;
             };
             let norm_sid = normalize_sid(&sess.account.sid);
@@ -1609,9 +1657,9 @@ impl EnforcementEngine {
                 });
             }
             AccountResolution::MatchedBound { profile_id }
-            | AccountResolution::AutoMatched { profile_id, .. } => {
-                self.policy.profile(&profile_id).cloned()
-            }
+            | AccountResolution::AutoMatched { profile_id, .. } => self
+                .policy
+                .effective_profile_for_machine(&profile_id, &self.config.machine_id),
             AccountResolution::Unassigned { .. } => None,
         };
 

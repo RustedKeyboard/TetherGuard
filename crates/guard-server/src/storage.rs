@@ -1864,6 +1864,15 @@ impl ServerStore {
         Ok(changed > 0)
     }
 
+    pub fn unbind_all_for_profile(&self, profile_id: &str) -> Result<usize, ServerError> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE discovered_accounts SET bound_profile_id = NULL WHERE bound_profile_id = ?1",
+            params![profile_id],
+        )?;
+        Ok(changed)
+    }
+
     // ------------------------------------------------------------------------
     // Signed Agent Update Releases
     // ------------------------------------------------------------------------

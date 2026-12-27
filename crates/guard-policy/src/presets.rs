@@ -153,6 +153,7 @@ pub fn build_profile_from_preset(
                 display_name: name,
                 auto_match_usernames,
                 bound_accounts: Vec::new(),
+                machine_overrides: BTreeMap::new(),
                 trust_mode: false,
                 holiday_override_active: false,
                 holiday_date_ranges: Vec::new(),
@@ -266,6 +267,7 @@ pub fn build_profile_from_preset(
                 display_name: name,
                 auto_match_usernames,
                 bound_accounts: Vec::new(),
+                machine_overrides: BTreeMap::new(),
                 trust_mode: false,
                 holiday_override_active: false,
                 holiday_date_ranges: Vec::new(),
@@ -385,6 +387,7 @@ pub fn build_profile_from_preset(
                 display_name: name,
                 auto_match_usernames,
                 bound_accounts: Vec::new(),
+                machine_overrides: BTreeMap::new(),
                 trust_mode: false,
                 holiday_override_active: false,
                 holiday_date_ranges: Vec::new(),
@@ -495,6 +498,7 @@ pub fn build_profile_from_preset(
                 display_name: name,
                 auto_match_usernames,
                 bound_accounts: Vec::new(),
+                machine_overrides: BTreeMap::new(),
                 trust_mode: true,
                 holiday_override_active: false,
                 holiday_date_ranges: Vec::new(),
@@ -595,6 +599,7 @@ pub fn apply_preset_to_profile(
     template.usb_whitelist = existing.usb_whitelist.clone();
     template.holiday_override_active = existing.holiday_override_active;
     template.holiday_date_ranges = existing.holiday_date_ranges.clone();
+    template.machine_overrides = existing.machine_overrides.clone();
     *existing = template;
     Ok(())
 }

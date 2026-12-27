@@ -243,10 +243,12 @@
       <section id="tab-policy" class="tab-panel">
         <!-- Visual Policy Editor -->
         <div class="card stack">
-          <div class="row-between">
+          <div class="profile-toolbar">
             <div class="inline-cluster">
               <h3>Visual Policy Editor</h3>
               <select id="policy-profile-select" aria-label="Select kid profile to edit"></select>
+              <button id="btn-open-new-profile" type="button" class="btn btn-success btn-sm">+ New Profile</button>
+              <button id="btn-delete-profile" type="button" class="btn btn-danger btn-sm">Delete Profile</button>
             </div>
             <div class="inline-cluster">
               <select id="policy-preset-select" aria-label="Select age-tiered starter preset"></select>
@@ -255,7 +257,22 @@
             </div>
           </div>
 
+          <div id="visual-policy-empty" class="muted hidden">No policy profiles exist yet. Click <strong>+ New Profile</strong> to create one.</div>
+
           <div id="visual-policy-body" class="policy-grid">
+            <!-- Profile Identity -->
+            <div class="subcard stack span-2">
+              <h4>Profile Identity &amp; Auto-Matching</h4>
+              <div class="two-col-tight">
+                <label>Display Name
+                  <input id="vp-display-name" type="text" placeholder="Younger Kid" />
+                </label>
+                <label>Auto-Match Usernames (comma-separated, never matches admins)
+                  <input id="vp-auto-match-usernames" type="text" placeholder="kid1, kid1_local" />
+                </label>
+              </div>
+            </div>
+
             <!-- Budgets & Time Bank -->
             <div class="subcard stack">
               <h4>Daily Budgets &amp; Time Bank</h4>
@@ -339,13 +356,90 @@
               <div id="vp-holidays-list" class="stack"></div>
             </div>
 
-            <!-- Homework Schedules -->
+            <!-- Recurrence Overrides -->
             <div class="subcard stack">
               <div class="row-between">
-                <h4>Homework Schedules</h4>
+                <h4>Recurring Curfew Overrides</h4>
+                <button id="btn-add-recurrence" type="button" class="btn btn-secondary btn-sm">+ Add Override</button>
+              </div>
+              <div id="vp-recurrence-list" class="stack"></div>
+            </div>
+
+            <!-- Homework Schedules & Allowlists -->
+            <div class="subcard stack span-2">
+              <div class="row-between">
+                <h4>Homework Mode Schedules &amp; Allowlists</h4>
                 <button id="btn-add-hw-sched" type="button" class="btn btn-secondary btn-sm">+ Add Window</button>
               </div>
               <div id="vp-hw-schedules-list" class="stack"></div>
+              <div class="two-col-tight">
+                <label>Allowed Apps in Homework Mode (one per line)
+                  <textarea id="vp-hw-allowed-apps" class="code-editor small" spellcheck="false" placeholder="msedge.exe"></textarea>
+                </label>
+                <label>Allowed Domains in Homework Mode (one per line)
+                  <textarea id="vp-hw-allowed-domains" class="code-editor small" spellcheck="false" placeholder="docs.google.com"></textarea>
+                </label>
+              </div>
+              <div class="stack" style="gap:0.3rem;">
+                <span class="muted">Allowed Service Bundles in Homework Mode</span>
+                <div id="vp-hw-bundles" class="service-toggle-grid"></div>
+              </div>
+            </div>
+
+            <!-- App Rules -->
+            <div class="subcard stack span-2">
+              <h4>App Rules (Always Allowed / Budgeted / Blocked)</h4>
+              <div class="stack">
+                <div class="row-between">
+                  <strong>Always Allowed Apps</strong>
+                  <button id="btn-add-app-allowed" type="button" class="btn btn-secondary btn-sm">+ Add Allowed App</button>
+                </div>
+                <div id="vp-apps-allowed-list" class="stack"></div>
+              </div>
+              <div class="stack">
+                <div class="row-between">
+                  <strong>Budgeted Apps (Daily Caps, Schedules &amp; Launcher Globs)</strong>
+                  <button id="btn-add-app-budgeted" type="button" class="btn btn-secondary btn-sm">+ Add Budgeted App</button>
+                </div>
+                <div id="vp-apps-budgeted-list" class="stack"></div>
+              </div>
+              <div class="stack">
+                <div class="row-between">
+                  <strong>Blocked Apps</strong>
+                  <button id="btn-add-app-blocked" type="button" class="btn btn-secondary btn-sm">+ Add Blocked App</button>
+                </div>
+                <div id="vp-apps-blocked-list" class="stack"></div>
+              </div>
+            </div>
+
+            <!-- Chores -->
+            <div class="subcard stack span-2">
+              <div class="row-between">
+                <h4>Chores (Time Bank Bonus Rewards)</h4>
+                <button id="btn-add-chore" type="button" class="btn btn-secondary btn-sm">+ Add Chore</button>
+              </div>
+              <div id="vp-chores-list" class="stack"></div>
+            </div>
+
+            <!-- Install & USB Whitelists -->
+            <div class="subcard stack span-2">
+              <h4>Profile Install &amp; USB Whitelists</h4>
+              <div class="three-col-tight">
+                <label>Install Path Globs (one per line)
+                  <textarea id="vp-wl-paths" class="code-editor small" spellcheck="false"></textarea>
+                </label>
+                <label>Allowed SHA-256 Hashes (64 hex, one per line)
+                  <textarea id="vp-wl-hashes" class="code-editor small" spellcheck="false"></textarea>
+                </label>
+                <label>Authenticode Publishers (one per line)
+                  <textarea id="vp-wl-publishers" class="code-editor small" spellcheck="false"></textarea>
+                </label>
+              </div>
+              <div class="row-between">
+                <strong>USB Removable Storage Whitelist</strong>
+                <button id="btn-add-usb" type="button" class="btn btn-secondary btn-sm">+ Add USB Device</button>
+              </div>
+              <div id="vp-usb-list" class="stack"></div>
             </div>
 
             <!-- DNS Service Toggles & Custom Lists -->
@@ -367,7 +461,161 @@
                 </label>
               </div>
             </div>
+
+            <!-- Per-Device (Machine) Policy Overrides -->
+            <div class="subcard stack span-2">
+              <div class="row-between">
+                <div>
+                  <h4>Per-Device (Machine) Policy Overrides</h4>
+                  <span class="muted">Tailor trust mode, budgets, curfews, apps, DNS, and mic/cam rules for a specific PC while keeping the daily screen-time budget pooled.</span>
+                </div>
+                <div class="inline-cluster">
+                  <select id="vp-override-machine-select" aria-label="Select machine for override"></select>
+                  <input id="vp-override-machine-custom" type="text" placeholder="Or type machine_id" style="width:165px;" />
+                  <button id="btn-add-machine-override" type="button" class="btn btn-secondary btn-sm">+ Add Device Override</button>
+                </div>
+              </div>
+              <div id="vp-machine-overrides-list" class="stack"></div>
+            </div>
           </div>
+
+          <details id="global-defaults-details" class="section-details">
+            <summary>Global Household Policy Defaults &amp; DNS Service Bundles</summary>
+            <div class="policy-grid" style="margin-top:0.85rem;">
+              <div class="subcard stack">
+                <h4>General &amp; Safety Defaults</h4>
+                <div class="two-col-tight">
+                  <label>Unassigned Standard Account Mode
+                    <select id="gd-unassigned-mode">
+                      <option value="notify_only">Notify Only</option>
+                      <option value="monitor_only">Monitor Only</option>
+                      <option value="block">Block / Lock</option>
+                    </select>
+                  </label>
+                  <label>Idle Threshold (secs)
+                    <input id="gd-idle-secs" type="number" min="10" max="3600" />
+                  </label>
+                  <label>Dead-Man's Switch ACK (secs)
+                    <input id="gd-dms-secs" type="number" min="5" max="600" />
+                  </label>
+                  <label>Budget Warning Mins (CSV)
+                    <input id="gd-warn-mins" type="text" placeholder="15, 5, 1" />
+                  </label>
+                </div>
+                <label class="checkbox-row">
+                  <input id="gd-audio-active" type="checkbox" />
+                  <span>Count audio playback as active screen time</span>
+                </label>
+                <label class="checkbox-row">
+                  <input id="gd-banner" type="checkbox" />
+                  <span>Show first-login transparency banner</span>
+                </label>
+                <div class="muted">Administrator/root accounts are always exempt (cannot be disabled).</div>
+              </div>
+
+              <div class="subcard stack">
+                <h4>Soft Landing</h4>
+                <div class="two-col-tight">
+                  <label>Curfew Warning Mins (CSV)
+                    <input id="gd-sl-curfew-warns" type="text" placeholder="15, 5, 1" />
+                  </label>
+                  <label>Graceful Close Window (secs)
+                    <input id="gd-sl-grace" type="number" min="0" max="300" />
+                  </label>
+                </div>
+                <label class="checkbox-row">
+                  <input id="gd-sl-lock" type="checkbox" />
+                  <span>Lock session on budget exhaustion (instead of killing apps)</span>
+                </label>
+                <label class="checkbox-row">
+                  <input id="gd-sl-snap-notify" type="checkbox" />
+                  <span>Show kid-visible toast on parent snapshot</span>
+                </label>
+              </div>
+
+              <div class="subcard stack">
+                <h4>Tamper Detection</h4>
+                <div class="two-col-tight">
+                  <label>Heartbeat Gap Alert (secs)
+                    <input id="gd-td-gap-secs" type="number" min="60" max="86400" />
+                  </label>
+                  <label>Allowed VPN Interfaces (CSV)
+                    <input id="gd-td-allowed-vpn" type="text" placeholder="Tailscale, wg0" />
+                  </label>
+                </div>
+                <div class="toggle-list">
+                  <label class="checkbox-row"><input id="gd-td-enabled" type="checkbox" /><span>Enable tamper detection</span></label>
+                  <label class="checkbox-row"><input id="gd-td-vpn" type="checkbox" /><span>Detect VPN/TUN interfaces</span></label>
+                  <label class="checkbox-row"><input id="gd-td-boot" type="checkbox" /><span>Detect Safe Mode &amp; sleep/uptime gaps</span></label>
+                  <label class="checkbox-row"><input id="gd-td-vm" type="checkbox" /><span>Detect VM/WSL processes</span></label>
+                  <label class="checkbox-row"><input id="gd-td-block-vm" type="checkbox" /><span>Block unauthorized VM/WSL</span></label>
+                </div>
+              </div>
+
+              <div class="subcard stack">
+                <h4>UI Automation Probe &amp; Unapproved Browsers</h4>
+                <div class="two-col-tight">
+                  <label>Timeout (ms)
+                    <input id="gd-uia-timeout" type="number" min="50" max="5000" />
+                  </label>
+                  <label>Poll Interval (secs)
+                    <input id="gd-uia-poll" type="number" min="1" max="300" />
+                  </label>
+                </div>
+                <label class="checkbox-row"><input id="gd-uia-enabled" type="checkbox" /><span>Enable scoped UIA text probe</span></label>
+                <label class="checkbox-row"><input id="gd-uia-skip-pw" type="checkbox" /><span>Always skip password fields</span></label>
+                <label>UIA Allowlisted Processes (one per line)
+                  <textarea id="gd-uia-procs" class="code-editor small" spellcheck="false"></textarea>
+                </label>
+                <label>Unapproved Browsers Blocked (one per line)
+                  <textarea id="gd-browsers-blocked" class="code-editor small" spellcheck="false"></textarea>
+                </label>
+              </div>
+
+              <div class="subcard stack span-2">
+                <h4>Global Install Blocker &amp; Downloads Quarantine</h4>
+                <div class="inline-cluster">
+                  <label class="checkbox-row compact"><input id="gd-ib-enabled" type="checkbox" /><span>Enable install blocker</span></label>
+                  <label class="checkbox-row compact"><input id="gd-ib-removable" type="checkbox" /><span>Deny removable drive execution</span></label>
+                  <label class="checkbox-row compact"><input id="gd-ib-quarantine" type="checkbox" /><span>Watch Downloads quarantine</span></label>
+                </div>
+                <div class="two-col-tight">
+                  <label>Deny Path Globs (one per line)
+                    <textarea id="gd-ib-deny-paths" class="code-editor small" spellcheck="false"></textarea>
+                  </label>
+                  <label>Quarantine Extensions (CSV)
+                    <input id="gd-ib-quarantine-exts" type="text" placeholder=".exe, .msi, .dmg, .sh" />
+                  </label>
+                </div>
+                <div class="three-col-tight">
+                  <label>Global Whitelist Path Globs
+                    <textarea id="gd-ib-wl-paths" class="code-editor small" spellcheck="false"></textarea>
+                  </label>
+                  <label>Global Whitelist SHA-256 Hashes
+                    <textarea id="gd-ib-wl-hashes" class="code-editor small" spellcheck="false"></textarea>
+                  </label>
+                  <label>Global Whitelist Publishers
+                    <textarea id="gd-ib-wl-pubs" class="code-editor small" spellcheck="false"></textarea>
+                  </label>
+                </div>
+              </div>
+
+              <div class="subcard stack span-2">
+                <div class="row-between">
+                  <h4>DNS Service Bundles</h4>
+                  <div class="inline-cluster">
+                    <input id="gd-new-bundle-name" type="text" placeholder="e.g. social_media" style="width:170px;" />
+                    <button id="btn-add-service-bundle" type="button" class="btn btn-secondary btn-sm">+ Add Bundle</button>
+                  </div>
+                </div>
+                <div id="gd-service-bundles-list" class="stack"></div>
+              </div>
+            </div>
+            <div class="row-between" style="margin-top:0.75rem;">
+              <span class="muted">Saves global defaults and service bundles together with the active policy.</span>
+              <button id="btn-save-global-defaults" type="button" class="btn btn-primary">Save Global Defaults &amp; Push</button>
+            </div>
+          </details>
 
           <details id="raw-policy-details" class="raw-drawer">
             <summary>Advanced Raw Policy JSON (policy.json)</summary>
@@ -855,6 +1103,41 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- New Policy Profile Modal -->
+  <div id="new-profile-modal" class="lightbox hidden" role="dialog" aria-modal="true" aria-labelledby="new-profile-modal-title">
+    <div class="lightbox-card modal-card stack">
+      <div class="row-between">
+        <h3 id="new-profile-modal-title">Create New Policy Profile</h3>
+        <button id="btn-close-new-profile" type="button" class="btn btn-ghost btn-sm">Close</button>
+      </div>
+      <form id="new-profile-form" class="stack">
+        <label>Display Name
+          <input id="np-display-name" type="text" required placeholder="e.g. Alex (School Laptop)" />
+        </label>
+        <label>Profile ID (letters, digits, '_', '-')
+          <input id="np-profile-id" type="text" required placeholder="e.g. kid_alex" />
+        </label>
+        <label>Auto-Match Usernames (comma-separated, optional)
+          <input id="np-usernames" type="text" placeholder="alex, alex_local" />
+        </label>
+        <label>Starting Point
+          <select id="np-source">
+            <option value="preset">Age-Tiered Starter Preset</option>
+            <option value="clone">Clone Existing Profile</option>
+            <option value="blank">Blank Default Profile</option>
+          </select>
+        </label>
+        <label id="np-preset-wrap">Starter Preset
+          <select id="np-preset-select"></select>
+        </label>
+        <label id="np-clone-wrap" class="hidden">Clone From Profile
+          <select id="np-clone-select"></select>
+        </label>
+        <button type="submit" class="btn btn-primary">Create Profile &amp; Push Policy</button>
+      </form>
+    </div>
   </div>
 
   <!-- Install Mode Modal -->

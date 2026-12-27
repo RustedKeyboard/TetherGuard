@@ -195,6 +195,40 @@ pub struct InstallWhitelist {
     pub authenticode_publishers: Vec<String>,
 }
 
+/// Optional per-device (machine) policy overrides applied on top of a `KidProfile`
+/// for a specific `machine_id` (case-insensitive). Daily screen-time budget remains pooled
+/// across all bound devices at the server ledger level, while per-device budgets, curfews,
+/// trust mode, apps, DNS rules, and hardware switches can be tailored per client.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MachinePolicyOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekday_budget_minutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekend_budget_minutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curfews: Option<CurfewConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homework_mode: Option<HomeworkModeConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_rules: Option<AppRulesConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_blocked_apps: Vec<AppRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_allowed_apps: Vec<AppRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<ProfileDnsConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dns_service_overrides: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_blocked_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_allowed_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_controls: Option<HardwareControlsConfig>,
+}
+
 /// Per-kid parental control profile.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KidProfile {
@@ -222,6 +256,89 @@ pub struct KidProfile {
     pub hardware_controls: HardwareControlsConfig,
     #[serde(default)]
     pub chores: Vec<ChoreDefinition>,
+    /// Optional per-machine overrides keyed by `machine_id` (matched case-insensitively).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub machine_overrides: BTreeMap<String, MachinePolicyOverride>,
+}
+
+impl KidProfile {
+    /// Return a cloned profile with any matching `machine_overrides` entry applied
+    /// (exact key lookup first, then case-insensitive fallback on `machine_id`).
+    pub fn effective_for_machine(&self, machine_id: &str) -> KidProfile {
+        let mut eff = self.clone();
+        let needle = machine_id.trim();
+        if needle.is_empty() || self.machine_overrides.is_empty() {
+            return eff;
+        }
+        let found = self.machine_overrides.get(needle).or_else(|| {
+            self.machine_overrides
+                .iter()
+                .find(|(k, _)| k.trim().eq_ignore_ascii_case(needle))
+                .map(|(_, v)| v)
+        });
+        let Some(ov) = found else {
+            return eff;
+        };
+
+        if let Some(tm) = ov.trust_mode {
+            eff.trust_mode = tm;
+        }
+        if let Some(wd) = ov.weekday_budget_minutes {
+            eff.budgets.weekday_minutes = wd;
+        }
+        if let Some(we) = ov.weekend_budget_minutes {
+            eff.budgets.weekend_minutes = we;
+        }
+        if let Some(ref curfews) = ov.curfews {
+            eff.curfews = curfews.clone();
+        }
+        if let Some(ref hw) = ov.homework_mode {
+            eff.homework_mode = hw.clone();
+        }
+        if let Some(ref apps) = ov.app_rules {
+            eff.app_rules = apps.clone();
+        }
+        for app in &ov.extra_blocked_apps {
+            eff.app_rules.blocked.push(app.clone());
+        }
+        for app in &ov.extra_allowed_apps {
+            eff.app_rules.always_allowed.push(app.clone());
+        }
+        if let Some(ref dns) = ov.dns {
+            eff.dns = dns.clone();
+        }
+        for (svc, enabled) in &ov.dns_service_overrides {
+            eff.dns.enabled_services.insert(svc.clone(), *enabled);
+        }
+        for dom in &ov.extra_blocked_domains {
+            let trimmed = dom.trim();
+            if !trimmed.is_empty()
+                && !eff
+                    .dns
+                    .custom_block
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(trimmed))
+            {
+                eff.dns.custom_block.push(trimmed.to_string());
+            }
+        }
+        for dom in &ov.extra_allowed_domains {
+            let trimmed = dom.trim();
+            if !trimmed.is_empty()
+                && !eff
+                    .dns
+                    .custom_allow
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(trimmed))
+            {
+                eff.dns.custom_allow.push(trimmed.to_string());
+            }
+        }
+        if let Some(ref hwc) = ov.hardware_controls {
+            eff.hardware_controls = hwc.clone();
+        }
+        eff
+    }
 }
 
 /// How a Windows SID was bound to a `KidProfile`.
@@ -441,6 +558,16 @@ impl PolicyDocument {
         self.profiles.iter_mut().find(|p| p.profile_id == profile_id)
     }
 
+    /// Look up a profile by `profile_id` with any `machine_overrides` for `machine_id` applied.
+    pub fn effective_profile_for_machine(
+        &self,
+        profile_id: &str,
+        machine_id: &str,
+    ) -> Option<KidProfile> {
+        self.profile(profile_id)
+            .map(|p| p.effective_for_machine(machine_id))
+    }
+
     /// Validate schema version, Windows admin safety invariants, dates, times, hashes, and references.
     pub fn validate(&self) -> Result<(), PolicyError> {
         if self.schema_version != POLICY_SCHEMA_VERSION {
@@ -650,9 +777,177 @@ impl PolicyDocument {
                     });
                 }
             }
+
+            // Validate per-device machine overrides.
+            for (machine_key, ov) in &profile.machine_overrides {
+                let ov_prefix = format!("{}.machine_overrides[{}]", prefix, machine_key);
+                if machine_key.trim().is_empty() {
+                    return Err(PolicyError::Validation {
+                        field: ov_prefix,
+                        reason: "machine_id key must not be empty".to_string(),
+                    });
+                }
+                if let Some(ref curfews) = ov.curfews {
+                    validate_curfew_window(&format!("{}.curfews.weekday", ov_prefix), &curfews.weekday)?;
+                    validate_curfew_window(&format!("{}.curfews.weekend", ov_prefix), &curfews.weekend)?;
+                    for (r_idx, r) in curfews.recurrence_overrides.iter().enumerate() {
+                        let _ = RecurrenceRule::parse(&r.rule)?;
+                        let start = LocalTime::parse(&r.allow_start)?;
+                        let end = LocalTime::parse(&r.allow_end)?;
+                        if start == end {
+                            return Err(PolicyError::Validation {
+                                field: format!("{}.curfews.recurrence_overrides[{}]", ov_prefix, r_idx),
+                                reason: "allow_start and allow_end must differ".to_string(),
+                            });
+                        }
+                    }
+                }
+                if let Some(ref hw) = ov.homework_mode {
+                    for (s_idx, sched) in hw.schedules.iter().enumerate() {
+                        if sched.days.is_empty() {
+                            return Err(PolicyError::Validation {
+                                field: format!("{}.homework_mode.schedules[{}].days", ov_prefix, s_idx),
+                                reason: "must specify at least one weekday".to_string(),
+                            });
+                        }
+                        for d in &sched.days {
+                            let _ = Weekday::parse(d)?;
+                        }
+                        let start = LocalTime::parse(&sched.start)?;
+                        let end = LocalTime::parse(&sched.end)?;
+                        if start == end {
+                            return Err(PolicyError::Validation {
+                                field: format!("{}.homework_mode.schedules[{}]", ov_prefix, s_idx),
+                                reason: "start and end must differ".to_string(),
+                            });
+                        }
+                    }
+                    for bundle in &hw.allowed_service_bundles {
+                        if !self.service_bundles.contains_key(bundle) {
+                            return Err(PolicyError::Validation {
+                                field: format!("{}.homework_mode.allowed_service_bundles", ov_prefix),
+                                reason: format!("unknown service bundle '{}'", bundle),
+                            });
+                        }
+                    }
+                }
+                if let Some(ref apps) = ov.app_rules {
+                    for (a_idx, app) in apps.budgeted.iter().enumerate() {
+                        if let Some(win) = &app.allowed_window {
+                            let start = LocalTime::parse(&win.start)?;
+                            let end = LocalTime::parse(&win.end)?;
+                            if start == end {
+                                return Err(PolicyError::Validation {
+                                    field: format!("{}.app_rules.budgeted[{}].allowed_window", ov_prefix, a_idx),
+                                    reason: "start and end must differ".to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+                if let Some(ref dns) = ov.dns {
+                    for bundle in dns.enabled_services.keys() {
+                        if !self.service_bundles.contains_key(bundle) {
+                            return Err(PolicyError::Validation {
+                                field: format!("{}.dns.enabled_services", ov_prefix),
+                                reason: format!("unknown service bundle '{}'", bundle),
+                            });
+                        }
+                    }
+                }
+                for bundle in ov.dns_service_overrides.keys() {
+                    if !self.service_bundles.contains_key(bundle) {
+                        return Err(PolicyError::Validation {
+                            field: format!("{}.dns_service_overrides", ov_prefix),
+                            reason: format!("unknown service bundle '{}'", bundle),
+                        });
+                    }
+                }
+            }
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machine_overrides_merge_case_insensitively_and_validate() {
+        let mut doc = PolicyDocument::from_json_str(include_str!(
+            "../../../config/policy.example.json"
+        ))
+        .expect("parse example policy");
+
+        let mut ov = MachinePolicyOverride::default();
+        ov.trust_mode = Some(true);
+        ov.weekday_budget_minutes = Some(30);
+        ov.extra_blocked_apps.push(AppRule {
+            name: "Steam".to_string(),
+            path_glob: "*\\steam.exe".to_string(),
+            cmdline_glob: None,
+            parent_path_glob: None,
+        });
+        ov.extra_blocked_domains.push("reddit.com".to_string());
+        ov.dns_service_overrides.insert("youtube".to_string(), false);
+        ov.curfews = Some(CurfewConfig {
+            weekday: CurfewWindow {
+                allow_start: "08:00".to_string(),
+                allow_end: "19:00".to_string(),
+            },
+            weekend: CurfewWindow {
+                allow_start: "08:00".to_string(),
+                allow_end: "20:00".to_string(),
+            },
+            recurrence_overrides: Vec::new(),
+        });
+
+        doc.profile_mut("kid_younger")
+            .unwrap()
+            .machine_overrides
+            .insert("School-Laptop".to_string(), ov);
+        doc.validate().expect("valid override");
+
+        // Case-insensitive match gets override.
+        let eff_laptop = doc
+            .effective_profile_for_machine("kid_younger", "school-laptop")
+            .unwrap();
+        assert!(eff_laptop.trust_mode);
+        assert_eq!(eff_laptop.budgets.weekday_minutes, 30);
+        assert_eq!(eff_laptop.curfews.weekday.allow_end, "19:00");
+        assert_eq!(eff_laptop.dns.enabled_services.get("youtube"), Some(&false));
+        assert!(eff_laptop.dns.custom_block.iter().any(|d| d == "reddit.com"));
+        assert!(eff_laptop.app_rules.blocked.iter().any(|a| a.name == "Steam"));
+
+        // Different machine keeps base profile intact.
+        let eff_desktop = doc
+            .effective_profile_for_machine("kid_younger", "gaming-desktop")
+            .unwrap();
+        assert!(!eff_desktop.trust_mode);
+        assert_eq!(eff_desktop.budgets.weekday_minutes, 60);
+        assert_eq!(eff_desktop.dns.enabled_services.get("youtube"), Some(&true));
+        assert!(!eff_desktop.dns.custom_block.iter().any(|d| d == "reddit.com"));
+
+        // Invalid override curfew window rejected by validate().
+        doc.profile_mut("kid_younger")
+            .unwrap()
+            .machine_overrides
+            .get_mut("School-Laptop")
+            .unwrap()
+            .curfews = Some(CurfewConfig {
+            weekday: CurfewWindow {
+                allow_start: "08:00".to_string(),
+                allow_end: "08:00".to_string(),
+            },
+            weekend: CurfewWindow {
+                allow_start: "08:00".to_string(),
+                allow_end: "20:00".to_string(),
+            },
+            recurrence_overrides: Vec::new(),
+        });
+        assert!(doc.validate().is_err());
     }
 }
 

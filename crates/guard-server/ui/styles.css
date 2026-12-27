@@ -328,3 +328,61 @@ th { color: var(--muted); font-weight: 600; }
   gap: 0.85rem;
   flex-wrap: wrap;
 }
+
+.profile-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+.rule-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.65rem 0.75rem;
+}
+.rule-row-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0.5rem;
+  align-items: end;
+}
+.override-card {
+  background: var(--surface-2);
+  border: 1px solid var(--primary);
+  border-radius: 9px;
+  padding: 0.85rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+.client-controls-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  align-items: center;
+  background: var(--surface-3);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.55rem 0.7rem;
+}
+.section-details {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 0.75rem 1rem;
+  background: var(--surface-3);
+}
+.section-details > summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--primary);
+}
+.three-col-tight {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 0.65rem;
+}

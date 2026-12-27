@@ -168,6 +168,7 @@ pub fn system_local_clock() -> LocalClockFn {
 /// Live policy & active-console-session state shared between `EnforcementEngine` and `GuardDnsHandler`.
 pub struct DnsRuntimeState {
     pub policy: PolicyDocument,
+    pub machine_id: String,
     pub self_protect: SelfProtectionScope,
     pub sinkhole_mode: DnsSinkholeMode,
     pub active_console_resolution: AccountResolution,
@@ -188,6 +189,7 @@ impl DnsRuntimeState {
         };
         Ok(Self {
             policy,
+            machine_id: String::new(),
             self_protect,
             sinkhole_mode,
             active_console_resolution: AccountResolution::ExemptAdmin {
@@ -196,6 +198,17 @@ impl DnsRuntimeState {
             scanner,
             clock: system_local_clock(),
         })
+    }
+
+    /// Attach a `machine_id` so `machine_overrides` are enforced on DNS queries.
+    pub fn with_machine_id(mut self, machine_id: String) -> Self {
+        self.machine_id = machine_id;
+        self
+    }
+
+    /// Update the active `machine_id` used when evaluating `machine_overrides`.
+    pub fn set_machine_id(&mut self, machine_id: String) {
+        self.machine_id = machine_id;
     }
 }
 
@@ -290,10 +303,13 @@ impl RequestHandler for GuardDnsHandler {
             }
 
             if let Some(ref pid) = active_profile_id {
-                if let Some(profile) = guard.policy.profile(pid) {
+                if let Some(profile) = guard
+                    .policy
+                    .effective_profile_for_machine(pid, &guard.machine_id)
+                {
                     match evaluate_dns_query(
                         &guard.policy,
-                        profile,
+                        &profile,
                         &guard.self_protect,
                         now_dt,
                         &fqdn,

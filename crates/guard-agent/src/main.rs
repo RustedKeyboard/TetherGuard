@@ -398,12 +398,15 @@ async fn run_agent_async(
     };
 
     let self_protect = cfg.self_protection_scope();
-    let dns_state = Arc::new(RwLock::new(DnsRuntimeState::new(
-        policy.clone(),
-        rules.as_ref(),
-        self_protect,
-        cfg.dns_proxy.sinkhole_mode,
-    )?));
+    let dns_state = Arc::new(RwLock::new(
+        DnsRuntimeState::new(
+            policy.clone(),
+            rules.as_ref(),
+            self_protect,
+            cfg.dns_proxy.sinkhole_mode,
+        )?
+        .with_machine_id(cfg.machine_id.clone()),
+    ));
 
     let platform: Arc<dyn HostPlatform> = Arc::new(NativeHostPlatform::new(cfg.machine_id.clone()));
     let engine = Arc::new(Mutex::new(EnforcementEngine::new(

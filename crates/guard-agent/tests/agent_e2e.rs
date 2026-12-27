@@ -1574,3 +1574,132 @@ fn phase13_downloads_quarantine_vpn_safe_mode_gap_and_vm_wsl_detection() {
         .count();
     assert_eq!(install_count_before, install_count_after);
 }
+
+#[tokio::test]
+async fn machine_overrides_tailor_apps_and_dns_per_client() {
+    let dir = std::env::temp_dir().join(format!(
+        "tetherguard-machine-ov-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let mut policy = load_example_policy();
+    let rules = load_example_rules();
+
+    let mut ov = guard_policy::MachinePolicyOverride::default();
+    ov.extra_blocked_apps.push(guard_policy::AppRule {
+        name: "Notepad Blocked On Laptop".to_string(),
+        path_glob: "*\\notepad.exe".to_string(),
+        cmdline_glob: None,
+        parent_path_glob: None,
+    });
+    ov.extra_blocked_domains.push("example-game.com".to_string());
+    ov.dns_service_overrides.insert("youtube".to_string(), false);
+    policy
+        .profile_mut("kid_younger")
+        .unwrap()
+        .machine_overrides
+        .insert("SCHOOL-LAPTOP".to_string(), ov);
+    policy.validate().expect("valid policy with override");
+
+    let mut cfg = AgentConfig::default();
+    cfg.machine_id = "school-laptop".to_string(); // case-insensitive match
+    cfg.data_dir = dir.clone();
+    cfg.dns_proxy.configure_host_adapters = false;
+    cfg.tunnel.parent_signing_pubkey_hex = None;
+
+    let store = AgentStore::open(&cfg.sqlite_path(), test_master_key()).expect("open store");
+    let mock_platform = Arc::new(MockHostPlatform::new());
+    let dns_state = Arc::new(RwLock::new(
+        DnsRuntimeState::new(
+            policy.clone(),
+            Some(&rules),
+            cfg.self_protection_scope(),
+            DnsSinkholeMode::ZeroIp,
+        )
+        .unwrap()
+        .with_machine_id(cfg.machine_id.clone()),
+    ));
+    let mut engine = EnforcementEngine::new(
+        cfg,
+        store,
+        Arc::clone(&mock_platform) as Arc<dyn HostPlatform>,
+        policy.clone(),
+        Some(rules),
+        Arc::clone(&dns_state),
+    )
+    .expect("build engine");
+
+    let kid1 = DiscoveredAccount {
+        sid: "S-1-5-21-100-200-300-1005".to_string(),
+        username: "kid1".to_string(),
+        machine_id: "school-laptop".to_string(),
+        is_admin: false,
+        group_sids: vec!["S-1-5-32-545".to_string()],
+    };
+    {
+        let mut st = mock_platform.state.lock().unwrap();
+        st.local_accounts = vec![kid1.clone()];
+        st.active_sessions = vec![ActiveSession {
+            session_id: 2,
+            account: kid1.clone(),
+            is_console_active: true,
+            is_locked: false,
+        }];
+        st.processes = vec![RunningProcess {
+            pid: 7777,
+            session_id: 2,
+            owner_sid: Some(kid1.sid.clone()),
+            exe_path: r"C:\Windows\System32\notepad.exe".to_string(),
+            is_removable_drive: false,
+            ..Default::default()
+        }];
+    }
+
+    let dt = LocalDateTime::new(
+        LocalDate::new(2026, 12, 7).unwrap(),
+        LocalTime::new(17, 15).unwrap(),
+    );
+    let report = engine
+        .run_enforcement_tick(dt, 1_765_127_700, 5)
+        .expect("tick on school laptop");
+    assert!(
+        report.terminated_pids.contains(&7777),
+        "expected notepad.exe terminated due to SCHOOL-LAPTOP override, got {:?}",
+        report.terminated_pids
+    );
+
+    // DNS proxy check: effective profile blocks example-game.com & youtube on school-laptop,
+    // while keeping them allowed on gaming-desktop.
+    let eff_laptop = policy
+        .effective_profile_for_machine("kid_younger", "school-laptop")
+        .unwrap();
+    let eff_desktop = policy
+        .effective_profile_for_machine("kid_younger", "gaming-desktop")
+        .unwrap();
+    assert!(matches!(
+        guard_policy::evaluate_dns_query(
+            &policy,
+            &eff_laptop,
+            &guard_policy::SelfProtectionScope::default(),
+            dt,
+            "example-game.com"
+        ),
+        guard_policy::DnsDecision::Block { .. }
+    ));
+    assert!(matches!(
+        guard_policy::evaluate_dns_query(
+            &policy,
+            &eff_desktop,
+            &guard_policy::SelfProtectionScope::default(),
+            dt,
+            "example-game.com"
+        ),
+        guard_policy::DnsDecision::Allow { .. }
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

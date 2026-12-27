@@ -1038,17 +1038,107 @@
     $("rules-count-badge").textContent = String(rData.rule_count || 0) + " rules";
 
     populateProfileSelector();
-    renderVisualPolicyForSelectedProfile();
+    if (state.pendingOverrideMachine) {
+      const targetMid = state.pendingOverrideMachine;
+      state.pendingOverrideMachine = null;
+      const prof = currentEditedProfile();
+      if (prof) {
+        if (!prof.machine_overrides) prof.machine_overrides = {};
+        if (!prof.machine_overrides[targetMid]) prof.machine_overrides[targetMid] = {};
+      }
+      renderVisualPolicyForSelectedProfile();
+      syncRawPolicyTextarea();
+      setTimeout(() => {
+        const cardNode = document.querySelector('[data-override-machine="' + targetMid.replace(/"/g, '\\"') + '"]');
+        if (cardNode) cardNode.scrollIntoView({ behavior: "smooth", block: "center" });
+      }, 50);
+    } else {
+      renderVisualPolicyForSelectedProfile();
+    }
+    renderGlobalDefaults();
   }
 
   function populatePresetSelector() {
     const sel = $("policy-preset-select");
-    if (!sel) return;
-    sel.textContent = "";
-    const presets = state.agePresets || [];
-    presets.forEach((pr) => {
-      sel.appendChild(el("option", { value: pr.id }, pr.label));
-    });
+    if (sel) {
+      sel.textContent = "";
+      (state.agePresets || []).forEach((pr) => {
+        sel.appendChild(el("option", { value: pr.id }, pr.label));
+      });
+    }
+    const npSel = $("np-preset-select");
+    if (npSel) {
+      npSel.textContent = "";
+      (state.agePresets || []).forEach((pr) => {
+        npSel.appendChild(el("option", { value: pr.id }, pr.label));
+      });
+    }
+  }
+
+  function splitLinesList(raw) {
+    return String(raw || "")
+      .split(/[\n,]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function splitLinesOnly(raw) {
+    return String(raw || "")
+      .split(/\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function parseNumberCsv(raw, fallback) {
+    const arr = String(raw || "")
+      .split(",")
+      .map((s) => parseInt(s.trim(), 10))
+      .filter((n) => Number.isFinite(n) && n >= 0);
+    return arr.length > 0 ? arr : fallback.slice();
+  }
+
+  function slugifyProfileId(raw) {
+    return String(raw || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 64);
+  }
+
+  function openNewProfileModal() {
+    const cloneSel = $("np-clone-select");
+    if (cloneSel) {
+      cloneSel.textContent = "";
+      ((state.policy && state.policy.profiles) || []).forEach((p) => {
+        cloneSel.appendChild(el("option", { value: p.profile_id }, p.display_name + " (" + p.profile_id + ")"));
+      });
+    }
+    $("np-display-name").value = "";
+    $("np-profile-id").value = "";
+    $("np-profile-id").dataset.edited = "";
+    $("np-usernames").value = "";
+    $("np-source").value = (state.agePresets && state.agePresets.length > 0) ? "preset" : "blank";
+    syncNewProfileSourceVisibility();
+    $("new-profile-modal").classList.remove("hidden");
+  }
+
+  function syncNewProfileSourceVisibility() {
+    const src = $("np-source").value;
+    $("np-preset-wrap").classList.toggle("hidden", src !== "preset");
+    $("np-clone-wrap").classList.toggle("hidden", src !== "clone");
+  }
+
+  function knownMachineIds() {
+    const set = new Set();
+    if (state.overview && Array.isArray(state.overview.machines)) {
+      state.overview.machines.forEach((m) => { if (m.machine_id) set.add(m.machine_id); });
+    }
+    if (state.machinesData && Array.isArray(state.machinesData.machines)) {
+      state.machinesData.machines.forEach((m) => { if (m.machine_id) set.add(m.machine_id); });
+    }
+    (state.accounts || []).forEach((a) => { if (a.machine_id) set.add(a.machine_id); });
+    return Array.from(set).sort();
   }
 
   async function applySelectedAgePreset() {
@@ -1095,7 +1185,23 @@
 
   function renderVisualPolicyForSelectedProfile() {
     const prof = currentEditedProfile();
-    if (!prof) return;
+    const bodyEl = $("visual-policy-body");
+    const emptyEl = $("visual-policy-empty");
+    const delBtn = $("btn-delete-profile");
+    if (!prof) {
+      if (bodyEl) bodyEl.classList.add("hidden");
+      if (emptyEl) emptyEl.classList.remove("hidden");
+      if (delBtn) delBtn.disabled = true;
+      return;
+    }
+    if (bodyEl) bodyEl.classList.remove("hidden");
+    if (emptyEl) emptyEl.classList.add("hidden");
+    if (delBtn) delBtn.disabled = false;
+
+    if ($("vp-display-name")) $("vp-display-name").value = prof.display_name || "";
+    if ($("vp-auto-match-usernames")) {
+      $("vp-auto-match-usernames").value = (prof.auto_match_usernames || []).join(", ");
+    }
 
     const budgets = prof.budgets || {};
     const bank = budgets.time_bank || {};
@@ -1122,13 +1228,613 @@
     $("vp-hw-mute").checked = Boolean(hw.night_audio_mute);
 
     renderHolidayRows(prof);
+    renderRecurrenceRows(prof);
     renderHomeworkScheduleRows(prof);
+    renderHomeworkAllowlists(prof);
+    renderAppRuleRows(prof);
+    renderChoreRows(prof);
+    renderWhitelistAndUsb(prof);
     renderDnsServices(prof);
+    renderMachineOverrides(prof);
 
     const dns = prof.dns || {};
     $("vp-dns-safesearch").checked = Boolean(dns.safe_search_enforced);
     $("vp-dns-allow").value = (dns.custom_allow || []).join("\n");
     $("vp-dns-block").value = (dns.custom_block || []).join("\n");
+  }
+
+  function renderRecurrenceRows(prof) {
+    const container = $("vp-recurrence-list");
+    if (!container) return;
+    container.textContent = "";
+    const list = (prof.curfews && prof.curfews.recurrence_overrides) || [];
+    if (list.length === 0) {
+      container.appendChild(el("div", { className: "muted" }, "No recurring curfew overrides configured."));
+      return;
+    }
+    list.forEach((ov, idx) => {
+      const row = el("div", { className: "rule-row" });
+      const grid = el("div", { className: "rule-row-grid" });
+      const inpLabel = el("input", { type: "text", value: ov.label || "", placeholder: "Movie Night" });
+      const inpRule = el("input", { type: "text", value: ov.rule || "first_friday", placeholder: "first_friday" });
+      const inpStart = el("input", { type: "text", value: ov.allow_start || "07:00", placeholder: "07:00" });
+      const inpEnd = el("input", { type: "text", value: ov.allow_end || "22:00", placeholder: "22:00" });
+      const inpBonus = el("input", { type: "number", min: "0", max: "720", value: String(ov.bonus_minutes || 0) });
+      inpLabel.oninput = () => { ov.label = inpLabel.value; syncRawPolicyTextarea(); };
+      inpRule.oninput = () => { ov.rule = inpRule.value.trim(); syncRawPolicyTextarea(); };
+      inpStart.oninput = () => { ov.allow_start = inpStart.value.trim(); syncRawPolicyTextarea(); };
+      inpEnd.oninput = () => { ov.allow_end = inpEnd.value.trim(); syncRawPolicyTextarea(); };
+      inpBonus.oninput = () => { ov.bonus_minutes = Math.max(0, Number(inpBonus.value) || 0); syncRawPolicyTextarea(); };
+      const rmBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, "Remove");
+      rmBtn.onclick = () => {
+        prof.curfews.recurrence_overrides.splice(idx, 1);
+        renderRecurrenceRows(prof);
+        syncRawPolicyTextarea();
+      };
+      grid.appendChild(el("label", null, "Label"));
+      grid.lastChild.appendChild(inpLabel);
+      grid.appendChild(el("label", null, "Rule"));
+      grid.lastChild.appendChild(inpRule);
+      grid.appendChild(el("label", null, "Start"));
+      grid.lastChild.appendChild(inpStart);
+      grid.appendChild(el("label", null, "End"));
+      grid.lastChild.appendChild(inpEnd);
+      grid.appendChild(el("label", null, "Bonus Mins"));
+      grid.lastChild.appendChild(inpBonus);
+      grid.appendChild(rmBtn);
+      row.appendChild(grid);
+      container.appendChild(row);
+    });
+  }
+
+  function renderHomeworkAllowlists(prof) {
+    const hm = prof.homework_mode || {};
+    if ($("vp-hw-allowed-apps")) $("vp-hw-allowed-apps").value = (hm.allowed_apps || []).join("\n");
+    if ($("vp-hw-allowed-domains")) $("vp-hw-allowed-domains").value = (hm.allowed_domains || []).join("\n");
+    const box = $("vp-hw-bundles");
+    if (!box) return;
+    box.textContent = "";
+    const bundles = Object.keys((state.policy && state.policy.service_bundles) || {}).sort();
+    const activeSet = new Set(hm.allowed_service_bundles || []);
+    bundles.forEach((b) => {
+      const lbl = el("label", { className: "service-pill" });
+      const cb = el("input", { type: "checkbox", checked: activeSet.has(b) });
+      cb.onchange = () => {
+        if (!prof.homework_mode) prof.homework_mode = { enabled_manual: false, schedules: [], allowed_apps: [], allowed_service_bundles: [], allowed_domains: [] };
+        const arr = new Set(prof.homework_mode.allowed_service_bundles || []);
+        if (cb.checked) arr.add(b); else arr.delete(b);
+        prof.homework_mode.allowed_service_bundles = Array.from(arr);
+        syncRawPolicyTextarea();
+      };
+      lbl.appendChild(cb);
+      lbl.appendChild(el("span", null, b));
+      box.appendChild(lbl);
+    });
+  }
+
+  function renderSimpleAppList(containerId, list, onChange) {
+    const container = $(containerId);
+    if (!container) return;
+    container.textContent = "";
+    if (!list || list.length === 0) {
+      container.appendChild(el("div", { className: "muted" }, "None configured."));
+      return;
+    }
+    list.forEach((app, idx) => {
+      const row = el("div", { className: "rule-row" });
+      const grid = el("div", { className: "rule-row-grid" });
+      const inpName = el("input", { type: "text", value: app.name || "", placeholder: "App Name" });
+      const inpGlob = el("input", { type: "text", value: app.path_glob || "", placeholder: "*\\app.exe" });
+      const inpCmd = el("input", { type: "text", value: app.cmdline_glob || "", placeholder: "(optional cmdline glob)" });
+      const inpParent = el("input", { type: "text", value: app.parent_path_glob || "", placeholder: "(optional parent glob)" });
+      inpName.oninput = () => { app.name = inpName.value; syncRawPolicyTextarea(); };
+      inpGlob.oninput = () => { app.path_glob = inpGlob.value.trim(); syncRawPolicyTextarea(); };
+      inpCmd.oninput = () => { app.cmdline_glob = inpCmd.value.trim() || null; syncRawPolicyTextarea(); };
+      inpParent.oninput = () => { app.parent_path_glob = inpParent.value.trim() || null; syncRawPolicyTextarea(); };
+      const rmBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, "Remove");
+      rmBtn.onclick = () => { list.splice(idx, 1); onChange(); syncRawPolicyTextarea(); };
+      const wrapField = (lbl, input) => { const l = el("label", null, lbl); l.appendChild(input); return l; };
+      grid.appendChild(wrapField("Name", inpName));
+      grid.appendChild(wrapField("Path Glob", inpGlob));
+      grid.appendChild(wrapField("Cmdline Glob", inpCmd));
+      grid.appendChild(wrapField("Parent Path Glob", inpParent));
+      grid.appendChild(rmBtn);
+      row.appendChild(grid);
+      container.appendChild(row);
+    });
+  }
+
+  function renderAppRuleRows(prof) {
+    if (!prof.app_rules) prof.app_rules = { always_allowed: [], budgeted: [], blocked: [] };
+    renderSimpleAppList("vp-apps-allowed-list", prof.app_rules.always_allowed, () => renderAppRuleRows(prof));
+    renderSimpleAppList("vp-apps-blocked-list", prof.app_rules.blocked, () => renderAppRuleRows(prof));
+
+    const bContainer = $("vp-apps-budgeted-list");
+    if (!bContainer) return;
+    bContainer.textContent = "";
+    const budgeted = prof.app_rules.budgeted || [];
+    if (budgeted.length === 0) {
+      bContainer.appendChild(el("div", { className: "muted" }, "No budgeted apps configured."));
+      return;
+    }
+    budgeted.forEach((app, idx) => {
+      const row = el("div", { className: "rule-row" });
+      const grid = el("div", { className: "rule-row-grid" });
+      const wrapField = (lbl, input) => { const l = el("label", null, lbl); l.appendChild(input); return l; };
+      const inpName = el("input", { type: "text", value: app.name || "", placeholder: "Minecraft" });
+      const inpGlob = el("input", { type: "text", value: app.path_glob || "", placeholder: "*\\javaw.exe" });
+      const inpCmd = el("input", { type: "text", value: app.cmdline_glob || "", placeholder: "*minecraft*" });
+      const inpParent = el("input", { type: "text", value: app.parent_path_glob || "", placeholder: "*\\launcher.exe" });
+      const inpCap = el("input", { type: "number", min: "0", max: "1440", value: app.daily_cap_minutes != null ? String(app.daily_cap_minutes) : "", placeholder: "(no cap)" });
+      const inpWinStart = el("input", { type: "text", value: (app.allowed_window && app.allowed_window.start) || "", placeholder: "16:00" });
+      const inpWinEnd = el("input", { type: "text", value: (app.allowed_window && app.allowed_window.end) || "", placeholder: "19:30" });
+      const cbBg = el("input", { type: "checkbox", checked: Boolean(app.count_in_background) });
+      const syncWin = () => {
+        const s = inpWinStart.value.trim();
+        const e = inpWinEnd.value.trim();
+        app.allowed_window = (s && e) ? { start: s, end: e } : null;
+        syncRawPolicyTextarea();
+      };
+      inpName.oninput = () => { app.name = inpName.value; syncRawPolicyTextarea(); };
+      inpGlob.oninput = () => { app.path_glob = inpGlob.value.trim(); syncRawPolicyTextarea(); };
+      inpCmd.oninput = () => { app.cmdline_glob = inpCmd.value.trim() || null; syncRawPolicyTextarea(); };
+      inpParent.oninput = () => { app.parent_path_glob = inpParent.value.trim() || null; syncRawPolicyTextarea(); };
+      inpCap.oninput = () => {
+        const v = inpCap.value.trim();
+        app.daily_cap_minutes = v === "" ? null : Math.max(0, Number(v) || 0);
+        syncRawPolicyTextarea();
+      };
+      inpWinStart.oninput = syncWin;
+      inpWinEnd.oninput = syncWin;
+      cbBg.onchange = () => { app.count_in_background = cbBg.checked; syncRawPolicyTextarea(); };
+
+      grid.appendChild(wrapField("Name", inpName));
+      grid.appendChild(wrapField("Path Glob", inpGlob));
+      grid.appendChild(wrapField("Cmdline Glob", inpCmd));
+      grid.appendChild(wrapField("Parent Path Glob", inpParent));
+      grid.appendChild(wrapField("Daily Cap (min)", inpCap));
+      grid.appendChild(wrapField("Window Start", inpWinStart));
+      grid.appendChild(wrapField("Window End", inpWinEnd));
+      row.appendChild(grid);
+
+      const foot = el("div", { className: "row-between" });
+      const bgLbl = el("label", { className: "checkbox-row compact" });
+      bgLbl.appendChild(cbBg);
+      bgLbl.appendChild(el("span", null, "Count time in background"));
+      foot.appendChild(bgLbl);
+      const rmBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, "Remove");
+      rmBtn.onclick = () => { budgeted.splice(idx, 1); renderAppRuleRows(prof); syncRawPolicyTextarea(); };
+      foot.appendChild(rmBtn);
+      row.appendChild(foot);
+      bContainer.appendChild(row);
+    });
+  }
+
+  function renderChoreRows(prof) {
+    const container = $("vp-chores-list");
+    if (!container) return;
+    container.textContent = "";
+    const chores = prof.chores || [];
+    if (chores.length === 0) {
+      container.appendChild(el("div", { className: "muted" }, "No chores configured."));
+      return;
+    }
+    chores.forEach((c, idx) => {
+      const row = el("div", { className: "rule-row" });
+      const grid = el("div", { className: "rule-row-grid" });
+      const wrapField = (lbl, input) => { const l = el("label", null, lbl); l.appendChild(input); return l; };
+      const inpId = el("input", { type: "text", value: c.id || "", placeholder: "clean_room" });
+      const inpLabel = el("input", { type: "text", value: c.label || "", placeholder: "Clean Bedroom" });
+      const inpReward = el("input", { type: "number", min: "1", max: "480", value: String(c.reward_minutes || 15) });
+      const inpMax = el("input", { type: "number", min: "1", max: "20", value: String(c.max_per_day || 1) });
+      inpId.oninput = () => { c.id = inpId.value.trim(); syncRawPolicyTextarea(); };
+      inpLabel.oninput = () => { c.label = inpLabel.value; syncRawPolicyTextarea(); };
+      inpReward.oninput = () => { c.reward_minutes = Math.max(0, Number(inpReward.value) || 0); syncRawPolicyTextarea(); };
+      inpMax.oninput = () => { c.max_per_day = Math.max(1, Number(inpMax.value) || 1); syncRawPolicyTextarea(); };
+      const rmBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, "Remove");
+      rmBtn.onclick = () => { chores.splice(idx, 1); renderChoreRows(prof); syncRawPolicyTextarea(); };
+      grid.appendChild(wrapField("ID", inpId));
+      grid.appendChild(wrapField("Label", inpLabel));
+      grid.appendChild(wrapField("Reward (min)", inpReward));
+      grid.appendChild(wrapField("Max / Day", inpMax));
+      grid.appendChild(rmBtn);
+      row.appendChild(grid);
+      container.appendChild(row);
+    });
+  }
+
+  function renderWhitelistAndUsb(prof) {
+    const wl = prof.install_whitelist || {};
+    if ($("vp-wl-paths")) $("vp-wl-paths").value = (wl.path_globs || []).join("\n");
+    if ($("vp-wl-hashes")) $("vp-wl-hashes").value = (wl.sha256_hashes || []).join("\n");
+    if ($("vp-wl-publishers")) $("vp-wl-publishers").value = (wl.authenticode_publishers || []).join("\n");
+
+    const container = $("vp-usb-list");
+    if (!container) return;
+    container.textContent = "";
+    const list = prof.usb_whitelist || [];
+    if (list.length === 0) {
+      container.appendChild(el("div", { className: "muted" }, "No USB drives whitelisted for this profile."));
+      return;
+    }
+    list.forEach((u, idx) => {
+      const row = el("div", { className: "rule-row" });
+      const grid = el("div", { className: "rule-row-grid" });
+      const wrapField = (lbl, input) => { const l = el("label", null, lbl); l.appendChild(input); return l; };
+      const inpLabel = el("input", { type: "text", value: u.label || "", placeholder: "School Flash Drive" });
+      const inpHw = el("input", { type: "text", value: u.hardware_id || "", placeholder: "USBSTOR\\DISK&..." });
+      const inpSer = el("input", { type: "text", value: u.serial_number || "", placeholder: "(optional serial)" });
+      inpLabel.oninput = () => { u.label = inpLabel.value; syncRawPolicyTextarea(); };
+      inpHw.oninput = () => { u.hardware_id = inpHw.value.trim(); syncRawPolicyTextarea(); };
+      inpSer.oninput = () => { u.serial_number = inpSer.value.trim() || null; syncRawPolicyTextarea(); };
+      const rmBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, "Remove");
+      rmBtn.onclick = () => { list.splice(idx, 1); renderWhitelistAndUsb(prof); syncRawPolicyTextarea(); };
+      grid.appendChild(wrapField("Label", inpLabel));
+      grid.appendChild(wrapField("Hardware ID", inpHw));
+      grid.appendChild(wrapField("Serial Number", inpSer));
+      grid.appendChild(rmBtn);
+      row.appendChild(grid);
+      container.appendChild(row);
+    });
+  }
+
+  function renderMachineOverrides(prof) {
+    const pickSel = $("vp-override-machine-select");
+    if (pickSel) {
+      pickSel.textContent = "";
+      pickSel.appendChild(el("option", { value: "" }, "-- Pick Machine --"));
+      knownMachineIds().forEach((mid) => {
+        pickSel.appendChild(el("option", { value: mid }, mid));
+      });
+    }
+
+    const container = $("vp-machine-overrides-list");
+    if (!container) return;
+    container.textContent = "";
+    if (!prof.machine_overrides) prof.machine_overrides = {};
+    const keys = Object.keys(prof.machine_overrides).sort();
+    if (keys.length === 0) {
+      container.appendChild(
+        el("div", { className: "muted" }, "No per-device overrides configured. All PCs bound to this profile inherit the settings above.")
+      );
+      return;
+    }
+
+    const bundles = Object.keys((state.policy && state.policy.service_bundles) || {}).sort();
+    const wrapField = (lbl, input) => { const l = el("label", null, lbl); l.appendChild(input); return l; };
+
+    keys.forEach((mid) => {
+      const ov = prof.machine_overrides[mid] || {};
+      const card = el("div", { className: "override-card" });
+      card.dataset.overrideMachine = mid;
+
+      const head = el("div", { className: "row-between" });
+      const title = el("div", { className: "inline-cluster" });
+      title.appendChild(el("span", { className: "badge info" }, "Device Override"));
+      title.appendChild(el("strong", null, mid));
+      head.appendChild(title);
+      const rmBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, "Remove Override");
+      rmBtn.onclick = () => {
+        delete prof.machine_overrides[mid];
+        renderMachineOverrides(prof);
+        syncRawPolicyTextarea();
+      };
+      head.appendChild(rmBtn);
+      card.appendChild(head);
+
+      const grid = el("div", { className: "rule-row-grid" });
+      const selTrust = el("select");
+      selTrust.appendChild(el("option", { value: "inherit" }, "Inherit Profile"));
+      selTrust.appendChild(el("option", { value: "true" }, "Force ON (Soft)"));
+      selTrust.appendChild(el("option", { value: "false" }, "Force OFF (Hard Lock)"));
+      selTrust.value = ov.trust_mode === true ? "true" : (ov.trust_mode === false ? "false" : "inherit");
+      selTrust.onchange = () => {
+        if (selTrust.value === "inherit") delete ov.trust_mode;
+        else ov.trust_mode = selTrust.value === "true";
+        syncRawPolicyTextarea();
+      };
+      const inpWd = el("input", { type: "number", min: "0", max: "1440", value: ov.weekday_budget_minutes != null ? String(ov.weekday_budget_minutes) : "", placeholder: "Inherit" });
+      const inpWe = el("input", { type: "number", min: "0", max: "1440", value: ov.weekend_budget_minutes != null ? String(ov.weekend_budget_minutes) : "", placeholder: "Inherit" });
+      inpWd.oninput = () => {
+        if (inpWd.value.trim() === "") delete ov.weekday_budget_minutes;
+        else ov.weekday_budget_minutes = Math.max(0, Number(inpWd.value) || 0);
+        syncRawPolicyTextarea();
+      };
+      inpWe.oninput = () => {
+        if (inpWe.value.trim() === "") delete ov.weekend_budget_minutes;
+        else ov.weekend_budget_minutes = Math.max(0, Number(inpWe.value) || 0);
+        syncRawPolicyTextarea();
+      };
+      grid.appendChild(wrapField("Trust Mode", selTrust));
+      grid.appendChild(wrapField("Weekday Budget (min)", inpWd));
+      grid.appendChild(wrapField("Weekend Budget (min)", inpWe));
+      card.appendChild(grid);
+
+      // Optional curfew override
+      const curfewRow = el("div", { className: "rule-row-grid" });
+      const cbCurfew = el("input", { type: "checkbox", checked: Boolean(ov.curfews) });
+      const cLbl = el("label", { className: "checkbox-row compact" });
+      cLbl.appendChild(cbCurfew);
+      cLbl.appendChild(el("span", null, "Override Curfews"));
+      const inpCwdS = el("input", { type: "text", value: (ov.curfews && ov.curfews.weekday.allow_start) || (prof.curfews && prof.curfews.weekday.allow_start) || "07:00", disabled: !ov.curfews });
+      const inpCwdE = el("input", { type: "text", value: (ov.curfews && ov.curfews.weekday.allow_end) || (prof.curfews && prof.curfews.weekday.allow_end) || "20:00", disabled: !ov.curfews });
+      const inpCweS = el("input", { type: "text", value: (ov.curfews && ov.curfews.weekend.allow_start) || (prof.curfews && prof.curfews.weekend.allow_start) || "07:30", disabled: !ov.curfews });
+      const inpCweE = el("input", { type: "text", value: (ov.curfews && ov.curfews.weekend.allow_end) || (prof.curfews && prof.curfews.weekend.allow_end) || "21:30", disabled: !ov.curfews });
+      const syncCurfew = () => {
+        if (!cbCurfew.checked) return;
+        ov.curfews = {
+          weekday: { allow_start: inpCwdS.value.trim(), allow_end: inpCwdE.value.trim() },
+          weekend: { allow_start: inpCweS.value.trim(), allow_end: inpCweE.value.trim() },
+          recurrence_overrides: (ov.curfews && ov.curfews.recurrence_overrides) || [],
+        };
+        syncRawPolicyTextarea();
+      };
+      cbCurfew.onchange = () => {
+        if (cbCurfew.checked) {
+          inpCwdS.disabled = inpCwdE.disabled = inpCweS.disabled = inpCweE.disabled = false;
+          syncCurfew();
+        } else {
+          delete ov.curfews;
+          inpCwdS.disabled = inpCwdE.disabled = inpCweS.disabled = inpCweE.disabled = true;
+          syncRawPolicyTextarea();
+        }
+      };
+      [inpCwdS, inpCwdE, inpCweS, inpCweE].forEach((i) => { i.oninput = syncCurfew; });
+      curfewRow.appendChild(cLbl);
+      curfewRow.appendChild(wrapField("WD Start", inpCwdS));
+      curfewRow.appendChild(wrapField("WD End", inpCwdE));
+      curfewRow.appendChild(wrapField("WE Start", inpCweS));
+      curfewRow.appendChild(wrapField("WE End", inpCweE));
+      card.appendChild(curfewRow);
+
+      // DNS Service Overrides (tri-state per bundle)
+      if (bundles.length > 0) {
+        const svcGrid = el("div", { className: "rule-row-grid" });
+        if (!ov.dns_service_overrides) ov.dns_service_overrides = {};
+        bundles.forEach((b) => {
+          const sel = el("select");
+          sel.appendChild(el("option", { value: "inherit" }, "Inherit"));
+          sel.appendChild(el("option", { value: "true" }, "Allow"));
+          sel.appendChild(el("option", { value: "false" }, "Block"));
+          const cur = ov.dns_service_overrides[b];
+          sel.value = cur === true ? "true" : (cur === false ? "false" : "inherit");
+          sel.onchange = () => {
+            if (sel.value === "inherit") delete ov.dns_service_overrides[b];
+            else ov.dns_service_overrides[b] = sel.value === "true";
+            syncRawPolicyTextarea();
+          };
+          svcGrid.appendChild(wrapField("DNS: " + b, sel));
+        });
+        card.appendChild(svcGrid);
+      }
+
+      // Additive domains & app globs
+      const extraGrid = el("div", { className: "two-col-tight" });
+      const taBlkDom = el("textarea", { className: "code-editor small", spellcheck: "false", placeholder: "Extra blocked domains (one per line)" });
+      taBlkDom.value = (ov.extra_blocked_domains || []).join("\n");
+      taBlkDom.oninput = () => { ov.extra_blocked_domains = splitLinesList(taBlkDom.value); syncRawPolicyTextarea(); };
+      const taAllDom = el("textarea", { className: "code-editor small", spellcheck: "false", placeholder: "Extra allowed domains (one per line)" });
+      taAllDom.value = (ov.extra_allowed_domains || []).join("\n");
+      taAllDom.oninput = () => { ov.extra_allowed_domains = splitLinesList(taAllDom.value); syncRawPolicyTextarea(); };
+      extraGrid.appendChild(wrapField("Extra Blocked Domains", taBlkDom));
+      extraGrid.appendChild(wrapField("Extra Allowed Domains", taAllDom));
+      card.appendChild(extraGrid);
+
+      const appExtraGrid = el("div", { className: "two-col-tight" });
+      const taBlkApps = el("textarea", { className: "code-editor small", spellcheck: "false", placeholder: "Extra blocked app path globs (e.g. *\\steam.exe)" });
+      taBlkApps.value = (ov.extra_blocked_apps || []).map((a) => a.path_glob).join("\n");
+      taBlkApps.oninput = () => {
+        ov.extra_blocked_apps = splitLinesOnly(taBlkApps.value).map((g) => ({
+          name: g.split(/[\\/]/).pop() || g,
+          path_glob: g,
+        }));
+        syncRawPolicyTextarea();
+      };
+      const taAllApps = el("textarea", { className: "code-editor small", spellcheck: "false", placeholder: "Extra allowed app path globs" });
+      taAllApps.value = (ov.extra_allowed_apps || []).map((a) => a.path_glob).join("\n");
+      taAllApps.oninput = () => {
+        ov.extra_allowed_apps = splitLinesOnly(taAllApps.value).map((g) => ({
+          name: g.split(/[\\/]/).pop() || g,
+          path_glob: g,
+        }));
+        syncRawPolicyTextarea();
+      };
+      appExtraGrid.appendChild(wrapField("Extra Blocked Apps (path globs)", taBlkApps));
+      appExtraGrid.appendChild(wrapField("Extra Allowed Apps (path globs)", taAllApps));
+      card.appendChild(appExtraGrid);
+
+      // Hardware controls override
+      const hwRow = el("div", { className: "inline-cluster" });
+      const cbHwOv = el("input", { type: "checkbox", checked: Boolean(ov.hardware_controls) });
+      const hwOvLbl = el("label", { className: "checkbox-row compact" });
+      hwOvLbl.appendChild(cbHwOv);
+      hwOvLbl.appendChild(el("span", null, "Override Mic/Cam Controls:"));
+      hwRow.appendChild(hwOvLbl);
+      const mkHwCb = (lblText, field) => {
+        const l = el("label", { className: "checkbox-row compact" });
+        const cb = el("input", {
+          type: "checkbox",
+          checked: Boolean(ov.hardware_controls ? ov.hardware_controls[field] : (prof.hardware_controls && prof.hardware_controls[field])),
+          disabled: !ov.hardware_controls,
+        });
+        cb.onchange = () => {
+          if (ov.hardware_controls) {
+            ov.hardware_controls[field] = cb.checked;
+            syncRawPolicyTextarea();
+          }
+        };
+        l.appendChild(cb);
+        l.appendChild(el("span", null, lblText));
+        hwRow.appendChild(l);
+        return cb;
+      };
+      const hwCbs = [
+        mkHwCb("Disable Mic", "mic_curfew_disable"),
+        mkHwCb("Disable Cam", "webcam_curfew_disable"),
+        mkHwCb("Mic Alert", "mic_alert_after_curfew"),
+        mkHwCb("Night Mute", "night_audio_mute"),
+      ];
+      cbHwOv.onchange = () => {
+        if (cbHwOv.checked) {
+          const base = prof.hardware_controls || {};
+          ov.hardware_controls = {
+            mic_curfew_disable: Boolean(base.mic_curfew_disable),
+            webcam_curfew_disable: Boolean(base.webcam_curfew_disable),
+            mic_alert_after_curfew: Boolean(base.mic_alert_after_curfew),
+            night_audio_mute: Boolean(base.night_audio_mute),
+          };
+          hwCbs.forEach((c) => { c.disabled = false; });
+        } else {
+          delete ov.hardware_controls;
+          hwCbs.forEach((c) => { c.disabled = true; });
+        }
+        syncRawPolicyTextarea();
+      };
+      card.appendChild(hwRow);
+
+      container.appendChild(card);
+    });
+  }
+
+  function renderGlobalDefaults() {
+    if (!state.policy || !state.policy.defaults) return;
+    const d = state.policy.defaults;
+    if ($("gd-unassigned-mode")) $("gd-unassigned-mode").value = d.unassigned_standard_account_mode || "notify_only";
+    if ($("gd-idle-secs")) $("gd-idle-secs").value = String(d.idle_threshold_secs || 180);
+    if ($("gd-dms-secs")) $("gd-dms-secs").value = String(d.dead_mans_switch_ack_secs || 60);
+    if ($("gd-warn-mins")) $("gd-warn-mins").value = (d.warning_thresholds_mins || [15, 5, 1]).join(", ");
+    if ($("gd-audio-active")) $("gd-audio-active").checked = Boolean(d.count_audio_playback_as_active);
+    if ($("gd-banner")) $("gd-banner").checked = Boolean(d.first_login_transparency_banner);
+
+    const sl = d.soft_landing || {};
+    if ($("gd-sl-curfew-warns")) $("gd-sl-curfew-warns").value = (sl.curfew_warning_thresholds_mins || [15, 5, 1]).join(", ");
+    if ($("gd-sl-grace")) $("gd-sl-grace").value = String(sl.graceful_close_secs != null ? sl.graceful_close_secs : 15);
+    if ($("gd-sl-lock")) $("gd-sl-lock").checked = sl.lock_session_on_budget_exhausted !== false;
+    if ($("gd-sl-snap-notify")) $("gd-sl-snap-notify").checked = sl.notify_on_parent_snapshot !== false;
+
+    const td = d.tamper_detection || {};
+    if ($("gd-td-gap-secs")) $("gd-td-gap-secs").value = String(td.heartbeat_gap_alert_secs || 900);
+    if ($("gd-td-allowed-vpn")) $("gd-td-allowed-vpn").value = (td.allowed_vpn_interfaces || []).join(", ");
+    if ($("gd-td-enabled")) $("gd-td-enabled").checked = td.enabled !== false;
+    if ($("gd-td-vpn")) $("gd-td-vpn").checked = td.detect_vpn_interfaces !== false;
+    if ($("gd-td-boot")) $("gd-td-boot").checked = td.detect_boot_and_sleep_gaps !== false;
+    if ($("gd-td-vm")) $("gd-td-vm").checked = td.detect_vm_and_wsl_processes !== false;
+    if ($("gd-td-block-vm")) $("gd-td-block-vm").checked = Boolean(td.block_unauthorized_vm_wsl);
+
+    const uia = d.uia_probe || {};
+    if ($("gd-uia-timeout")) $("gd-uia-timeout").value = String(uia.timeout_ms || 250);
+    if ($("gd-uia-poll")) $("gd-uia-poll").value = String(uia.poll_interval_secs || 10);
+    if ($("gd-uia-enabled")) $("gd-uia-enabled").checked = Boolean(uia.enabled);
+    if ($("gd-uia-skip-pw")) $("gd-uia-skip-pw").checked = uia.skip_password_fields !== false;
+    if ($("gd-uia-procs")) $("gd-uia-procs").value = (uia.allowlisted_processes || []).join("\n");
+    if ($("gd-browsers-blocked")) $("gd-browsers-blocked").value = (d.unapproved_browsers_blocked || []).join("\n");
+
+    const ib = d.install_blocker || {};
+    const gwl = ib.global_whitelist || {};
+    if ($("gd-ib-enabled")) $("gd-ib-enabled").checked = Boolean(ib.enabled);
+    if ($("gd-ib-removable")) $("gd-ib-removable").checked = ib.deny_removable_drive_execution !== false;
+    if ($("gd-ib-quarantine")) $("gd-ib-quarantine").checked = ib.watch_downloads_quarantine !== false;
+    if ($("gd-ib-deny-paths")) $("gd-ib-deny-paths").value = (ib.deny_path_globs || []).join("\n");
+    if ($("gd-ib-quarantine-exts")) $("gd-ib-quarantine-exts").value = (ib.quarantine_extensions || []).join(", ");
+    if ($("gd-ib-wl-paths")) $("gd-ib-wl-paths").value = (gwl.path_globs || []).join("\n");
+    if ($("gd-ib-wl-hashes")) $("gd-ib-wl-hashes").value = (gwl.sha256_hashes || []).join("\n");
+    if ($("gd-ib-wl-pubs")) $("gd-ib-wl-pubs").value = (gwl.authenticode_publishers || []).join("\n");
+
+    renderServiceBundlesEditor();
+  }
+
+  function renderServiceBundlesEditor() {
+    const container = $("gd-service-bundles-list");
+    if (!container || !state.policy) return;
+    container.textContent = "";
+    if (!state.policy.service_bundles) state.policy.service_bundles = {};
+    const names = Object.keys(state.policy.service_bundles).sort();
+    names.forEach((name) => {
+      const row = el("div", { className: "rule-row" });
+      const head = el("div", { className: "row-between" });
+      head.appendChild(el("strong", null, name));
+      const rmBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, "Delete Bundle");
+      rmBtn.onclick = () => {
+        delete state.policy.service_bundles[name];
+        (state.policy.profiles || []).forEach((p) => {
+          if (p.dns && p.dns.enabled_services) delete p.dns.enabled_services[name];
+          if (p.homework_mode && Array.isArray(p.homework_mode.allowed_service_bundles)) {
+            p.homework_mode.allowed_service_bundles = p.homework_mode.allowed_service_bundles.filter((b) => b !== name);
+          }
+          if (p.machine_overrides) {
+            Object.values(p.machine_overrides).forEach((ov) => {
+              if (ov.dns_service_overrides) delete ov.dns_service_overrides[name];
+            });
+          }
+        });
+        renderServiceBundlesEditor();
+        renderVisualPolicyForSelectedProfile();
+        syncRawPolicyTextarea();
+      };
+      head.appendChild(rmBtn);
+      row.appendChild(head);
+      const ta = el("textarea", { className: "code-editor small", spellcheck: "false", placeholder: "youtube.com\nyoutu.be" });
+      ta.value = (state.policy.service_bundles[name] || []).join("\n");
+      ta.oninput = () => {
+        state.policy.service_bundles[name] = splitLinesList(ta.value);
+        syncRawPolicyTextarea();
+      };
+      row.appendChild(ta);
+      container.appendChild(row);
+    });
+  }
+
+  function applyGlobalDefaultsInputs() {
+    if (!state.policy || !state.policy.defaults) return;
+    const d = state.policy.defaults;
+    d.unassigned_standard_account_mode = $("gd-unassigned-mode").value;
+    d.idle_threshold_secs = Math.max(10, Number($("gd-idle-secs").value) || 180);
+    d.dead_mans_switch_ack_secs = Math.max(5, Number($("gd-dms-secs").value) || 60);
+    d.warning_thresholds_mins = parseNumberCsv($("gd-warn-mins").value, [15, 5, 1]);
+    d.count_audio_playback_as_active = $("gd-audio-active").checked;
+    d.first_login_transparency_banner = $("gd-banner").checked;
+    d.exempt_admin_accounts = true;
+
+    d.soft_landing = {
+      lock_session_on_budget_exhausted: $("gd-sl-lock").checked,
+      curfew_warning_thresholds_mins: parseNumberCsv($("gd-sl-curfew-warns").value, [15, 5, 1]),
+      graceful_close_secs: Math.max(0, Number($("gd-sl-grace").value) || 0),
+      notify_on_parent_snapshot: $("gd-sl-snap-notify").checked,
+    };
+
+    d.tamper_detection = {
+      enabled: $("gd-td-enabled").checked,
+      detect_vpn_interfaces: $("gd-td-vpn").checked,
+      allowed_vpn_interfaces: splitLinesList($("gd-td-allowed-vpn").value),
+      detect_boot_and_sleep_gaps: $("gd-td-boot").checked,
+      heartbeat_gap_alert_secs: Math.max(60, Number($("gd-td-gap-secs").value) || 900),
+      detect_vm_and_wsl_processes: $("gd-td-vm").checked,
+      block_unauthorized_vm_wsl: $("gd-td-block-vm").checked,
+    };
+
+    d.uia_probe = {
+      enabled: $("gd-uia-enabled").checked,
+      timeout_ms: Math.max(50, Number($("gd-uia-timeout").value) || 250),
+      poll_interval_secs: Math.max(1, Number($("gd-uia-poll").value) || 10),
+      skip_password_fields: $("gd-uia-skip-pw").checked,
+      allowlisted_processes: splitLinesOnly($("gd-uia-procs").value),
+    };
+
+    d.unapproved_browsers_blocked = splitLinesOnly($("gd-browsers-blocked").value);
+
+    d.install_blocker = {
+      enabled: $("gd-ib-enabled").checked,
+      deny_path_globs: splitLinesOnly($("gd-ib-deny-paths").value),
+      deny_removable_drive_execution: $("gd-ib-removable").checked,
+      watch_downloads_quarantine: $("gd-ib-quarantine").checked,
+      quarantine_extensions: splitLinesList($("gd-ib-quarantine-exts").value),
+      global_whitelist: {
+        path_globs: splitLinesOnly($("gd-ib-wl-paths").value),
+        sha256_hashes: splitLinesList($("gd-ib-wl-hashes").value),
+        authenticode_publishers: splitLinesOnly($("gd-ib-wl-pubs").value),
+      },
+    };
+    syncRawPolicyTextarea();
   }
 
   function renderHolidayRows(prof) {
@@ -1223,6 +1929,13 @@
   function applyVisualInputsToProfile() {
     const prof = currentEditedProfile();
     if (!prof) return;
+    if ($("vp-display-name") && $("vp-display-name").value.trim()) {
+      prof.display_name = $("vp-display-name").value.trim();
+    }
+    if ($("vp-auto-match-usernames")) {
+      prof.auto_match_usernames = splitLinesList($("vp-auto-match-usernames").value);
+    }
+
     prof.budgets.weekday_minutes = Math.max(0, Number($("vp-weekday-mins").value) || 0);
     prof.budgets.weekend_minutes = Math.max(0, Number($("vp-weekend-mins").value) || 0);
     prof.budgets.time_bank.enabled = $("vp-bank-enabled").checked;
@@ -1236,7 +1949,15 @@
 
     prof.trust_mode = $("vp-trust-mode").checked;
     prof.holiday_override_active = $("vp-holiday-active").checked;
+    if (!prof.homework_mode) prof.homework_mode = { enabled_manual: false, schedules: [], allowed_apps: [], allowed_service_bundles: [], allowed_domains: [] };
     prof.homework_mode.enabled_manual = $("vp-homework-manual").checked;
+    if ($("vp-hw-allowed-apps")) prof.homework_mode.allowed_apps = splitLinesOnly($("vp-hw-allowed-apps").value);
+    if ($("vp-hw-allowed-domains")) prof.homework_mode.allowed_domains = splitLinesList($("vp-hw-allowed-domains").value);
+
+    if (!prof.install_whitelist) prof.install_whitelist = { path_globs: [], sha256_hashes: [], authenticode_publishers: [] };
+    if ($("vp-wl-paths")) prof.install_whitelist.path_globs = splitLinesOnly($("vp-wl-paths").value);
+    if ($("vp-wl-hashes")) prof.install_whitelist.sha256_hashes = splitLinesList($("vp-wl-hashes").value);
+    if ($("vp-wl-publishers")) prof.install_whitelist.authenticode_publishers = splitLinesOnly($("vp-wl-publishers").value);
 
     prof.hardware_controls.mic_curfew_disable = $("vp-hw-mic").checked;
     prof.hardware_controls.webcam_curfew_disable = $("vp-hw-cam").checked;
@@ -1244,14 +1965,8 @@
     prof.hardware_controls.night_audio_mute = $("vp-hw-mute").checked;
 
     prof.dns.safe_search_enforced = $("vp-dns-safesearch").checked;
-    prof.dns.custom_allow = $("vp-dns-allow")
-      .value.split(/[\n,]/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    prof.dns.custom_block = $("vp-dns-block")
-      .value.split(/[\n,]/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+    prof.dns.custom_allow = splitLinesList($("vp-dns-allow").value);
+    prof.dns.custom_block = splitLinesList($("vp-dns-block").value);
 
     syncRawPolicyTextarea();
   }
@@ -1782,8 +2497,77 @@
       }
 
       if (!isFleet) {
-        // Nested discovered accounts for this PC
+        // Live sessions & Per-Client Command Bar
+        const liveSessions = ((state.machinesData.live_kid_statuses || {})[machineId]) || [];
+        if (liveSessions.length > 0) {
+          const sessRow = el("div", { className: "inline-cluster" });
+          liveSessions.forEach((s) => {
+            const parts = [s.profile_id + ": " + s.remaining_minutes + "m left"];
+            if (s.active_app) parts.push(s.active_app);
+            if (s.is_locked) parts.push("LOCKED");
+            if (s.homework_mode_active) parts.push("HW");
+            if (s.mic_active) parts.push("MIC");
+            sessRow.appendChild(el("span", { className: "badge info" }, parts.join(" · ")));
+          });
+          card.appendChild(sessRow);
+        }
+
+        const allProfiles = (state.policy && state.policy.profiles) || (state.overview && state.overview.profiles) || [];
         const pcAccounts = state.accounts.filter((a) => a.machine_id === machineId);
+        if (allProfiles.length > 0) {
+          const ctrlBar = el("div", { className: "client-controls-bar" });
+          const targetSel = el("select", { "aria-label": "Target profile for per-client command" });
+          allProfiles.forEach((p) => {
+            targetSel.appendChild(el("option", { value: p.profile_id }, p.display_name));
+          });
+          const defaultPid =
+            (liveSessions[0] && liveSessions[0].profile_id) ||
+            (pcAccounts.find((a) => a.bound_profile_id) && pcAccounts.find((a) => a.bound_profile_id).bound_profile_id) ||
+            allProfiles[0].profile_id;
+          if (allProfiles.some((p) => p.profile_id === defaultPid)) targetSel.value = defaultPid;
+
+          const getTargetProf = () => allProfiles.find((p) => p.profile_id === targetSel.value) || allProfiles[0];
+          ctrlBar.appendChild(el("span", { className: "muted" }, "PC Controls:"));
+          ctrlBar.appendChild(targetSel);
+
+          const btnLock = el("button", { type: "button", className: "btn btn-danger btn-sm" }, "Lock PC");
+          btnLock.onclick = () => runKidAction(targetSel.value, { action: "lock", machine_id: machineId, reason: "Parent per-PC lock" });
+          ctrlBar.appendChild(btnLock);
+
+          const btnBonus = el("button", { type: "button", className: "btn btn-success btn-sm" }, "+30m");
+          btnBonus.onclick = () => runKidAction(targetSel.value, { action: "grant_bonus", minutes: 30, machine_id: machineId });
+          ctrlBar.appendChild(btnBonus);
+
+          const btnHwOn = el("button", { type: "button", className: "btn btn-warn btn-sm" }, "Homework ON");
+          btnHwOn.onclick = () => runKidAction(targetSel.value, { action: "toggle_homework", enabled: true, machine_id: machineId });
+          ctrlBar.appendChild(btnHwOn);
+
+          const btnHwOff = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, "HW OFF");
+          btnHwOff.onclick = () => runKidAction(targetSel.value, { action: "toggle_homework", enabled: false, machine_id: machineId });
+          ctrlBar.appendChild(btnHwOff);
+
+          const btnSnap = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, "Snapshot");
+          btnSnap.onclick = () => runKidAction(targetSel.value, { action: "request_snapshot", machine_id: machineId, reason: "Parent per-PC safety check" });
+          ctrlBar.appendChild(btnSnap);
+
+          const btnInst = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, "Install Mode");
+          btnInst.onclick = () => {
+            const tp = getTargetProf();
+            openInstallModal(tp.profile_id, tp.display_name, machineId);
+          };
+          ctrlBar.appendChild(btnInst);
+
+          const btnOv = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, "Device Override");
+          btnOv.onclick = () => {
+            state.selectedProfileId = targetSel.value;
+            state.pendingOverrideMachine = machineId;
+            switchTab("policy");
+          };
+          ctrlBar.appendChild(btnOv);
+          card.appendChild(ctrlBar);
+        }
+
+        // Nested discovered accounts for this PC
         if (pcAccounts.length === 0) {
           card.appendChild(el("div", { className: "muted" }, "No local accounts reported by this agent yet."));
         } else {
@@ -2194,6 +2978,72 @@
       state.selectedProfileId = ev.target.value;
       renderVisualPolicyForSelectedProfile();
     });
+    if ($("btn-open-new-profile")) {
+      $("btn-open-new-profile").addEventListener("click", openNewProfileModal);
+    }
+    if ($("btn-close-new-profile")) {
+      $("btn-close-new-profile").addEventListener("click", () => {
+        $("new-profile-modal").classList.add("hidden");
+      });
+    }
+    if ($("np-source")) {
+      $("np-source").addEventListener("change", syncNewProfileSourceVisibility);
+    }
+    if ($("np-display-name")) {
+      $("np-display-name").addEventListener("input", () => {
+        const idInp = $("np-profile-id");
+        if (idInp && !idInp.dataset.edited) {
+          idInp.value = slugifyProfileId($("np-display-name").value);
+        }
+      });
+    }
+    if ($("np-profile-id")) {
+      $("np-profile-id").addEventListener("input", () => {
+        $("np-profile-id").dataset.edited = "1";
+      });
+    }
+    if ($("new-profile-form")) {
+      $("new-profile-form").addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        try {
+          const src = $("np-source").value;
+          const payload = {
+            profile_id: $("np-profile-id").value.trim(),
+            display_name: $("np-display-name").value.trim(),
+            auto_match_usernames: splitLinesList($("np-usernames").value),
+            preset_id: src === "preset" ? $("np-preset-select").value : null,
+            clone_from_profile_id: src === "clone" ? $("np-clone-select").value : null,
+          };
+          const res = await apiFetch("/api/v1/profiles", {
+            method: "POST",
+            body: JSON.stringify(payload),
+          });
+          $("new-profile-modal").classList.add("hidden");
+          state.selectedProfileId = payload.profile_id;
+          showToast("Created profile '" + payload.display_name + "' (" + res.revision_id + ")");
+          await Promise.all([loadPolicyAndRules(), loadOverview(), loadAudit()]);
+        } catch (err) {
+          reportErr(err);
+        }
+      });
+    }
+    if ($("btn-delete-profile")) {
+      $("btn-delete-profile").addEventListener("click", async () => {
+        const prof = currentEditedProfile();
+        if (!prof) return;
+        try {
+          const res = await apiFetch("/api/v1/profiles/" + encodeURIComponent(prof.profile_id), {
+            method: "DELETE",
+          });
+          showToast("Deleted profile '" + prof.profile_id + "' (unbound " + res.unbound_accounts + " account(s))");
+          state.selectedProfileId = null;
+          await Promise.all([loadPolicyAndRules(), loadAccounts(), loadOverview(), loadAudit()]);
+        } catch (err) {
+          reportErr(err);
+        }
+      });
+    }
+
     if ($("btn-apply-preset")) {
       $("btn-apply-preset").addEventListener("click", applySelectedAgePreset);
     }
@@ -2202,9 +3052,12 @@
     }
 
     [
+      "vp-display-name", "vp-auto-match-usernames",
       "vp-weekday-mins", "vp-weekend-mins", "vp-bank-enabled", "vp-bank-pct", "vp-bank-max",
       "vp-curfew-wd-start", "vp-curfew-wd-end", "vp-curfew-we-start", "vp-curfew-we-end",
       "vp-trust-mode", "vp-holiday-active", "vp-homework-manual",
+      "vp-hw-allowed-apps", "vp-hw-allowed-domains",
+      "vp-wl-paths", "vp-wl-hashes", "vp-wl-publishers",
       "vp-hw-mic", "vp-hw-cam", "vp-hw-mic-alert", "vp-hw-mute",
       "vp-dns-safesearch", "vp-dns-allow", "vp-dns-block",
     ].forEach((id) => {
@@ -2223,6 +3076,18 @@
       syncRawPolicyTextarea();
     });
 
+    if ($("btn-add-recurrence")) {
+      $("btn-add-recurrence").addEventListener("click", () => {
+        const prof = currentEditedProfile();
+        if (!prof) return;
+        if (!prof.curfews) prof.curfews = { weekday: { allow_start: "07:00", allow_end: "20:00" }, weekend: { allow_start: "07:30", allow_end: "21:30" }, recurrence_overrides: [] };
+        if (!Array.isArray(prof.curfews.recurrence_overrides)) prof.curfews.recurrence_overrides = [];
+        prof.curfews.recurrence_overrides.push({ label: "First Friday Movie Night", rule: "first_friday", allow_start: "07:00", allow_end: "22:00", bonus_minutes: 30 });
+        renderRecurrenceRows(prof);
+        syncRawPolicyTextarea();
+      });
+    }
+
     $("btn-add-hw-sched").addEventListener("click", () => {
       const prof = currentEditedProfile();
       if (!prof) return;
@@ -2233,9 +3098,106 @@
       syncRawPolicyTextarea();
     });
 
+    if ($("btn-add-app-allowed")) {
+      $("btn-add-app-allowed").addEventListener("click", () => {
+        const prof = currentEditedProfile();
+        if (!prof) return;
+        if (!prof.app_rules) prof.app_rules = { always_allowed: [], budgeted: [], blocked: [] };
+        prof.app_rules.always_allowed.push({ name: "App Name", path_glob: "*\\app.exe" });
+        renderAppRuleRows(prof);
+        syncRawPolicyTextarea();
+      });
+    }
+    if ($("btn-add-app-budgeted")) {
+      $("btn-add-app-budgeted").addEventListener("click", () => {
+        const prof = currentEditedProfile();
+        if (!prof) return;
+        if (!prof.app_rules) prof.app_rules = { always_allowed: [], budgeted: [], blocked: [] };
+        prof.app_rules.budgeted.push({ name: "Game", path_glob: "*\\game.exe", count_in_background: false, daily_cap_minutes: 60, allowed_window: null });
+        renderAppRuleRows(prof);
+        syncRawPolicyTextarea();
+      });
+    }
+    if ($("btn-add-app-blocked")) {
+      $("btn-add-app-blocked").addEventListener("click", () => {
+        const prof = currentEditedProfile();
+        if (!prof) return;
+        if (!prof.app_rules) prof.app_rules = { always_allowed: [], budgeted: [], blocked: [] };
+        prof.app_rules.blocked.push({ name: "Blocked App", path_glob: "*\\blocked.exe" });
+        renderAppRuleRows(prof);
+        syncRawPolicyTextarea();
+      });
+    }
+    if ($("btn-add-chore")) {
+      $("btn-add-chore").addEventListener("click", () => {
+        const prof = currentEditedProfile();
+        if (!prof) return;
+        if (!Array.isArray(prof.chores)) prof.chores = [];
+        prof.chores.push({ id: "chore_" + (prof.chores.length + 1), label: "New Chore", reward_minutes: 15, max_per_day: 1 });
+        renderChoreRows(prof);
+        syncRawPolicyTextarea();
+      });
+    }
+    if ($("btn-add-usb")) {
+      $("btn-add-usb").addEventListener("click", () => {
+        const prof = currentEditedProfile();
+        if (!prof) return;
+        if (!Array.isArray(prof.usb_whitelist)) prof.usb_whitelist = [];
+        prof.usb_whitelist.push({ label: "USB Drive", hardware_id: "", serial_number: null });
+        renderWhitelistAndUsb(prof);
+        syncRawPolicyTextarea();
+      });
+    }
+    if ($("btn-add-machine-override")) {
+      $("btn-add-machine-override").addEventListener("click", () => {
+        const prof = currentEditedProfile();
+        if (!prof) return;
+        const custom = ($("vp-override-machine-custom") && $("vp-override-machine-custom").value.trim()) || "";
+        const picked = ($("vp-override-machine-select") && $("vp-override-machine-select").value.trim()) || "";
+        const mid = custom || picked;
+        if (!mid) {
+          showToast("Select a machine or type a machine_id first");
+          return;
+        }
+        if (!prof.machine_overrides) prof.machine_overrides = {};
+        if (!prof.machine_overrides[mid]) prof.machine_overrides[mid] = {};
+        if ($("vp-override-machine-custom")) $("vp-override-machine-custom").value = "";
+        renderMachineOverrides(prof);
+        syncRawPolicyTextarea();
+      });
+    }
+    if ($("btn-add-service-bundle")) {
+      $("btn-add-service-bundle").addEventListener("click", () => {
+        if (!state.policy) return;
+        const name = slugifyProfileId($("gd-new-bundle-name").value);
+        if (!name) {
+          showToast("Enter a service bundle name (e.g. social_media)");
+          return;
+        }
+        if (!state.policy.service_bundles) state.policy.service_bundles = {};
+        if (!state.policy.service_bundles[name]) state.policy.service_bundles[name] = [];
+        $("gd-new-bundle-name").value = "";
+        renderServiceBundlesEditor();
+        renderVisualPolicyForSelectedProfile();
+        syncRawPolicyTextarea();
+      });
+    }
+    if ($("btn-save-global-defaults")) {
+      $("btn-save-global-defaults").addEventListener("click", async () => {
+        try {
+          applyVisualInputsToProfile();
+          applyGlobalDefaultsInputs();
+          await savePolicyObject(state.policy);
+        } catch (err) {
+          showToast("Global defaults save failed: " + err.message);
+        }
+      });
+    }
+
     $("btn-save-visual-policy").addEventListener("click", async () => {
       try {
         applyVisualInputsToProfile();
+        applyGlobalDefaultsInputs();
         await savePolicyObject(state.policy);
       } catch (err) {
         showToast("Policy validation failed: " + err.message);
