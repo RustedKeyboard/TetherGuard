@@ -6368,6 +6368,50 @@ async fn config_editor_api_reads_validates_saves_and_triggers_restart() {
     let token = setup["token"].as_str().expect("token").to_string();
     let auth_hdr = format!("Bearer {}", token);
 
+    // 0. Embedded UI serves cache-busted asset URLs and revalidation headers.
+    let index_resp = http
+        .get(format!("{}/", base))
+        .send()
+        .await
+        .expect("GET /");
+    assert_eq!(index_resp.status(), StatusCode::OK);
+    assert_eq!(
+        index_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache, must-revalidate")
+    );
+    let index_html = index_resp.text().await.expect("index html");
+    assert!(
+        index_html.contains("/assets/app.js?v="),
+        "index.html must cache-bust /assets/app.js"
+    );
+    assert!(
+        index_html.contains("/assets/styles.css?v="),
+        "index.html must cache-bust /assets/styles.css"
+    );
+    for asset_path in ["/assets/app.js", "/assets/styles.css"] {
+        let a_resp = http
+            .get(format!("{}{}", base, asset_path))
+            .send()
+            .await
+            .expect("GET embedded asset");
+        assert_eq!(a_resp.status(), StatusCode::OK);
+        assert_eq!(
+            a_resp
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache, must-revalidate")
+        );
+        assert!(
+            a_resp.headers().get("etag").is_some(),
+            "{} must include an ETag header",
+            asset_path
+        );
+    }
+
     // 1. GET /api/v1/server/config-files returns all 4 files with curated key_settings.
     let list_resp = http
         .get(format!("{}/api/v1/server/config-files", base))

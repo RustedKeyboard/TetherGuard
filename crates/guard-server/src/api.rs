@@ -24,7 +24,7 @@ use axum::body::Bytes;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, SET_COOKIE,
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, SET_COOKIE,
     X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -306,10 +306,17 @@ async fn serve_asset(AxumPath(path): AxumPath<String>) -> Response {
     serve_embedded_file(clean)
 }
 
+fn embedded_short_hash(path: &str) -> Option<String> {
+    let asset = EmbeddedUi::get(path)?;
+    let hash = asset.metadata.sha256_hash();
+    Some(hex::encode(&hash[..6]))
+}
+
 fn serve_embedded_file(path: &str) -> Response {
     let Some(asset) = EmbeddedUi::get(path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let hash_hex = hex::encode(&asset.metadata.sha256_hash()[..6]);
     let content_type = if path.ends_with(".html") {
         "text/html; charset=utf-8"
     } else if path.ends_with(".css") {
@@ -326,10 +333,38 @@ fn serve_embedded_file(path: &str) -> Response {
         "application/octet-stream"
     };
 
-    let mut resp = Response::new(axum::body::Body::from(asset.data.into_owned()));
+    let body_bytes = if path == "index.html" {
+        let mut html = String::from_utf8_lossy(&asset.data).into_owned();
+        if let Some(css_h) = embedded_short_hash("styles.css") {
+            html = html.replace(
+                "href=\"/assets/styles.css\"",
+                &format!("href=\"/assets/styles.css?v={}\"", css_h),
+            );
+        }
+        if let Some(js_h) = embedded_short_hash("app.js") {
+            html = html.replace(
+                "src=\"/assets/app.js\"",
+                &format!("src=\"/assets/app.js?v={}\"", js_h),
+            );
+        }
+        html.into_bytes()
+    } else {
+        asset.data.into_owned()
+    };
+
+    let mut resp = Response::new(axum::body::Body::from(body_bytes));
     let headers = resp.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    if let Ok(etag_val) = HeaderValue::from_str(&format!("\"{}\"", hash_hex)) {
+        headers.insert(ETAG, etag_val);
+    }
+    if path.ends_with(".html") || path.ends_with(".js") || path.ends_with(".css") {
+        headers.insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static("no-cache, must-revalidate"),
+        );
+    }
     if path.ends_with(".html") {
         headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(UI_CSP));
     }
@@ -3288,7 +3323,7 @@ async fn put_server_config_file(
             if !req.validate_only {
                 let path = state.active_config_path();
                 write_config_toml_atomic(&path, &req.content)?;
-                message = format!("Saved config.toml to {}", path.display());
+                message = format!("Saved config.toml to {}.", path.display());
             } else {
                 message = "config.toml is valid.".to_string();
             }

@@ -4134,7 +4134,16 @@
 
   async function loadConfigEditorTab(forceReload) {
     if (forceReload || state.configFiles.length === 0) {
-      const data = await apiFetch("/api/v1/server/config-files");
+      let data;
+      try {
+        data = await apiFetch("/api/v1/server/config-files");
+      } catch (err) {
+        showCfgValidation(
+          "Failed to load config files: " + (err && err.message ? err.message : String(err)),
+          true
+        );
+        throw err;
+      }
       state.configFiles = data.files || [];
       state.configFiles.forEach((f) => {
         state.configSavedSnapshots[f.id] = f.content || "";
