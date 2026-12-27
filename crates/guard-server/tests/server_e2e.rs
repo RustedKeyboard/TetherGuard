@@ -6677,3 +6677,252 @@ async fn config_editor_api_reads_validates_saves_and_triggers_restart() {
     server.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn proxy_detection_and_remote_lockdown_e2e() {
+    use guard_agent::{
+        load_tunnel_client_config, run_tunnel_loop_with_runner, AgentConfig, AgentStore,
+        DnsRuntimeState, EnforcementEngine, MockHostPlatform, MockLockdownRunner,
+    };
+    use guard_policy::{
+        DiscoveredAccount, LockdownAction, SelfProtectionScope, ADMIN_GROUP_SID,
+    };
+    use std::sync::{Arc, RwLock};
+    use tokio::sync::Mutex;
+    use tokio_util::sync::CancellationToken;
+
+    let srv_dir = temp_test_dir("lockdown-e2e-srv");
+    let agt_dir = temp_test_dir("lockdown-e2e-agt");
+    let cfg = test_server_config(&srv_dir);
+    let server = start_server(cfg, srv_dir.clone())
+        .await
+        .expect("start server");
+    let base = format!("http://{}", server.http_addr);
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("http client");
+
+    // 1. Setup parent admin account.
+    let setup: Value = http
+        .post(format!("{}/api/v1/auth/setup", base))
+        .json(&json!({
+            "id": "parent_admin",
+            "display_name": "Admin Parent",
+            "password": "StrongPassword!1",
+            "enable_mfa": false
+        }))
+        .send()
+        .await
+        .expect("setup")
+        .json()
+        .await
+        .expect("setup json");
+    let token = setup["token"].as_str().expect("token").to_string();
+    let auth_hdr = format!("Bearer {}", token);
+
+    // 2. Verify reverse-proxy detection on GET /api/v1/machines.
+    let m_direct: Value = http
+        .get(format!("{}/api/v1/machines", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(m_direct["behind_reverse_proxy"], false);
+    assert!(m_direct["reverse_proxy_provider"].is_null());
+
+    let m_cf: Value = http
+        .get(format!("{}/api/v1/machines", base))
+        .header("Authorization", &auth_hdr)
+        .header("CF-Ray", "1234567890abcdef-ORD")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(m_cf["behind_reverse_proxy"], true);
+    assert_eq!(m_cf["reverse_proxy_provider"], "Cloudflare");
+
+    let m_xf: Value = http
+        .get(format!("{}/api/v1/machines", base))
+        .header("Authorization", &auth_hdr)
+        .header("X-Forwarded-For", "203.0.113.5")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(m_xf["behind_reverse_proxy"], true);
+    assert_eq!(m_xf["reverse_proxy_provider"], "Reverse Proxy");
+
+    // 3. Offline machine lockdown request returns 409 Conflict.
+    let offline_resp = http
+        .post(format!("{}/api/v1/machines/KIDS-OFFLINE/lockdown", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "action": "verify" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(offline_resp.status(), StatusCode::CONFLICT);
+
+    // 4. Enroll and connect a mock agent with one bound kid account and one admin account.
+    let enroll: Value = http
+        .post(format!("{}/api/v1/machines/enroll", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "device_name": "KIDS-LD-PC",
+            "label": "Lockdown E2E",
+            "server_addr": server.tunnel_addr.to_string(),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let profile_path = agt_dir.join("agent.tethercfg");
+    std::fs::create_dir_all(&agt_dir).unwrap();
+    std::fs::write(&profile_path, enroll["profile_json"].as_str().unwrap()).unwrap();
+
+    // Update server policy so "maya" auto-matches kid_younger.
+    let (mut policy, _rev) = server.state.current_policy().unwrap();
+    let target_pid = policy.profiles[0].profile_id.clone();
+    policy.profiles[0].auto_match_usernames.push("maya".to_string());
+    let policy_json = serde_json::to_string(&policy).unwrap();
+    let _ = server.state.store.save_policy(&policy, "rev-ld-1", 1_766_500_000);
+
+    let mut acfg = AgentConfig::default();
+    acfg.machine_id = "KIDS-LD-PC".to_string();
+    acfg.data_dir = agt_dir.clone();
+    acfg.tunnel.profile_path = Some(profile_path);
+    acfg.dns_proxy.enabled = false;
+
+    let agt_mk = tether_core::MasterKey::load_or_create(&agt_dir).unwrap();
+    let agt_store = AgentStore::open(&acfg.sqlite_path(), agt_mk).unwrap();
+    let platform = Arc::new(MockHostPlatform::new());
+    {
+        let mut st = platform.state.lock().unwrap();
+        st.local_accounts = vec![
+            DiscoveredAccount {
+                sid: "S-1-5-21-1-2-3-500".to_string(),
+                username: "DadAdmin".to_string(),
+                machine_id: "KIDS-LD-PC".to_string(),
+                is_admin: true,
+                group_sids: vec![ADMIN_GROUP_SID.to_string()],
+            },
+            DiscoveredAccount {
+                sid: "S-1-5-21-1-2-3-1009".to_string(),
+                username: "Maya".to_string(),
+                machine_id: "KIDS-LD-PC".to_string(),
+                is_admin: false,
+                group_sids: vec!["S-1-5-32-545".to_string()],
+            },
+        ];
+    }
+    let init_policy = guard_policy::PolicyDocument::from_json_str(&policy_json).unwrap();
+    let dns_state = Arc::new(RwLock::new(
+        DnsRuntimeState::new(
+            init_policy.clone(),
+            None,
+            SelfProtectionScope::default(),
+            acfg.dns_proxy.sinkhole_mode,
+        )
+        .unwrap(),
+    ));
+    let engine = Arc::new(Mutex::new(
+        EnforcementEngine::new(acfg.clone(), agt_store, platform, init_policy, None, dns_state)
+            .unwrap(),
+    ));
+    let tunnel_cfg = load_tunnel_client_config(&acfg).unwrap().expect("tunnel cfg");
+    let shutdown = CancellationToken::new();
+    let mock_runner = Arc::new(MockLockdownRunner::new(
+        true,
+        Some(true),
+        "All 9 mock lockdown checks passed",
+        "[PASS] Firewall\n[PASS] Browser DoH",
+    ));
+    let agt_task = tokio::spawn(run_tunnel_loop_with_runner(
+        tunnel_cfg,
+        Arc::clone(&engine),
+        Duration::from_secs(60),
+        shutdown.clone(),
+        mock_runner,
+    ));
+
+    // Wait for agent to connect and auto-bind Maya (never DadAdmin).
+    let mut bound_ok = false;
+    for _ in 0..40 {
+        let online = server.state.agents.online_machine_ids().await;
+        let accts = server
+            .state
+            .store
+            .list_discovered_accounts(Some("KIDS-LD-PC"), false)
+            .unwrap_or_default();
+        if online.iter().any(|m| m == "KIDS-LD-PC")
+            && accts
+                .iter()
+                .any(|a| a.username == "Maya" && a.bound_profile_id.as_deref() == Some(target_pid.as_str()))
+        {
+            bound_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(bound_ok, "expected agent online and Maya auto-bound");
+
+    // 5. Trigger remote lockdown Verify from Parent API.
+    let ld_resp = http
+        .post(format!("{}/api/v1/machines/KIDS-LD-PC/lockdown", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "action": "verify" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ld_resp.status(), StatusCode::ACCEPTED);
+    let ld_json: Value = ld_resp.json().await.unwrap();
+    assert_eq!(ld_json["ok"], true);
+    let kids = ld_json["kid_accounts"].as_array().unwrap();
+    assert_eq!(kids.len(), 1);
+    assert_eq!(kids[0], "Maya");
+
+    // 6. Wait for agent LockdownResult to be persisted and exposed in GET /api/v1/machines.
+    let mut got_status = false;
+    for _ in 0..40 {
+        let m: Value = http
+            .get(format!("{}/api/v1/machines", base))
+            .header("Authorization", &auth_hdr)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(st) = m["lockdown_statuses"]["KIDS-LD-PC"].as_object() {
+            assert_eq!(st["ok"], true);
+            assert_eq!(st["compliant"], true);
+            assert_eq!(st["action"], serde_json::to_value(LockdownAction::Verify).unwrap());
+            assert_eq!(st["summary"], "All 9 mock lockdown checks passed");
+            assert_eq!(st["kid_accounts"], json!(["Maya"]));
+            got_status = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(got_status, "expected persisted lockdown_statuses entry for KIDS-LD-PC");
+
+    // Verify audit log recorded both dispatch and result.
+    let audit = server.state.store.list_audit(20).unwrap();
+    assert!(audit.iter().any(|e| e.action == "lockdown.verify"));
+    assert!(audit.iter().any(|e| e.action == "lockdown.verify_result"));
+
+    shutdown.cancel();
+    let _ = agt_task.await;
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&srv_dir);
+    let _ = std::fs::remove_dir_all(&agt_dir);
+}

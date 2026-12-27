@@ -9,6 +9,7 @@ DRY_RUN=0
 REVERT=0
 VERIFY=0
 BLOCK_ALL_DOWNLOADS=0
+SKIP_SERVICE=0
 ALLOWED_EXTENSIONS=""
 UPSTREAM_DNS_IPS="94.140.14.15,94.140.15.16,1.1.1.3,1.0.0.3"
 PROFILE_PATH="/Library/Application Support/TetherGuard/TetherGuard-BrowserLockdown.mobileconfig"
@@ -16,7 +17,7 @@ AGENT_USER="_tetherguard"
 
 usage() {
     cat <<EOF
-Usage: $0 [--dry-run] [--revert] [--verify] [--block-all-downloads] [--allowed-extensions id1,id2] [--upstream-dns-ips ip1,ip2] [--profile-output path]
+Usage: $0 [--dry-run] [--revert] [--verify] [--skip-service] [--block-all-downloads] [--allowed-extensions id1,id2] [--upstream-dns-ips ip1,ip2] [--profile-output path]
 EOF
     exit 1
 }
@@ -33,6 +34,10 @@ while [ $# -gt 0 ]; do
             ;;
         --verify)
             VERIFY=1
+            shift
+            ;;
+        --skip-service)
+            SKIP_SERVICE=1
             shift
             ;;
         --block-all-downloads)
@@ -281,7 +286,11 @@ EOF
 
 if [ "$VERIFY" -eq 1 ]; then
     failures=0
-    for f in /etc/pf.anchors/com.tetherguard /Library/LaunchDaemons/com.tetherguard.agent.plist "$PROFILE_PATH"; do
+    check_files=(/etc/pf.anchors/com.tetherguard "$PROFILE_PATH")
+    if [ "$SKIP_SERVICE" -eq 0 ]; then
+        check_files+=(/Library/LaunchDaemons/com.tetherguard.agent.plist)
+    fi
+    for f in "${check_files[@]}"; do
         if [ -f "$f" ]; then
             echo "[PASS] $f"
         else
@@ -301,15 +310,19 @@ if [ "$REVERT" -eq 1 ]; then
     echo "Reverting macOS lockdown..."
     if [ "$DRY_RUN" -eq 1 ]; then
         echo "[DRY RUN] Would remove PF anchor /etc/pf.anchors/com.tetherguard and reload pfctl."
-        echo "[DRY RUN] Would remove /Library/LaunchDaemons/com.tetherguard.agent.plist."
+        if [ "$SKIP_SERVICE" -eq 0 ]; then
+            echo "[DRY RUN] Would remove /Library/LaunchDaemons/com.tetherguard.agent.plist."
+        fi
         echo "[DRY RUN] Would remove ${PROFILE_PATH}."
     else
         rm -f /etc/pf.anchors/com.tetherguard
         sed -i '' '/com.tetherguard/d' /etc/pf.conf || true
         pfctl -f /etc/pf.conf || true
 
-        launchctl bootout system /Library/LaunchDaemons/com.tetherguard.agent.plist 2>/dev/null || true
-        rm -f /Library/LaunchDaemons/com.tetherguard.agent.plist
+        if [ "$SKIP_SERVICE" -eq 0 ]; then
+            launchctl bootout system /Library/LaunchDaemons/com.tetherguard.agent.plist 2>/dev/null || true
+            rm -f /Library/LaunchDaemons/com.tetherguard.agent.plist
+        fi
         rm -f "$PROFILE_PATH"
 
         echo "Lockdown reverted. If you installed the .mobileconfig in System Settings > Profiles, remove it there."
@@ -323,7 +336,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
     echo "[DRY RUN] Would ensure service user ${AGENT_USER}."
     echo "[DRY RUN] Would write PF anchor /etc/pf.anchors/com.tetherguard (exempting lo0, [${UPSTREAM_DNS_IPS}], and user ${AGENT_USER})."
     echo "[DRY RUN] Would add anchor to /etc/pf.conf and reload pfctl."
-    echo "[DRY RUN] Would create /Library/LaunchDaemons/com.tetherguard.agent.plist."
+    if [ "$SKIP_SERVICE" -eq 0 ]; then
+        echo "[DRY RUN] Would create /Library/LaunchDaemons/com.tetherguard.agent.plist."
+    fi
     echo "[DRY RUN] Would generate Apple Configuration Profile at ${PROFILE_PATH}."
     build_mobileconfig_xml >/dev/null
     exit 0
@@ -370,7 +385,8 @@ pfctl -e || true
 pfctl -f /etc/pf.conf
 
 # LaunchDaemon
-cat <<EOF > /Library/LaunchDaemons/com.tetherguard.agent.plist
+if [ "$SKIP_SERVICE" -eq 0 ]; then
+    cat <<EOF > /Library/LaunchDaemons/com.tetherguard.agent.plist
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -392,7 +408,8 @@ cat <<EOF > /Library/LaunchDaemons/com.tetherguard.agent.plist
 </plist>
 EOF
 
-launchctl bootstrap system /Library/LaunchDaemons/com.tetherguard.agent.plist || true
+    launchctl bootstrap system /Library/LaunchDaemons/com.tetherguard.agent.plist || true
+fi
 
 # Generate Apple Configuration Profile (.mobileconfig) for Chrome, Edge, and Firefox
 mkdir -p "$(dirname "$PROFILE_PATH")"

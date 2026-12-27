@@ -259,6 +259,46 @@ pub struct OutboxEvent {
     pub payload_json: serde_json::Value,
 }
 
+/// Action requested by `guard-server` when running an agent's embedded OS lockdown script.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LockdownAction {
+    Verify,
+    Apply,
+    Revert,
+}
+
+impl LockdownAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LockdownAction::Verify => "verify",
+            LockdownAction::Apply => "apply",
+            LockdownAction::Revert => "revert",
+        }
+    }
+}
+
+/// Structured result reported by `guard-agent` after running its embedded OS lockdown script.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LockdownStatusReport {
+    pub machine_id: String,
+    pub request_id: String,
+    pub action: LockdownAction,
+    #[serde(default)]
+    pub os_family: OsFamily,
+    pub ok: bool,
+    #[serde(default)]
+    pub compliant: Option<bool>,
+    pub summary: String,
+    #[serde(default)]
+    pub output_excerpt: String,
+    #[serde(default)]
+    pub manual_steps_note: Option<String>,
+    #[serde(default)]
+    pub kid_accounts: Vec<String>,
+    pub executed_at_epoch: u64,
+}
+
 /// Typed control commands sent from `guard-server` to `guard-agent` over `tether_core::WireFrame`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -363,6 +403,19 @@ pub enum GuardServerCommand {
     Revoked {
         reason: String,
     },
+    /// Execute the agent's embedded OS lockdown script remotely (`Verify`, `Apply`, or `Revert`).
+    RunLockdown {
+        request_id: String,
+        action: LockdownAction,
+        #[serde(default)]
+        kid_accounts: Vec<String>,
+        #[serde(default)]
+        allow_lan_dns: bool,
+        #[serde(default)]
+        block_all_downloads: bool,
+        #[serde(default)]
+        allowed_extension_ids: Vec<String>,
+    },
 }
 
 /// Live per-kid session telemetry reported by `guard-agent` inside `GuardAgentEvent::Heartbeat`.
@@ -440,6 +493,10 @@ pub enum GuardAgentEvent {
         #[serde(default)]
         app_usage_deltas: BTreeMap<String, u64>,
         report_id: String,
+    },
+    /// Result of executing a remote `GuardServerCommand::RunLockdown` request.
+    LockdownResult {
+        report: LockdownStatusReport,
     },
 }
 

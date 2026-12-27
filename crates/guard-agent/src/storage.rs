@@ -23,6 +23,7 @@ const KEY_TOTP_LAST_STEP: &str = "offline_totp_last_step";
 const KEY_PARENT_PUBKEY: &str = "parent_signing_pubkey_hex";
 const KEY_ACTIVE_REVISION: &str = "active_revision_id";
 const KEY_LAST_TICK_STATE: &str = "last_tick_state_json";
+const KEY_CACHED_SERVER_IPS: &str = "cached_server_ips_json";
 
 /// A persisted rollback snapshot armed by the Dead-Man's Switch prior to applying a pushed update.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -306,6 +307,22 @@ impl AgentStore {
         match self.get_kv(KEY_TOTP_LAST_STEP)? {
             Some(raw) => Ok(raw.trim().parse::<u64>().ok()),
             None => Ok(None),
+        }
+    }
+
+    pub fn save_cached_server_ips(
+        &self,
+        map: &BTreeMap<String, Vec<String>>,
+        now_epoch: u64,
+    ) -> Result<(), AgentError> {
+        let json = serde_json::to_string(map)?;
+        self.put_kv(KEY_CACHED_SERVER_IPS, &json, now_epoch)
+    }
+
+    pub fn load_cached_server_ips(&self) -> Result<BTreeMap<String, Vec<String>>, AgentError> {
+        match self.get_kv(KEY_CACHED_SERVER_IPS)? {
+            Some(json) => Ok(serde_json::from_str(&json)?),
+            None => Ok(BTreeMap::new()),
         }
     }
 

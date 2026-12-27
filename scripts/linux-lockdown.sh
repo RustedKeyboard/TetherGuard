@@ -9,12 +9,13 @@ DRY_RUN=0
 REVERT=0
 VERIFY=0
 BLOCK_ALL_DOWNLOADS=0
+SKIP_SERVICE=0
 ALLOWED_EXTENSIONS=""
 UPSTREAM_DNS_IPS="94.140.14.15,94.140.15.16,1.1.1.3,1.0.0.3"
 
 usage() {
     cat <<EOF
-Usage: $0 [--dry-run] [--revert] [--verify] [--block-all-downloads] [--allowed-extensions id1,id2] [--upstream-dns-ips ip1,ip2]
+Usage: $0 [--dry-run] [--revert] [--verify] [--skip-service] [--block-all-downloads] [--allowed-extensions id1,id2] [--upstream-dns-ips ip1,ip2]
 EOF
     exit 1
 }
@@ -31,6 +32,10 @@ while [ $# -gt 0 ]; do
             ;;
         --verify)
             VERIFY=1
+            shift
+            ;;
+        --skip-service)
+            SKIP_SERVICE=1
             shift
             ;;
         --block-all-downloads)
@@ -305,11 +310,15 @@ if [ "$VERIFY" -eq 1 ]; then
 elif [ "$REVERT" -eq 1 ]; then
     revert_nftables
     revert_browser_policies
-    revert_systemd_service
+    if [ "$SKIP_SERVICE" -eq 0 ]; then
+        revert_systemd_service
+    fi
     echo "[*] Revert complete."
 else
     apply_nftables
     apply_browser_policies
-    apply_systemd_service
+    if [ "$SKIP_SERVICE" -eq 0 ]; then
+        apply_systemd_service
+    fi
     echo "[*] Lockdown complete."
 fi

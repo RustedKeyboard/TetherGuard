@@ -333,6 +333,10 @@
     } else if (ev.type === "machine_status_changed") {
       loadOverview().catch(() => {});
       loadAgentsTab().catch(() => {});
+    } else if (ev.type === "lockdown_status_updated") {
+      showToast((ev.machine_id || "Machine") + " lockdown (" + (ev.action || "run") + "): " + (ev.summary || "done"));
+      loadAgentsTab().catch(() => {});
+      loadAudit().catch(() => {});
     } else if (ev.type === "policy_updated") {
       loadOverview().catch(() => {});
       loadPolicyAndRules().catch(() => {});
@@ -2265,17 +2269,118 @@
     });
   }
 
+  function parseEndpointHost(rawAddr) {
+    const trimmed = String(rawAddr || "").trim();
+    if (!trimmed) return "";
+    if (trimmed.startsWith("[")) {
+      const end = trimmed.indexOf("]");
+      return end > 1 ? trimmed.slice(1, end).trim().toLowerCase() : "";
+    }
+    const idx = trimmed.lastIndexOf(":");
+    const host = idx > 0 ? trimmed.slice(0, idx) : trimmed;
+    return host.trim().replace(/\.$/, "").toLowerCase();
+  }
+
+  function classifyServerAddressHost(rawAddr) {
+    const host = parseEndpointHost(rawAddr);
+    if (!host) return null;
+    const isIpv4 = /^(\d{1,3}\.){3}\d{1,3}$/.test(host);
+    const isIpv6 = host.includes(":");
+    if (host === "localhost" || host === "0.0.0.0" || host === "::" || host === "::1" || host.startsWith("127.")) {
+      return { kind: "loopback", host };
+    }
+    if (isIpv4 || isIpv6) {
+      return { kind: "ip", host };
+    }
+    const localSuffixes = [".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain", ".invalid"];
+    if (!host.includes(".") || localSuffixes.some((sfx) => host.endsWith(sfx))) {
+      return { kind: "local_dns", host };
+    }
+    return { kind: "public_dns", host };
+  }
+
+  function renderAddressWarnings() {
+    const box = $("enroll-addr-warnings");
+    if (!box) return;
+    box.textContent = "";
+
+    const notices = [];
+    const md = state.machinesData || {};
+    const behindProxy = Boolean(md.behind_reverse_proxy);
+    const proxyProvider = md.reverse_proxy_provider || "Reverse Proxy";
+    const httpsMismatch = !md.tls_enabled && window.location.protocol === "https:";
+
+    if (behindProxy || httpsMismatch) {
+      const who = behindProxy ? proxyProvider : "an HTTPS reverse proxy";
+      notices.push({
+        level: "warn",
+        text:
+          who +
+          " detected: agents require a direct IP or DNS-only (grey-cloud / raw TCP passthrough) hostname, not an HTTPS proxy. " +
+          "Do not use a proxied :443 hostname as the agent address.",
+      });
+    }
+
+    const fields = [
+      { label: "Primary", val: $("enroll-addr") ? $("enroll-addr").value : "" },
+      { label: "Fallback", val: $("enroll-fallback-addr") ? $("enroll-fallback-addr").value : "" },
+    ];
+    let warnedPublicDns = false;
+    fields.forEach((f) => {
+      const cls = classifyServerAddressHost(f.val);
+      if (!cls) return;
+      if (cls.kind === "loopback") {
+        notices.push({
+          level: "warn",
+          text:
+            f.label +
+            " address uses '" +
+            cls.host +
+            "'. Remote kids' devices cannot connect to loopback or wildcard addresses — enter a reachable LAN/public IP or DNS name.",
+        });
+      } else if (cls.kind === "local_dns") {
+        notices.push({
+          level: "warn",
+          text:
+            f.label +
+            " address '" +
+            cls.host +
+            "' looks like a local-only DNS name. It cannot resolve via public DoH when the embedded DNS proxy is active — consider using your server's LAN IP as Primary or Fallback (agents also cache the last-known IP).",
+        });
+      } else if (cls.kind === "public_dns" && !warnedPublicDns) {
+        warnedPublicDns = true;
+        notices.push({
+          level: "info",
+          text:
+            "Using DNS name '" +
+            cls.host +
+            "': ensure it points directly to guard-server (DNS-only / raw TCP, not Cloudflare orange-cloud or an HTTPS reverse proxy). Agents auto-exempt this domain from local DNS filtering and cache its last-known IP.",
+        });
+      }
+    });
+
+    if (notices.length === 0) {
+      box.classList.add("hidden");
+      return;
+    }
+    notices.forEach((n) => {
+      box.appendChild(el("div", { className: "alert-banner " + n.level }, n.text));
+    });
+    box.classList.remove("hidden");
+  }
+
   function renderBuilderAddressHints() {
     const addrInput = $("enroll-addr");
     const addrHint = $("enroll-addr-hint");
     if (!addrInput || !addrHint || !state.machinesData) return;
 
+    const behindProxy = Boolean(state.machinesData.behind_reverse_proxy);
     const browserHost = window.location.hostname.includes(":")
       ? "[" + window.location.hostname + "]"
       : window.location.hostname;
     const browserPort = window.location.port || (window.location.protocol === "https:" ? "443" : "80");
     const singlePortAddr =
-      state.machinesData.tls_enabled && window.location.protocol === "https:" && browserHost
+      !behindProxy && state.machinesData.tls_enabled && window.location.protocol === "https:" && browserHost
         ? browserHost + ":" + browserPort
         : "";
     const dedicatedRaw =
@@ -2283,20 +2388,27 @@
         ? String(state.machinesData.tunnel_bind)
         : "";
     let dedicatedAddr = dedicatedRaw;
+    let dedicatedIsWildcard = false;
     if (dedicatedRaw) {
       const idx = dedicatedRaw.lastIndexOf(":");
       const portOnly = idx >= 0 ? dedicatedRaw.slice(idx + 1) : "";
-      if (
-        browserHost &&
-        portOnly &&
-        (dedicatedRaw.startsWith("0.0.0.0:") || dedicatedRaw.startsWith("[::]:"))
-      ) {
-        dedicatedAddr = browserHost + ":" + portOnly;
+      if (dedicatedRaw.startsWith("0.0.0.0:") || dedicatedRaw.startsWith("[::]:")) {
+        if (!behindProxy && browserHost && portOnly) {
+          dedicatedAddr = browserHost + ":" + portOnly;
+        } else {
+          dedicatedIsWildcard = true;
+        }
       }
     }
 
     if (!addrInput.value.trim()) {
-      addrInput.value = singlePortAddr || dedicatedAddr || state.machinesData.tunnel_bind || "";
+      if (singlePortAddr) {
+        addrInput.value = singlePortAddr;
+      } else if (dedicatedAddr && !dedicatedIsWildcard) {
+        addrInput.value = dedicatedAddr;
+      } else if (!behindProxy && state.machinesData.tunnel_bind && !dedicatedIsWildcard) {
+        addrInput.value = state.machinesData.tunnel_bind;
+      }
     }
 
     addrHint.textContent = "";
@@ -2304,7 +2416,7 @@
     if (singlePortAddr) {
       chips.push({ label: "Single-port: " + singlePortAddr, addr: singlePortAddr, title: "Single-port SNI on HTTPS port" });
     }
-    if (dedicatedAddr && dedicatedAddr !== singlePortAddr) {
+    if (dedicatedAddr && !dedicatedIsWildcard && dedicatedAddr !== singlePortAddr) {
       chips.push({ label: "Dedicated port: " + dedicatedAddr, addr: dedicatedAddr, title: "Dedicated mTLS agent port" });
     }
     if (chips.length > 0) {
@@ -2313,10 +2425,12 @@
         const btn = el("button", { type: "button", className: "addr-chip", title: c.title }, c.label);
         btn.onclick = () => {
           addrInput.value = c.addr;
+          renderAddressWarnings();
         };
         addrHint.appendChild(btn);
       });
     }
+    renderAddressWarnings();
   }
 
   function renderAgentsList() {
@@ -2578,6 +2692,83 @@
           ctrlBar.appendChild(btnOv);
           card.appendChild(ctrlBar);
         }
+
+        // OS Lockdown remote 1-click Verify / Apply / Revert bar
+        const ld = (state.machinesData.lockdown_statuses || {})[machineId] || null;
+        const isOnline = Boolean(live && live.online);
+        const ldBar = el("div", { className: "lockdown-bar" });
+        const ldRow = el("div", { className: "row-between" });
+        const ldLeft = el("div", { className: "inline-cluster" });
+        ldLeft.appendChild(el("strong", { style: "font-size:0.86rem;" }, "OS Lockdown"));
+        if (!ld) {
+          ldLeft.appendChild(el("span", { className: "badge" }, "Not Checked"));
+        } else if (!ld.ok) {
+          ldLeft.appendChild(el("span", { className: "badge sev-critical" }, "Failed"));
+        } else if (ld.action === "revert" && ld.compliant === false) {
+          ldLeft.appendChild(el("span", { className: "badge" }, "Reverted"));
+        } else if (ld.compliant === true) {
+          ldLeft.appendChild(el("span", { className: "badge ok" }, "Hardened"));
+        } else if (ld.compliant === false) {
+          ldLeft.appendChild(el("span", { className: "badge warn" }, "Needs Attention"));
+        } else {
+          ldLeft.appendChild(el("span", { className: "badge info" }, "Done"));
+        }
+        if (ld) {
+          ldLeft.appendChild(
+            el("span", { className: "muted", style: "font-size:0.82rem;" }, ld.summary + " · " + formatEpoch(ld.executed_at_epoch))
+          );
+        }
+        ldRow.appendChild(ldLeft);
+
+        if (state.parent && state.parent.role === "admin") {
+          const ldBtns = el("div", { className: "inline-cluster" });
+          const triggerLockdown = async (action, label) => {
+            if (action === "apply" && !window.confirm("Apply OS lockdown (firewall DNS blocks, browser DoH/SafeSearch policies, UAC/MSI hardening) on '" + machineId + "'?")) {
+              return;
+            }
+            if (action === "revert" && !window.confirm("Revert OS lockdown settings on '" + machineId + "'?")) {
+              return;
+            }
+            try {
+              await apiFetch("/api/v1/machines/" + encodeURIComponent(machineId) + "/lockdown", {
+                method: "POST",
+                body: JSON.stringify({ action }),
+              });
+              showToast("Sent lockdown " + label + " to " + machineId + "...");
+            } catch (err) {
+              reportErr(err);
+            }
+          };
+
+          const mkLdBtn = (cls, text, action, label) => {
+            const attrs = { type: "button", className: cls, disabled: !isOnline };
+            if (!isOnline) attrs.title = "Agent must be online to run remote lockdown";
+            const btn = el("button", attrs, text);
+            btn.onclick = () => triggerLockdown(action, label);
+            return btn;
+          };
+          ldBtns.appendChild(mkLdBtn("btn btn-secondary btn-sm", "Verify", "verify", "verify"));
+          ldBtns.appendChild(mkLdBtn("btn btn-warn btn-sm", "Apply Lockdown", "apply", "apply"));
+          ldBtns.appendChild(mkLdBtn("btn btn-ghost btn-sm", "Revert Lockdown", "revert", "revert"));
+          ldRow.appendChild(ldBtns);
+        }
+        ldBar.appendChild(ldRow);
+
+        if (ld && ld.manual_steps_note) {
+          ldBar.appendChild(el("div", { className: "alert-banner info", style: "font-size:0.8rem;" }, ld.manual_steps_note));
+        }
+        if (ld && ld.output_excerpt) {
+          const det = document.createElement("details");
+          const sum = document.createElement("summary");
+          sum.className = "muted";
+          sum.style.cursor = "pointer";
+          sum.style.fontSize = "0.8rem";
+          sum.textContent = "Show script output";
+          det.appendChild(sum);
+          det.appendChild(el("pre", { className: "lockdown-output" }, ld.output_excerpt));
+          ldBar.appendChild(det);
+        }
+        card.appendChild(ldBar);
 
         // Nested discovered accounts for this PC
         if (pcAccounts.length === 0) {
@@ -3359,6 +3550,12 @@
     // Fleet auto-hostname toggle & TTL warning
     const useHostCb = $("enroll-use-hostname");
     const ttlSel = $("enroll-ttl");
+    if ($("enroll-addr")) {
+      $("enroll-addr").addEventListener("input", renderAddressWarnings);
+    }
+    if ($("enroll-fallback-addr")) {
+      $("enroll-fallback-addr").addEventListener("input", renderAddressWarnings);
+    }
     const updateFleetWarn = () => {
       const warn = $("fleet-ttl-never-warn");
       if (!warn || !ttlSel) return;

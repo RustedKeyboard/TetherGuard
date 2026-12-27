@@ -804,6 +804,8 @@ function Invoke-ApplyFirewallRules {
         }
         if (Test-IsIpv4Address -Candidate $ServerHostValue) {
             $excludeForDns.Add($ServerHostValue.Trim())
+        } elseif (-not [string]::IsNullOrWhiteSpace($ServerHostValue)) {
+            Write-Warning "ServerHost '$($ServerHostValue.Trim())' is a DNS hostname rather than an IPv4 literal. The TetherGuard-Allow-Agent-Tunnel rule will allow guard-agent.exe outbound TCP on port $TunnelPort without a fixed IPv4 RemoteAddress. If this is a private/LAN-only hostname, pass -AllowLanDns or configure the server's LAN IP as a fallback address."
         }
 
         $blockedExternalDnsRanges = Get-ExcludedIpv4Ranges -ExcludeIpsOrCidrs $excludeForDns.ToArray() -IncludeLanExclusions:$LanDnsAllowed
@@ -1085,6 +1087,27 @@ if ($LoadFunctionsOnly) {
 }
 
 $effectiveMode = if ($Revert) { 'Revert' } else { $Mode }
+
+# Normalize comma-separated string arrays passed via `powershell.exe -File ... -KidAccounts "kid1,kid2"`
+function Split-CsvArray {
+    param([string[]]$Values)
+    $out = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $Values) { return ,$out.ToArray() }
+    foreach ($item in $Values) {
+        if ([string]::IsNullOrWhiteSpace($item)) { continue }
+        foreach ($part in ($item -split ',')) {
+            $trimmed = $part.Trim()
+            if (-not [string]::IsNullOrWhiteSpace($trimmed)) {
+                $out.Add($trimmed)
+            }
+        }
+    }
+    return ,$out.ToArray()
+}
+
+$KidAccounts = Split-CsvArray -Values $KidAccounts
+$UpstreamDnsIps = Split-CsvArray -Values $UpstreamDnsIps
+$AllowedExtensionIds = Split-CsvArray -Values $AllowedExtensionIds
 
 $resolvedAgentPath = if ([string]::IsNullOrWhiteSpace($AgentBinaryPath)) {
     Join-Path $BinDir 'guard-agent.exe'

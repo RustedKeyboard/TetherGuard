@@ -3,10 +3,10 @@ use clap::Parser;
 use guard_agent::{
     agent_persistence_status, current_local_datetime, detach_console_if_windows,
     ensure_auto_persistence_on_launch, install_agent_persistence, load_stamped_client_config,
-    run_stamped_tunnel_loop, uninstall_agent_persistence, AgentConfig, AgentError, AgentStore,
-    AutoPersistAction, DnsRuntimeState, EnforcementEngine, HelperSupervisor,
-    HickoryUpstreamResolver, HostPlatform, NativeHelperSpawner, NativeHostPlatform,
-    RunningDnsProxy, SupervisorEvent, UpstreamResolver,
+    run_stamped_tunnel_loop, uninstall_agent_persistence, warm_server_ip_cache, AgentConfig,
+    AgentError, AgentStore, AutoPersistAction, DnsRuntimeState, EnforcementEngine,
+    HelperSupervisor, HickoryUpstreamResolver, HostPlatform, NativeHelperSpawner,
+    NativeHostPlatform, RunningDnsProxy, SupervisorEvent, UpstreamResolver,
 };
 use guard_helper::{
     format_tray_tooltip, send_oneshot_request, HeadlessHelperUi, HelperConfig, HelperRuntime,
@@ -359,7 +359,7 @@ fn run_runtime(
 }
 
 async fn run_agent_async(
-    cfg: AgentConfig,
+    mut cfg: AgentConfig,
     seed_policy_path: Option<PathBuf>,
     seed_rules_path: Option<PathBuf>,
     scm_stop_flag: Option<Arc<AtomicBool>>,
@@ -370,10 +370,32 @@ async fn run_agent_async(
     std::fs::create_dir_all(&cfg.data_dir)?;
     set_private_dir_permissions(&cfg.data_dir);
 
+    // Load the signed server profile BEFORE constructing SelfProtectionScope and DnsRuntimeState
+    // so stamped DNS hostnames are unconditionally exempted from local DNS filtering.
+    let stamped_client_cfg = load_stamped_client_config(&cfg)?;
+    if let Some(ref stamped) = stamped_client_cfg {
+        cfg.register_stamped_server_addrs(
+            &stamped.server_addr,
+            stamped.fallback_server_addr.as_deref(),
+        );
+    }
+
     let master_key = MasterKey::load_or_create(&cfg.data_dir).map_err(AgentError::Crypto)?;
 
     let store = AgentStore::open(&cfg.sqlite_path(), master_key)?;
     let now_epoch = now_unix_epoch();
+
+    // Pre-resolve stamped DNS hostnames into the encrypted IP cache BEFORE the embedded DNS proxy
+    // switches host network adapters to 127.0.0.1:53.
+    if let Some(ref stamped) = stamped_client_cfg {
+        let mut endpoints = vec![stamped.server_addr.clone()];
+        if let Some(ref fb) = stamped.fallback_server_addr {
+            if !fb.trim().is_empty() && fb != &stamped.server_addr {
+                endpoints.push(fb.clone());
+            }
+        }
+        warm_server_ip_cache(&endpoints, &store, now_epoch).await;
+    }
 
     let policy = if let Some(path) = seed_policy_path {
         let raw = std::fs::read_to_string(path)?;
@@ -529,7 +551,7 @@ async fn run_agent_async(
     };
 
     // Start mTLS reverse tunnel if a signed server profile or stamped trailer is present.
-    let tunnel_task = match load_stamped_client_config(&cfg)? {
+    let tunnel_task = match stamped_client_cfg {
         Some(stamped) => {
             let t_engine = Arc::clone(&engine);
             let t_data_dir = cfg.data_dir.clone();

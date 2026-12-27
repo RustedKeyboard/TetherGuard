@@ -124,6 +124,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/machines/{key_id}/revoke",
             post(post_revoke_machine),
         )
+        .route(
+            "/api/v1/machines/{machine_id}/lockdown",
+            post(post_machine_lockdown),
+        )
         .route("/api/v1/alerts", get(get_alerts))
         .route("/api/v1/alerts/{id}/ack", post(post_ack_alert))
         .route("/api/v1/approvals", get(get_approvals))
@@ -1396,11 +1400,29 @@ async fn put_rules(
 // Machines & PKI Enrollment / Revocation
 // ---------------------------------------------------------------------------
 
+fn detect_reverse_proxy(headers: &HeaderMap) -> (bool, Option<&'static str>) {
+    if headers.contains_key("cf-ray") || headers.contains_key("cf-connecting-ip") {
+        return (true, Some("Cloudflare"));
+    }
+    const PROXY_HEADERS: &[&str] = &[
+        "x-forwarded-for",
+        "x-forwarded-proto",
+        "x-forwarded-host",
+        "forwarded",
+        "via",
+    ];
+    if PROXY_HEADERS.iter().any(|h| headers.contains_key(*h)) {
+        return (true, Some("Reverse Proxy"));
+    }
+    (false, None)
+}
+
 async fn get_machines(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ServerError> {
     let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
+    let (behind_reverse_proxy, reverse_proxy_provider) = detect_reverse_proxy(&headers);
     let machines = state.store.list_machines()?;
     let online_ids = state.agents.online_machine_ids().await;
     let online_key_ids = state.agents.online_key_ids().await;
@@ -1414,15 +1436,19 @@ async fn get_machines(
         (keys, groups)
     };
     let live_kid_statuses = state.live_kid_statuses.read().await.clone();
+    let lockdown_statuses = state.lockdown_statuses.read().await.clone();
     Ok(Json(json!({
         "machines": machines,
         "online_machine_ids": online_ids,
         "live_kid_statuses": live_kid_statuses,
+        "lockdown_statuses": lockdown_statuses,
         "keys": keys,
         "groups": groups,
         "signing_pubkey_hex": state.signing_key.public_key_hex(),
         "available_targets": available_targets(Some(&state.data_dir)),
         "tls_enabled": state.web_tls.is_some(),
+        "behind_reverse_proxy": behind_reverse_proxy,
+        "reverse_proxy_provider": reverse_proxy_provider,
         "http_bind": state.config.server.http_bind,
         "tunnel_bind": state.config.tunnel.bind_addr,
         "dedicated_tunnel_port": !crate::config::is_dedicated_tunnel_disabled(&state.config.tunnel.bind_addr),
@@ -1824,6 +1850,88 @@ async fn post_revoke_machine(
         "key_record": revoked_rec,
         "disconnected_machines": disconnected,
     })))
+}
+
+#[derive(Deserialize)]
+struct MachineLockdownRequest {
+    action: guard_policy::LockdownAction,
+    #[serde(default)]
+    allow_lan_dns: bool,
+    #[serde(default)]
+    block_all_downloads: bool,
+    #[serde(default)]
+    allowed_extension_ids: Vec<String>,
+}
+
+async fn post_machine_lockdown(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(machine_id): AxumPath<String>,
+    Json(req): Json<MachineLockdownRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ServerError> {
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
+    let mid = machine_id.trim().to_string();
+    if mid.is_empty() {
+        return Err(ServerError::BadRequest(
+            "machine_id must not be empty".to_string(),
+        ));
+    }
+
+    let accounts = state.store.list_discovered_accounts(Some(&mid), false)?;
+    let mut kid_accounts: Vec<String> = Vec::new();
+    for acct in accounts {
+        if acct.is_admin || acct.bound_profile_id.is_none() {
+            continue;
+        }
+        let u = acct.username.trim();
+        if !u.is_empty() && !kid_accounts.iter().any(|x| x.eq_ignore_ascii_case(u)) {
+            kid_accounts.push(u.to_string());
+        }
+    }
+
+    let request_id = format!("ld-{}", Uuid::new_v4().simple());
+    let cmd = guard_policy::GuardServerCommand::RunLockdown {
+        request_id: request_id.clone(),
+        action: req.action,
+        kid_accounts: kid_accounts.clone(),
+        allow_lan_dns: req.allow_lan_dns,
+        block_all_downloads: req.block_all_downloads,
+        allowed_extension_ids: req.allowed_extension_ids.clone(),
+    };
+
+    let delivered = state.agents.send_to_machine(&mid, cmd).await;
+    if !delivered {
+        return Err(ServerError::Conflict(format!(
+            "Machine '{}' is offline; connect the agent before running remote lockdown.",
+            mid
+        )));
+    }
+
+    state.record_audit(
+        &actor.id,
+        &actor.display_name,
+        &format!("lockdown.{}", req.action.as_str()),
+        &mid,
+        json!({
+            "request_id": request_id,
+            "action": req.action.as_str(),
+            "kid_accounts": kid_accounts,
+            "allow_lan_dns": req.allow_lan_dns,
+            "block_all_downloads": req.block_all_downloads,
+            "allowed_extension_ids": req.allowed_extension_ids,
+        }),
+    )?;
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ok": true,
+            "request_id": request_id,
+            "machine_id": mid,
+            "action": req.action,
+            "kid_accounts": kid_accounts,
+        })),
+    ))
 }
 
 async fn delete_machine_key(

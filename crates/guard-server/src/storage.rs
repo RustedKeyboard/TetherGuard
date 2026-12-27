@@ -3,12 +3,13 @@ use crate::error::ServerError;
 use argon2::Argon2;
 use guard_policy::{
     compute_end_of_day_rollover, normalize_sid, AgentUpdateManifest, BudgetState, DnsProxyConfig,
-    KidProfile, LocalDate, OsFamily, PolicyDocument, RulesDocument, Severity, SignedAgentUpdate,
+    KidProfile, LocalDate, LockdownStatusReport, OsFamily, PolicyDocument, RulesDocument,
+    Severity, SignedAgentUpdate,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tether_core::{sha256_hex, EncryptedEnvelope, MasterKey, MasterKeySource};
@@ -27,6 +28,7 @@ const KEY_DNS_CONFIG: &str = "dns_config_json";
 const KEY_OFFLINE_TOTP: &str = "offline_totp_secret";
 const KEY_SIGNING_KEY_PKCS8: &str = "parent_ed25519_pkcs8_b64";
 const KEY_LAST_WEEKLY_DIGEST_EPOCH: &str = "weekly_digest_last_sent_epoch";
+const KEY_LOCKDOWN_STATUSES: &str = "machine_lockdown_statuses_json";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ParentRecord {
@@ -612,6 +614,26 @@ impl ServerStore {
                 ServerError::Crypto("Invalid UTF-8 in stored signing key".to_string())
             })?)),
             None => Ok(None),
+        }
+    }
+
+    pub fn upsert_lockdown_status(
+        &self,
+        report: &LockdownStatusReport,
+        now_epoch: u64,
+    ) -> Result<(), ServerError> {
+        let mut all = self.load_lockdown_statuses().unwrap_or_default();
+        all.insert(report.machine_id.clone(), report.clone());
+        let bytes = serde_json::to_vec(&all)?;
+        self.put_kv(KEY_LOCKDOWN_STATUSES, &bytes, now_epoch)
+    }
+
+    pub fn load_lockdown_statuses(
+        &self,
+    ) -> Result<HashMap<String, LockdownStatusReport>, ServerError> {
+        match self.get_kv(KEY_LOCKDOWN_STATUSES)? {
+            Some(b) => Ok(serde_json::from_slice(&b)?),
+            None => Ok(HashMap::new()),
         }
     }
 

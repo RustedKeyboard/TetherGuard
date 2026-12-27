@@ -803,6 +803,42 @@ pub async fn handle_inspected_tunnel(
                     }
                 }
             }
+            GuardAgentEvent::LockdownResult { mut report } => {
+                let now = now_unix_epoch();
+                if report.machine_id.trim().is_empty() {
+                    report.machine_id = bound_machine_id
+                        .clone()
+                        .unwrap_or_else(|| key_rec.device_name.clone());
+                }
+                {
+                    let mut map = state.lockdown_statuses.write().await;
+                    map.insert(report.machine_id.clone(), report.clone());
+                }
+                let _ = state.store.upsert_lockdown_status(&report, now);
+                let _ = state.record_audit(
+                    "agent",
+                    &report.machine_id,
+                    &format!("lockdown.{}_result", report.action.as_str()),
+                    &report.machine_id,
+                    json!({
+                        "request_id": report.request_id,
+                        "action": report.action.as_str(),
+                        "ok": report.ok,
+                        "compliant": report.compliant,
+                        "summary": report.summary,
+                        "kid_accounts": report.kid_accounts,
+                    }),
+                );
+                state.event_bus.publish(ServerEvent::LockdownStatusUpdated {
+                    machine_id: report.machine_id,
+                    request_id: report.request_id,
+                    action: report.action,
+                    ok: report.ok,
+                    compliant: report.compliant,
+                    summary: report.summary,
+                    executed_at_epoch: report.executed_at_epoch,
+                });
+            }
         }
     }
 

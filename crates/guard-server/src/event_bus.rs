@@ -1,4 +1,4 @@
-use guard_policy::Severity;
+use guard_policy::{LockdownAction, Severity};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -151,6 +151,15 @@ pub enum ServerEvent {
         id: i64,
         decision: String,
         actor_name: String,
+    },
+    LockdownStatusUpdated {
+        machine_id: String,
+        request_id: String,
+        action: LockdownAction,
+        ok: bool,
+        compliant: Option<bool>,
+        summary: String,
+        executed_at_epoch: u64,
     },
 }
 

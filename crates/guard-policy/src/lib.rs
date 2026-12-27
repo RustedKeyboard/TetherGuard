@@ -19,8 +19,8 @@ pub use presets::{
 };
 pub use tunnel_proto::{
     parse_update_target, AgentUpdateManifest, DnsProxyConfig, DnsSinkholeMode, GuardAgentEvent,
-    GuardServerCommand, KidLiveStatus, OsFamily, OutboxEvent, ReportedAccount, SignedAgentUpdate,
-    UpstreamDnsProtocol,
+    GuardServerCommand, KidLiveStatus, LockdownAction, LockdownStatusReport, OsFamily, OutboxEvent,
+    ReportedAccount, SignedAgentUpdate, UpstreamDnsProtocol,
 };
 pub use rules::{
     normalize_variants, AlertEscalationEngine, AlertRule, EscalationConfig, EvaluatedAlert,

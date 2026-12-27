@@ -21,6 +21,10 @@ pub struct TunnelSettings {
     /// Optional server hostname to unconditionally add to `always_exempt_domains`.
     #[serde(default)]
     pub server_hostname: Option<String>,
+    /// Runtime-registered DNS hostnames extracted from the stamped client profile
+    /// (`server_addr` / `fallback_server_addr`). Always exempted from local DNS filtering.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_server_hostnames: Vec<String>,
 }
 
 /// Top-level `guard-agent` configuration (`C:\ProgramData\TetherGuard\agent.toml`).
@@ -237,6 +241,24 @@ impl AgentConfig {
         .with_strip_stamped_trailer(true)
     }
 
+    /// Extract and unconditionally register non-IP DNS hostnames from a stamped profile's
+    /// primary and optional fallback server addresses so local DNS filtering (including Homework
+    /// Mode) can never sinkhole `guard-agent`'s own reconnects.
+    pub fn register_stamped_server_addrs(&mut self, primary: &str, fallback: Option<&str>) {
+        for candidate in [Some(primary), fallback].into_iter().flatten() {
+            if let Some(host) = extract_dns_hostname(candidate) {
+                if !self
+                    .tunnel
+                    .extra_server_hostnames
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case(&host))
+                {
+                    self.tunnel.extra_server_hostnames.push(host);
+                }
+            }
+        }
+    }
+
     /// Build the unconditional `SelfProtectionScope` so `guard-agent` NEVER blocks its own binary,
     /// service data directory, or upstream DNS / TetherGuard server domains.
     pub fn self_protection_scope(&self) -> SelfProtectionScope {
@@ -286,6 +308,11 @@ impl AgentConfig {
         if let Some(ref srv) = self.tunnel.server_hostname {
             if !srv.trim().is_empty() {
                 exempt_domains.push(srv.trim().to_string());
+            }
+        }
+        for host in &self.tunnel.extra_server_hostnames {
+            if !host.trim().is_empty() {
+                exempt_domains.push(host.trim().to_string());
             }
         }
         scope.with_exempt_domains(exempt_domains)
@@ -347,6 +374,16 @@ pub fn extract_url_host(url_or_host: &str) -> Option<String> {
         None
     } else {
         Some(clean.to_ascii_lowercase())
+    }
+}
+
+/// Extract a DNS hostname from a URL or `host:port` string, returning `None` for IPv4/IPv6 literals.
+pub fn extract_dns_hostname(url_or_host: &str) -> Option<String> {
+    let host = extract_url_host(url_or_host)?;
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        None
+    } else {
+        Some(host)
     }
 }
 
@@ -488,5 +525,77 @@ mod tests {
             extract_url_host("tls://one.one.one.one:853").as_deref(),
             Some("one.one.one.one")
         );
+    }
+
+    #[test]
+    fn register_stamped_server_addrs_exempts_dns_hosts_and_skips_ips() {
+        let mut cfg = AgentConfig::default();
+        cfg.register_stamped_server_addrs("Guard.Example.COM:443", Some("192.168.1.10:9443"));
+        cfg.register_stamped_server_addrs("[::1]:9443", Some("backup.family.net:9443"));
+        // Deduplication check (case-insensitive).
+        cfg.register_stamped_server_addrs("guard.example.com:9443", None);
+
+        assert_eq!(
+            cfg.tunnel.extra_server_hostnames,
+            vec!["guard.example.com".to_string(), "backup.family.net".to_string()]
+        );
+
+        let scope = cfg.self_protection_scope();
+        assert!(scope.is_exempt_domain("guard.example.com"));
+        assert!(scope.is_exempt_domain("backup.family.net"));
+
+        // Verify Homework Mode allowlist-only DNS still allows stamped server hostnames.
+        let mut policy = guard_policy::PolicyDocument::from_json_str(include_str!(
+            "../../../config/policy.example.json"
+        ))
+        .expect("parse example policy");
+        policy.profiles[0].homework_mode.enabled_manual = true;
+        policy.profiles[0].homework_mode.schedules.clear();
+        policy.profiles[0].homework_mode.allowed_domains = vec!["khanacademy.org".to_string()];
+        policy.profiles[0].homework_mode.allowed_service_bundles.clear();
+        let dt = guard_policy::LocalDateTime {
+            date: guard_policy::LocalDate::new(2026, 6, 15).unwrap(),
+            time: guard_policy::LocalTime::new(15, 0).unwrap(),
+        };
+        let decision_srv = guard_policy::evaluate_dns_query(
+            &policy,
+            &policy.profiles[0],
+            &scope,
+            dt,
+            "guard.example.com",
+        );
+        assert!(matches!(decision_srv, guard_policy::DnsDecision::Allow { .. }));
+
+        let decision_fb = guard_policy::evaluate_dns_query(
+            &policy,
+            &policy.profiles[0],
+            &scope,
+            dt,
+            "backup.family.net",
+        );
+        assert!(matches!(decision_fb, guard_policy::DnsDecision::Allow { .. }));
+
+        let decision_blocked = guard_policy::evaluate_dns_query(
+            &policy,
+            &policy.profiles[0],
+            &scope,
+            dt,
+            "youtube.com",
+        );
+        assert!(matches!(decision_blocked, guard_policy::DnsDecision::Block { .. }));
+
+        // Confirm PolicyDocument update does not clear extra_server_hostnames.
+        policy.profiles[0]
+            .dns
+            .custom_block
+            .push("guard.example.com".to_string());
+        let decision_after = guard_policy::evaluate_dns_query(
+            &policy,
+            &policy.profiles[0],
+            &cfg.self_protection_scope(),
+            dt,
+            "guard.example.com",
+        );
+        assert!(matches!(decision_after, guard_policy::DnsDecision::Allow { .. }));
     }
 }

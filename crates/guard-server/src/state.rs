@@ -10,8 +10,8 @@ use crate::web_tls::ReloadableWebTls;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use guard_policy::{
-    DnsProxyConfig, KidLiveStatus, OfflineTotpConfig, OfflineTotpVerifier, PolicyDocument,
-    RulesDocument, Severity,
+    DnsProxyConfig, KidLiveStatus, LockdownStatusReport, OfflineTotpConfig, OfflineTotpVerifier,
+    PolicyDocument, RulesDocument, Severity,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -35,6 +35,7 @@ pub struct AppState {
     pub agents: AgentRegistry,
     pub pending_revisions: Arc<Mutex<HashMap<String, String>>>,
     pub live_kid_statuses: Arc<tokio::sync::RwLock<HashMap<String, Vec<KidLiveStatus>>>>,
+    pub lockdown_statuses: Arc<tokio::sync::RwLock<HashMap<String, LockdownStatusReport>>>,
     pub install_mode_until: Arc<Mutex<HashMap<String, u64>>>,
     pub remote_lock_active: Arc<Mutex<HashMap<String, bool>>>,
     pub data_dir: PathBuf,
@@ -173,6 +174,8 @@ impl AppState {
             Duration::from_secs(30),
         )));
 
+        let lockdown_statuses = store.load_lockdown_statuses().unwrap_or_default();
+
         Ok(Self {
             config: Arc::new(config),
             store,
@@ -182,6 +185,7 @@ impl AppState {
             agents: AgentRegistry::default(),
             pending_revisions: Arc::new(Mutex::new(HashMap::new())),
             live_kid_statuses: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            lockdown_statuses: Arc::new(tokio::sync::RwLock::new(lockdown_statuses)),
             install_mode_until: Arc::new(Mutex::new(HashMap::new())),
             remote_lock_active: Arc::new(Mutex::new(HashMap::new())),
             data_dir,
