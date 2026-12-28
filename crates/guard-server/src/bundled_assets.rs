@@ -1,6 +1,6 @@
 //! Embedded default configs, lockdown scripts, and deployment documentation.
 //!
-//! All loose support files (`config/*`, `scripts/*`, `DEPLOYMENT.md`) are compiled directly into
+//! All loose support files (`config/*`, `scripts/*`, `README.md`) are compiled directly into
 //! the single `guard-server` binary so releases never require a `.zip` or `.tar.gz` wrapper.
 //! On first run, `materialize_bundled_files` writes any missing files into `data_dir` without
 //! overwriting user-edited files.
@@ -15,7 +15,7 @@ pub const DEFAULT_RULES_TOML: &str = include_str!("../../../config/rules.example
 pub const WINDOWS_LOCKDOWN_PS1: &str = include_str!("../../../scripts/windows-lockdown.ps1");
 pub const LINUX_LOCKDOWN_SH: &str = include_str!("../../../scripts/linux-lockdown.sh");
 pub const MACOS_LOCKDOWN_SH: &str = include_str!("../../../scripts/macos-lockdown.sh");
-pub const DEPLOYMENT_MD: &str = include_str!("../../../DEPLOYMENT.md");
+pub const README_MD: &str = include_str!("../../../README.md");
 
 pub struct BundledAsset {
     pub rel_path: &'static str,
@@ -55,8 +55,8 @@ pub const BUNDLED_ASSETS: &[BundledAsset] = &[
         executable: true,
     },
     BundledAsset {
-        rel_path: "DEPLOYMENT.md",
-        contents: DEPLOYMENT_MD,
+        rel_path: "README.md",
+        contents: README_MD,
         executable: false,
     },
 ];
@@ -109,7 +109,7 @@ mod tests {
         assert!(!WINDOWS_LOCKDOWN_PS1.trim().is_empty());
         assert!(!LINUX_LOCKDOWN_SH.trim().is_empty());
         assert!(!MACOS_LOCKDOWN_SH.trim().is_empty());
-        assert!(!DEPLOYMENT_MD.trim().is_empty());
+        assert!(!README_MD.trim().is_empty());
     }
 
     #[test]

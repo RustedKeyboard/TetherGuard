@@ -990,7 +990,7 @@ fn tile_changed(
     false
 }
 
-#[cfg(any(all(feature = "desktop", windows), test))]
+#[cfg(all(feature = "desktop", windows))]
 fn format_win32_capture_error(
     win32_code: u32,
     detail: &str,
