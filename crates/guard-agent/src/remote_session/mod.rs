@@ -17,6 +17,8 @@ pub mod input;
 pub mod terminal;
 #[cfg(windows)]
 pub mod win_desktop;
+#[cfg(all(feature = "desktop", windows))]
+pub mod win_h264;
 pub mod worker;
 
 use capture::{

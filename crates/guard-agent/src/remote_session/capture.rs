@@ -306,6 +306,130 @@ fn scale_or_crop_pixels(
 }
 
 #[cfg(feature = "desktop")]
+struct OpenH264State {
+    encoder: H264Encoder,
+    yuv_buf: Option<YUVBuffer>,
+}
+
+#[cfg(feature = "desktop")]
+enum H264EncoderBackend {
+    #[cfg(windows)]
+    Hardware(crate::remote_session::win_h264::MfH264Encoder),
+    Software(OpenH264State),
+}
+
+#[cfg(feature = "desktop")]
+impl H264EncoderBackend {
+    fn new(
+        width: u32,
+        height: u32,
+        quality: u8,
+        fps: u8,
+        allow_hardware: bool,
+    ) -> Result<Self, String> {
+        #[cfg(windows)]
+        if allow_hardware {
+            match crate::remote_session::win_h264::MfH264Encoder::new(width, height, quality, fps) {
+                Ok(hw) => {
+                    tracing::info!(
+                        encoder = %hw.name(),
+                        width,
+                        height,
+                        fps,
+                        "Using Windows Media Foundation hardware H.264 encoder"
+                    );
+                    return Ok(Self::Hardware(hw));
+                }
+                Err(e) => {
+                    tracing::info!(
+                        error = %e,
+                        "Hardware H.264 encoder unavailable; falling back to OpenH264 software encoder"
+                    );
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (width, height, allow_hardware);
+
+        let encoder = build_h264_encoder(quality, fps)
+            .map_err(|e| format!("OpenH264 init failed: {}", e))?;
+        Ok(Self::Software(OpenH264State {
+            encoder,
+            yuv_buf: None,
+        }))
+    }
+
+    fn is_hardware(&self) -> bool {
+        #[cfg(windows)]
+        {
+            matches!(self, Self::Hardware(_))
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode(
+        &mut self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        pix_fmt: PixelFormat,
+        pts_ms: u64,
+        force_keyframe: bool,
+        out_nal: &mut Vec<u8>,
+    ) -> Result<Option<bool>, String> {
+        match self {
+            #[cfg(windows)]
+            Self::Hardware(hw) => {
+                let layout = match pix_fmt {
+                    PixelFormat::Bgra => crate::remote_session::win_h264::InputPixelLayout::Bgra,
+                    PixelFormat::Rgba => crate::remote_session::win_h264::InputPixelLayout::Rgba,
+                };
+                hw.encode(pixels, layout, pts_ms, force_keyframe, out_nal)
+            }
+            Self::Software(sw) => {
+                if force_keyframe {
+                    sw.encoder.force_intra_frame();
+                }
+                let ew = width as usize;
+                let eh = height as usize;
+                let need_new_yuv = sw
+                    .yuv_buf
+                    .as_ref()
+                    .map(|b| openh264::formats::YUVSource::dimensions(b) != (ew, eh))
+                    .unwrap_or(true);
+                if need_new_yuv {
+                    sw.yuv_buf = Some(YUVBuffer::new(ew, eh));
+                }
+                let yuv = sw.yuv_buf.as_mut().unwrap();
+                match pix_fmt {
+                    PixelFormat::Bgra => yuv.read_bgra8(BgraSliceU8::new(pixels, (ew, eh))),
+                    PixelFormat::Rgba => yuv.read_rgba8(RgbaSliceU8::new(pixels, (ew, eh))),
+                }
+                let ts = Timestamp::from_millis(pts_ms);
+                let bitstream = sw
+                    .encoder
+                    .encode_at(yuv, ts)
+                    .map_err(|e| format!("OpenH264 encode error: {}", e))?;
+                out_nal.clear();
+                bitstream.write_vec(out_nal);
+                if out_nal.is_empty() {
+                    return Ok(None);
+                }
+                let is_key = matches!(
+                    bitstream.frame_type(),
+                    H264FrameType::IDR | H264FrameType::I
+                );
+                Ok(Some(is_key))
+            }
+        }
+    }
+}
+
+#[cfg(feature = "desktop")]
 fn build_h264_encoder(quality: u8, fps: u8) -> Result<H264Encoder, openh264::Error> {
     let q = quality.clamp(30, 95);
     let bps = ((q as u32) * 55_000).clamp(800_000, 6_000_000);
@@ -484,9 +608,9 @@ fn run_capture_loop(
     let mut x_lut: Vec<usize> = Vec::new();
     let mut jpeg_scratch = JpegScratch::new();
 
-    let mut h264_encoder: Option<H264Encoder> = None;
+    let mut h264_encoder: Option<H264EncoderBackend> = None;
     let mut h264_cfg_key: (usize, usize, u8, u8) = (0, 0, 0, 0);
-    let mut yuv_buf: Option<YUVBuffer> = None;
+    let mut hw_h264_allowed = true;
     let mut nal_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
     let stream_start = Instant::now();
 
@@ -680,7 +804,8 @@ fn run_capture_loop(
             let eh = height as usize;
             let cfg_key = (ew, eh, snap.quality, snap.fps);
             if h264_encoder.is_none() || h264_cfg_key != cfg_key {
-                match build_h264_encoder(snap.quality, snap.fps) {
+                match H264EncoderBackend::new(width, height, snap.quality, snap.fps, hw_h264_allowed)
+                {
                     Ok(enc) => {
                         h264_encoder = Some(enc);
                         h264_cfg_key = cfg_key;
@@ -706,34 +831,58 @@ fn run_capture_loop(
                 && prev_pixels.as_slice() == pixels;
 
             if !is_static {
-                if let Some(enc) = h264_encoder.as_mut() {
-                    if snap.force_keyframe || h264_frame_counter == 0 {
-                        enc.force_intra_frame();
+                let pts_ms = stream_start.elapsed().as_millis() as u64;
+                let want_key = snap.force_keyframe || h264_frame_counter == 0;
+                let encode_res = if let Some(enc) = h264_encoder.as_mut() {
+                    let res = enc.encode(
+                        pixels,
+                        width,
+                        height,
+                        pix_fmt,
+                        pts_ms,
+                        want_key,
+                        &mut nal_buf,
+                    );
+                    if let Err(hw_err) = res {
+                        if enc.is_hardware() {
+                            tracing::warn!(
+                                error = %hw_err,
+                                "Hardware H.264 encode failed at runtime; switching to OpenH264 software fallback"
+                            );
+                            hw_h264_allowed = false;
+                            h264_encoder = None;
+                            h264_frame_counter = 0;
+                            match H264EncoderBackend::new(width, height, snap.quality, snap.fps, false)
+                            {
+                                Ok(mut sw) => {
+                                    let sw_res = sw.encode(
+                                        pixels,
+                                        width,
+                                        height,
+                                        pix_fmt,
+                                        pts_ms,
+                                        true,
+                                        &mut nal_buf,
+                                    );
+                                    h264_encoder = Some(sw);
+                                    Some(sw_res)
+                                }
+                                Err(sw_err) => Some(Err(sw_err)),
+                            }
+                        } else {
+                            Some(Err(hw_err))
+                        }
+                    } else {
+                        Some(res)
                     }
+                } else {
+                    None
+                };
 
-                    let need_new_yuv = yuv_buf
-                        .as_ref()
-                        .map(|b| openh264::formats::YUVSource::dimensions(b) != (ew, eh))
-                        .unwrap_or(true);
-                    if need_new_yuv {
-                        yuv_buf = Some(YUVBuffer::new(ew, eh));
-                    }
-                    let yuv = yuv_buf.as_mut().unwrap();
-                    match pix_fmt {
-                        PixelFormat::Bgra => yuv.read_bgra8(BgraSliceU8::new(pixels, (ew, eh))),
-                        PixelFormat::Rgba => yuv.read_rgba8(RgbaSliceU8::new(pixels, (ew, eh))),
-                    }
-
-                    let ts = Timestamp::from_millis(stream_start.elapsed().as_millis() as u64);
-                    match enc.encode_at(yuv, ts) {
-                        Ok(bitstream) => {
-                            nal_buf.clear();
-                            bitstream.write_vec(&mut nal_buf);
+                if let Some(res) = encode_res {
+                    match res {
+                        Ok(Some(is_key)) => {
                             if !nal_buf.is_empty() {
-                                let is_key = matches!(
-                                    bitstream.frame_type(),
-                                    H264FrameType::IDR | H264FrameType::I
-                                );
                                 let frame = pack_h264_frame(
                                     session_id,
                                     width as u16,
@@ -762,6 +911,9 @@ fn run_capture_loop(
                                     prev_fmt = Some(pix_fmt);
                                 }
                             }
+                        }
+                        Ok(None) => {
+                            // Hardware encoder requested a priming frame before first output.
                         }
                         Err(e) => {
                             send_desktop_error(

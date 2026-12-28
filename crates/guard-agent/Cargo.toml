@@ -7,7 +7,7 @@ license = "AGPL-3.0-only"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:enigo", "dep:jpeg-encoder", "dep:openh264", "dep:xcap"]
+desktop = ["dep:enigo", "dep:jpeg-encoder", "dep:openh264", "dep:xcap", "dep:windows"]
 
 [dependencies]
 async-trait = { workspace = true }
@@ -39,6 +39,17 @@ uuid = { workspace = true }
 xcap = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
+windows = { workspace = true, optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
