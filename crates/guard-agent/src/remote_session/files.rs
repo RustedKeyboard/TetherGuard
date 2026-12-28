@@ -477,6 +477,21 @@ fn normalize_lexical(p: &Path) -> PathBuf {
     out
 }
 
+fn resolve_windows_segments(rest: &str) -> Vec<&str> {
+    let mut stack = Vec::new();
+    for seg in rest.split(|c| c == '\\' || c == '/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            stack.pop();
+        } else {
+            stack.push(seg);
+        }
+    }
+    stack
+}
+
 fn is_single_root_string(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "/" || trimmed == "\\" {
@@ -486,14 +501,32 @@ fn is_single_root_string(raw: &str) -> bool {
     let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
     let bytes = stripped.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        let rest = stripped[2..].trim_matches(|c| c == '\\' || c == '/');
-        if rest.is_empty() {
-            return true;
-        }
+        return resolve_windows_segments(&stripped[2..]).is_empty();
     }
     if let Some(unc) = stripped.strip_prefix("\\\\") {
-        let parts: Vec<&str> = unc.split('\\').filter(|s| !s.is_empty()).collect();
-        if parts.len() <= 2 {
+        let mut iter = unc
+            .split(|c| c == '\\' || c == '/')
+            .filter(|s| !s.is_empty());
+        let _server = match iter.next() {
+            Some(s) => s,
+            None => return true,
+        };
+        let _share = match iter.next() {
+            Some(s) => s,
+            None => return true,
+        };
+        let mut post_share = Vec::new();
+        for seg in iter {
+            if seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                post_share.pop();
+            } else {
+                post_share.push(seg);
+            }
+        }
+        if post_share.is_empty() {
             return true;
         }
     }
