@@ -25,6 +25,75 @@ fn normalize_arch(raw: &str) -> String {
     }
 }
 
+/// Current Unix epoch timestamp in seconds.
+pub fn current_unix_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn parse_semver_parts(raw: &str) -> (Vec<u64>, bool) {
+    let trimmed = raw
+        .trim()
+        .strip_prefix('v')
+        .or_else(|| raw.trim().strip_prefix('V'))
+        .unwrap_or(raw.trim());
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core, is_prerelease) = match without_build.split_once('-') {
+        Some((c, _)) => (c, true),
+        None => (without_build, false),
+    };
+    let parts = core
+        .split('.')
+        .map(|p| p.trim().parse::<u64>().unwrap_or(0))
+        .collect();
+    (parts, is_prerelease)
+}
+
+/// Compare two semver-like version strings (`"1.2.0"` vs `"1.10.0"`, `"1.2.0-rc1"` < `"1.2.0"`).
+pub fn compare_semver_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    let (pa, pre_a) = parse_semver_parts(a);
+    let (pb, pre_b) = parse_semver_parts(b);
+    let max_len = pa.len().max(pb.len());
+    for i in 0..max_len {
+        let va = pa.get(i).copied().unwrap_or(0);
+        let vb = pb.get(i).copied().unwrap_or(0);
+        match va.cmp(&vb) {
+            std::cmp::Ordering::Equal => continue,
+            ord => return ord,
+        }
+    }
+    match (pre_a, pre_b) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
+/// Reject expired manifests and prevent downgrade or same-version replay attacks.
+pub fn verify_update_freshness_and_version(
+    manifest: &AgentUpdateManifest,
+    current_version: &str,
+    now_epoch: u64,
+) -> Result<(), AgentError> {
+    if manifest
+        .expires_at_epoch
+        .is_some_and(|exp| now_epoch > exp)
+    {
+        return Err(AgentError::Crypto(
+            "Signed agent update manifest has expired".to_string(),
+        ));
+    }
+    if compare_semver_versions(&manifest.version, current_version) != std::cmp::Ordering::Greater {
+        return Err(AgentError::Crypto(format!(
+            "Signed agent update rejected: version '{}' is not newer than running version '{}'",
+            manifest.version, current_version
+        )));
+    }
+    Ok(())
+}
+
 /// Reject signed updates built for a different OS family or CPU architecture than this host.
 pub fn verify_update_target_matches_host(manifest: &AgentUpdateManifest) -> Result<(), AgentError> {
     let host_os = OsFamily::current();
@@ -112,6 +181,22 @@ impl PendingChunkedUpdate {
             file: Some(file),
             received_bytes: 0,
         })
+    }
+
+    /// Start a chunked update transfer after verifying signature, host OS/arch,
+    /// manifest expiry, and strictly newer version against `current_version`.
+    pub fn start_checked(
+        data_dir: &Path,
+        signed: SignedAgentUpdate,
+        trusted_pubkey: &[u8; 32],
+        current_version: &str,
+        now_epoch: u64,
+    ) -> Result<Self, AgentError> {
+        let manifest = signed.verify(trusted_pubkey).map_err(|e| {
+            AgentError::Crypto(format!("Signed agent update verification failed: {}", e))
+        })?;
+        verify_update_freshness_and_version(&manifest, current_version, now_epoch)?;
+        Self::start(data_dir, signed, trusted_pubkey)
     }
 
     pub fn manifest(&self) -> &AgentUpdateManifest {
@@ -216,29 +301,26 @@ pub fn verify_and_apply_signed_update(
             std::fs::create_dir_all(parent)?;
         }
     }
-    let new_path = sibling_with_suffix(target_exe_path, ".new");
-    let bak_path = sibling_with_suffix(target_exe_path, ".bak");
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let new_path = sibling_with_suffix(target_exe_path, &format!(".new.{}", nonce));
+    let actual_bak_path = sibling_with_suffix(target_exe_path, &format!(".bak.{}", nonce));
 
-    std::fs::write(&new_path, payload_bytes)?;
+    let mut staged = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&new_path)?;
+    staged.write_all(payload_bytes)?;
+    staged.flush()?;
+    drop(staged);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&new_path, std::fs::Permissions::from_mode(0o755));
     }
 
-    // 4. Backup existing binary (if present) and swap `.new` into place with rollback on failure.
-    //    If `<target>.bak` is still locked (e.g., by an older helper process on Windows),
-    //    fall back to a timestamped `<target>.bak.<epoch>` sibling so updates never stall.
+    // 4. Backup existing binary (if present) and swap `.new.<uuid>` into place with rollback on failure.
     let mut created_backup = false;
-    let mut actual_bak_path = bak_path.clone();
     if target_exe_path.exists() {
-        if actual_bak_path.exists() && std::fs::remove_file(&actual_bak_path).is_err() {
-            let epoch = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            actual_bak_path = sibling_with_suffix(target_exe_path, &format!(".bak.{}", epoch));
-        }
         if let Err(err) = std::fs::rename(target_exe_path, &actual_bak_path) {
             let _ = std::fs::remove_file(&new_path);
             return Err(AgentError::Io(err));
@@ -303,6 +385,7 @@ mod tests {
             size_bytes: new_bytes.len() as u64,
             download_path: "/api/v1/updates/0.2.0/binary".to_string(),
             released_at_epoch: 1_766_500_000,
+            expires_at_epoch: None,
             release_notes: "Hardened update".to_string(),
         };
         let signed = SignedAgentUpdate::sign(&manifest, &signing_key).expect("sign");
@@ -341,6 +424,7 @@ mod tests {
             size_bytes: payload.len() as u64,
             download_path: "/api/v1/updates/0.2.1/binary".to_string(),
             released_at_epoch: 1_766_500_000,
+            expires_at_epoch: None,
             release_notes: "Rogue".to_string(),
         };
 
@@ -393,6 +477,7 @@ mod tests {
             size_bytes: 16,
             download_path: "/api/v1/updates/0.9.0/binary".to_string(),
             released_at_epoch: 1_766_500_000,
+            expires_at_epoch: None,
             release_notes: "Cross-OS".to_string(),
         };
         assert!(verify_update_target_matches_host(&manifest).is_err());
@@ -446,6 +531,7 @@ mod tests {
             size_bytes: payload.len() as u64,
             download_path: "/api/v1/updates/0.3.0/binary".to_string(),
             released_at_epoch: 1_766_500_000,
+            expires_at_epoch: None,
             release_notes: "Chunked".to_string(),
         };
         let signed = SignedAgentUpdate::sign(&manifest, &signing_key).unwrap();
@@ -477,6 +563,54 @@ mod tests {
         assert!(tampered.finish_and_apply(&pk, &exe_path).is_err());
         assert_eq!(std::fs::read(&exe_path).unwrap(), payload);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn semver_downgrade_replay_expiry_and_randomized_backup_paths() {
+        use std::cmp::Ordering;
+        assert_eq!(compare_semver_versions("1.2.0", "1.1.0"), Ordering::Greater);
+        assert_eq!(compare_semver_versions("v1.10.0", "1.2.9"), Ordering::Greater);
+        assert_eq!(compare_semver_versions("1.1.0", "1.1.0"), Ordering::Equal);
+        assert_eq!(compare_semver_versions("1.0.9", "1.1.0"), Ordering::Less);
+        assert_eq!(compare_semver_versions("1.2.0-rc1", "1.2.0"), Ordering::Less);
+        assert_eq!(compare_semver_versions("1.2.0", "1.2.0-rc1"), Ordering::Greater);
+
+        let base = AgentUpdateManifest {
+            version: "1.2.0".to_string(),
+            target: "host".to_string(),
+            os_family: OsFamily::current(),
+            arch: std::env::consts::ARCH.to_string(),
+            sha256_hex: "a".repeat(64),
+            size_bytes: 10,
+            download_path: "/api/v1/updates/1.2.0/binary".to_string(),
+            released_at_epoch: 1_766_500_000,
+            expires_at_epoch: Some(1_766_600_000),
+            release_notes: String::new(),
+        };
+        assert!(verify_update_freshness_and_version(&base, "1.1.0", 1_766_550_000).is_ok());
+        // Same-version replay rejected
+        assert!(verify_update_freshness_and_version(&base, "1.2.0", 1_766_550_000).is_err());
+        // Downgrade rejected
+        assert!(verify_update_freshness_and_version(&base, "1.3.0", 1_766_550_000).is_err());
+        // Expired manifest rejected
+        assert!(verify_update_freshness_and_version(&base, "1.1.0", 1_766_600_001).is_err());
+
+        // Randomized backup suffix check
+        let dir = temp_test_dir("rand-bak");
+        let exe_path = dir.join("guard-agent.exe");
+        std::fs::write(&exe_path, b"OLD").unwrap();
+        let key = Ed25519SigningKey::generate().unwrap();
+        let payload = b"NEW";
+        let m = AgentUpdateManifest {
+            sha256_hex: sha256_hex(payload),
+            size_bytes: payload.len() as u64,
+            ..base
+        };
+        let signed = SignedAgentUpdate::sign(&m, &key).unwrap();
+        let res = verify_and_apply_signed_update(&signed, payload, &key.public_key_bytes(), &exe_path).unwrap();
+        let bak_name = res.backup_path.unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        assert!(bak_name.starts_with("guard-agent.exe.bak.") && bak_name.len() > "guard-agent.exe.bak.".len() + 10);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

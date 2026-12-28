@@ -1,2 +1,0 @@
--keep class com.tether.agent.NativeBridge { *; }
--keep class com.tether.agent.NativeBridge$** { *; }

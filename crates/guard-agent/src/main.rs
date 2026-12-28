@@ -70,6 +70,14 @@ struct Cli {
     #[arg(long)]
     helper: bool,
 
+    /// Internal hidden mode: on-demand remote desktop worker spawned inside the active console session.
+    #[arg(long, hide = true)]
+    desktop_worker: bool,
+
+    /// Local Named Pipe or Unix domain socket path for `--desktop-worker`.
+    #[arg(long, hide = true)]
+    desktop_pipe: Option<String>,
+
     /// Named Pipe path used by `--helper` or one-shot helper CLI commands.
     #[arg(long, default_value = DEFAULT_HELPER_PIPE_NAME)]
     pipe: String,
@@ -145,6 +153,22 @@ struct Cli {
 
 fn main() {
     let cli = Cli::parse();
+
+    if cli.desktop_worker {
+        let Some(pipe_path) = cli.desktop_pipe.as_deref() else {
+            eprintln!("--desktop-worker requires --desktop-pipe <path>");
+            std::process::exit(2);
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build desktop worker runtime");
+        if let Err(e) = rt.block_on(guard_agent::remote_session::worker::run_desktop_worker(pipe_path)) {
+            eprintln!("desktop worker failed: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
 
     // User-session helper mode or one-shot helper CLI commands do not require reading
     // LocalSystem `agent.toml` or `C:\ProgramData\TetherGuard`.
@@ -368,7 +392,7 @@ async fn run_agent_async(
         guard_agent::cleanup_stale_update_backups(&exe);
     }
     std::fs::create_dir_all(&cfg.data_dir)?;
-    set_private_dir_permissions(&cfg.data_dir);
+    set_private_dir_permissions(&cfg.data_dir).map_err(AgentError::Crypto)?;
 
     // Load the signed server profile BEFORE constructing SelfProtectionScope and DnsRuntimeState
     // so stamped DNS hostnames are unconditionally exempted from local DNS filtering.
@@ -757,6 +781,7 @@ fn default_empty_policy() -> PolicyDocument {
         },
         service_bundles: Default::default(),
         profiles: vec![],
+        account_overrides: vec![],
     }
 }
 

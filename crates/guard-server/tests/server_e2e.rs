@@ -689,6 +689,7 @@ async fn optional_adapters_loopback_verification() {
         endpoint: format!("http://{}/ntfy", http_addr),
         auth_token_env: "UNUSED".to_string(),
         min_severity: Severity::High,
+        allowed_push_hosts: Vec::new(),
     };
     send_push_notification(&client, &push_cfg, Some("my-ntfy-secret"), &sample_event)
         .await
@@ -1418,12 +1419,12 @@ async fn phase7_persisted_event_bus_notification_sink_and_ed25519_updates_e2e() 
         ("macos", _) => "macos-arm64",
         _ => "windows-x64",
     };
-    let update_payload = b"MZ-SIGNED-GUARD-AGENT-v0.2.0-RELEASE-BYTES";
+    let update_payload = b"MZ-SIGNED-GUARD-AGENT-v2.0.0-RELEASE-BYTES";
     let pub_resp: Value = client
         .post(format!("{}/api/v1/updates/publish", base))
         .bearer_auth(&bearer)
         .json(&json!({
-            "version": "0.2.0",
+            "version": "2.0.0",
             "target": host_target,
             "release_notes": "Phase 7 signed release",
             "binary_base64": BASE64.encode(update_payload)
@@ -1438,9 +1439,9 @@ async fn phase7_persisted_event_bus_notification_sink_and_ed25519_updates_e2e() 
     let signed_update: SignedAgentUpdate =
         serde_json::from_value(pub_resp["update"]["signed"].clone()).unwrap();
 
-    // Download binary via GET /api/v1/updates/0.2.0/binary and check headers.
+    // Download binary via GET /api/v1/updates/2.0.0/binary and check headers.
     let dl = client
-        .get(format!("{}/api/v1/updates/0.2.0/binary", base))
+        .get(format!("{}/api/v1/updates/2.0.0/binary", base))
         .bearer_auth(&bearer)
         .send()
         .await
@@ -1455,9 +1456,9 @@ async fn phase7_persisted_event_bus_notification_sink_and_ed25519_updates_e2e() 
     assert_eq!(dl.bytes().await.unwrap().as_ref(), update_payload.as_slice());
 
     // Push signed update inline over mTLS -> agent verifies Ed25519 + SHA-256, swaps target binary,
-    // writes .bak, and arms clean restart!
+    // writes randomized .bak.<uuid>, and arms clean restart!
     let push_resp: Value = client
-        .post(format!("{}/api/v1/updates/0.2.0/push", base))
+        .post(format!("{}/api/v1/updates/2.0.0/push", base))
         .bearer_auth(&bearer)
         .json(&json!({
             "machine_id": "UPD-PC",
@@ -1471,14 +1472,22 @@ async fn phase7_persisted_event_bus_notification_sink_and_ed25519_updates_e2e() 
         .expect("push json");
     assert_eq!(push_resp["delivered_machines"], json!(["UPD-PC"]));
 
-    let bak_path = agt_dir.join("guard-agent.exe.bak");
     let mut swapped_ok = false;
     for _ in 0..40 {
         tokio::time::sleep(Duration::from_millis(50)).await;
+        let has_bak = std::fs::read_dir(&agt_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with("guard-agent.exe.bak.")
+                    && std::fs::read(e.path()).unwrap_or_default() == b"OLD-GUARD-AGENT-v0.1.0"
+            });
         if target_exe_path.exists()
             && std::fs::read(&target_exe_path).unwrap_or_default() == update_payload
-            && bak_path.exists()
-            && std::fs::read(&bak_path).unwrap_or_default() == b"OLD-GUARD-AGENT-v0.1.0"
+            && has_bak
         {
             swapped_ok = true;
             break;
@@ -1985,6 +1994,7 @@ async fn phase9_optional_adapters_end_to_end() {
         send_approval_requests: true,
         interactive_bot_token_env: "UNUSED".to_string(),
         interaction_public_key_env: pubkey_env.to_string(),
+        allowed_user_ids: vec!["998877".to_string()],
     };
 
     let server = start_server(cfg, srv_dir.clone())
@@ -2087,15 +2097,16 @@ async fn phase9_optional_adapters_end_to_end() {
     assert_eq!(bad_resp.status(), StatusCode::UNAUTHORIZED);
 
     // 1b. Signed Discord PING interaction returns `{ "type": 1 }`.
+    let fresh_now = now_unix_epoch();
     let ping_body = br#"{"type":1}"#;
-    let ping_ts = "1700000010";
+    let ping_ts = fresh_now.to_string();
     let mut ping_msg = ping_ts.as_bytes().to_vec();
     ping_msg.extend_from_slice(ping_body);
     let ping_sig = discord_key.sign_hex(&ping_msg);
     let ping_resp = client
         .post(format!("{}/api/v1/adapters/discord/interactions", base))
         .header("X-Signature-Ed25519", ping_sig)
-        .header("X-Signature-Timestamp", ping_ts)
+        .header("X-Signature-Timestamp", &ping_ts)
         .body(ping_body.to_vec())
         .send()
         .await
@@ -2106,19 +2117,20 @@ async fn phase9_optional_adapters_end_to_end() {
 
     // 1c. Signed Approve button click resolves the bonus request & writes multi-parent audit entry.
     let approve_body = serde_json::to_vec(&json!({
+        "id": "interaction-approve-1",
         "type": 3,
         "member": { "user": { "id": "998877", "username": "DadDiscord" } },
         "data": { "custom_id": format!("tg:approve:{}", bonus_id) }
     }))
     .unwrap();
-    let app_ts = "1700000020";
+    let app_ts = (fresh_now + 1).to_string();
     let mut app_msg = app_ts.as_bytes().to_vec();
     app_msg.extend_from_slice(&approve_body);
     let app_sig = discord_key.sign_hex(&app_msg);
     let approve_resp = client
         .post(format!("{}/api/v1/adapters/discord/interactions", base))
         .header("X-Signature-Ed25519", app_sig)
-        .header("X-Signature-Timestamp", app_ts)
+        .header("X-Signature-Timestamp", &app_ts)
         .body(approve_body)
         .send()
         .await
@@ -3180,7 +3192,7 @@ async fn phase_11d_multi_os_badges_same_uid_binding_and_os_arch_updates_e2e() {
             .post(format!("{}/api/v1/updates/publish", base))
             .bearer_auth(&bearer)
             .json(&json!({
-                "version": "0.9.0",
+                "version": "2.1.0",
                 "target": tgt,
                 "release_notes": notes,
                 "binary_base64": BASE64.encode(bin),
@@ -3201,11 +3213,11 @@ async fn phase_11d_multi_os_badges_same_uid_binding_and_os_arch_updates_e2e() {
         .await
         .expect("updates json");
     let updates_arr = upd_list["updates"].as_array().unwrap();
-    assert_eq!(updates_arr.len(), 3, "All 3 OS/arch variants of v0.9.0 must coexist");
+    assert_eq!(updates_arr.len(), 3, "All 3 OS/arch variants of v2.1.0 must coexist");
 
     // Target-specific binary download returns exact bytes and x-tetherguard-target header.
     let dl_lin = client
-        .get(format!("{}/api/v1/updates/0.9.0/binary?target=linux-x64", base))
+        .get(format!("{}/api/v1/updates/2.1.0/binary?target=linux-x64", base))
         .bearer_auth(&bearer)
         .send()
         .await
@@ -3218,7 +3230,7 @@ async fn phase_11d_multi_os_badges_same_uid_binding_and_os_arch_updates_e2e() {
     assert_eq!(dl_lin.bytes().await.unwrap().as_ref(), lin_bin.as_slice());
 
     let dl_mac = client
-        .get(format!("{}/api/v1/updates/0.9.0/binary?target=macos-arm64", base))
+        .get(format!("{}/api/v1/updates/2.1.0/binary?target=macos-arm64", base))
         .bearer_auth(&bearer)
         .send()
         .await
@@ -3228,7 +3240,7 @@ async fn phase_11d_multi_os_badges_same_uid_binding_and_os_arch_updates_e2e() {
 
     // Explicit OS mismatch push (linux-x64 -> KIDS-WIN-1) MUST be rejected with 400 Bad Request.
     let bad_push = client
-        .post(format!("{}/api/v1/updates/0.9.0/push", base))
+        .post(format!("{}/api/v1/updates/2.1.0/push", base))
         .bearer_auth(&bearer)
         .json(&json!({
             "machine_id": "KIDS-WIN-1",
@@ -3242,7 +3254,7 @@ async fn phase_11d_multi_os_badges_same_uid_binding_and_os_arch_updates_e2e() {
 
     // Broadcast push of linux-x64 delivers ONLY to KIDS-LINUX-1 and KIDS-LINUX-2!
     let lin_push: Value = client
-        .post(format!("{}/api/v1/updates/0.9.0/push", base))
+        .post(format!("{}/api/v1/updates/2.1.0/push", base))
         .bearer_auth(&bearer)
         .json(&json!({
             "machine_id": null,
@@ -3932,10 +3944,17 @@ async fn chunked_signed_agent_update_over_1mib_swaps_and_arms_restart() {
         }
     }
     assert!(applied, "Agent did not verify and swap chunked >1MiB update");
-    assert_eq!(
-        std::fs::read(agt_dir.join("guard-agent.exe.bak")).unwrap(),
-        b"OLD-BINARY-V1"
-    );
+    let has_bak = std::fs::read_dir(&agt_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("guard-agent.exe.bak.")
+                && std::fs::read(e.path()).unwrap_or_default() == b"OLD-BINARY-V1"
+        });
+    assert!(has_bak, "Expected randomized guard-agent.exe.bak.<uuid> backup file");
     assert!(engine_arc.lock().await.pending_update_restart().is_some());
     assert!(agt_shutdown.is_cancelled());
 
@@ -6925,4 +6944,974 @@ async fn proxy_detection_and_remote_lockdown_e2e() {
     server.shutdown().await;
     let _ = std::fs::remove_dir_all(&srv_dir);
     let _ = std::fs::remove_dir_all(&agt_dir);
+}
+
+#[tokio::test]
+async fn account_dispositions_prune_defaults_lockdown_exempt_and_homework_alert_app_name() {
+    let srv_dir = temp_test_dir("disp-e2e-srv");
+    let cfg = test_server_config(&srv_dir);
+    let server = start_server(cfg, srv_dir.clone())
+        .await
+        .expect("start server");
+    let base = format!("http://{}", server.http_addr);
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("http client");
+
+    let setup: Value = http
+        .post(format!("{}/api/v1/auth/setup", base))
+        .json(&json!({
+            "id": "parent_admin",
+            "display_name": "Admin Parent",
+            "password": "StrongPassword!1",
+            "enable_mfa": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = setup["token"].as_str().unwrap().to_string();
+    let auth_hdr = format!("Bearer {}", token);
+
+    // Seed a default Windows account row and verify prune_default_windows_accounts removes it.
+    server
+        .state
+        .store
+        .upsert_discovered_account(&guard_server::storage::DiscoveredAccountRecord {
+            machine_id: "DISP-PC".to_string(),
+            os_user_id: "S-1-5-21-1-2-3-501".to_string(),
+            username: "Guest".to_string(),
+            display_name: "Guest".to_string(),
+            is_admin: false,
+            group_sids: vec![],
+            bound_profile_id: None,
+            last_seen_epoch: 1_766_500_000,
+            os_family: Some(guard_policy::OsFamily::Windows),
+        })
+        .unwrap();
+    assert_eq!(server.state.store.prune_default_windows_accounts().unwrap(), 1);
+
+    // Seed an OS admin, a standard backup parent account, and a spare service account.
+    server
+        .state
+        .store
+        .upsert_discovered_account(&guard_server::storage::DiscoveredAccountRecord {
+            machine_id: "DISP-PC".to_string(),
+            os_user_id: "S-1-5-21-1-2-3-1001".to_string(),
+            username: "parent@example.com".to_string(),
+            display_name: "Parent MSA".to_string(),
+            is_admin: true,
+            group_sids: vec![ADMIN_GROUP_SID.to_string()],
+            bound_profile_id: None,
+            last_seen_epoch: 1_766_500_000,
+            os_family: Some(guard_policy::OsFamily::Windows),
+        })
+        .unwrap();
+    server
+        .state
+        .store
+        .upsert_discovered_account(&guard_server::storage::DiscoveredAccountRecord {
+            machine_id: "DISP-PC".to_string(),
+            os_user_id: "S-1-5-21-1-2-3-1020".to_string(),
+            username: "BackupParent".to_string(),
+            display_name: "Backup Parent".to_string(),
+            is_admin: false,
+            group_sids: vec!["S-1-5-32-545".to_string()],
+            bound_profile_id: None,
+            last_seen_epoch: 1_766_500_000,
+            os_family: Some(guard_policy::OsFamily::Windows),
+        })
+        .unwrap();
+    server
+        .state
+        .store
+        .upsert_discovered_account(&guard_server::storage::DiscoveredAccountRecord {
+            machine_id: "DISP-PC".to_string(),
+            os_user_id: "S-1-5-21-1-2-3-1021".to_string(),
+            username: "PrinterHelper".to_string(),
+            display_name: "Printer Helper".to_string(),
+            is_admin: false,
+            group_sids: vec!["S-1-5-32-545".to_string()],
+            bound_profile_id: None,
+            last_seen_epoch: 1_766_500_000,
+            os_family: Some(guard_policy::OsFamily::Windows),
+        })
+        .unwrap();
+
+    // Refuse downgrading OS Administrator.
+    let bad_admin = http
+        .post(format!("{}/api/v1/accounts/disposition", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "machine_id": "DISP-PC",
+            "os_user_id": "S-1-5-21-1-2-3-1001",
+            "disposition": "ignored"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_admin.status(), StatusCode::BAD_REQUEST);
+
+    // Mark BackupParent as manual ExemptAdmin.
+    let ok_exempt = http
+        .post(format!("{}/api/v1/accounts/disposition", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "machine_id": "DISP-PC",
+            "os_user_id": "S-1-5-21-1-2-3-1020",
+            "disposition": "exempt_admin",
+            "username": "BackupParent"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_exempt.status(), StatusCode::OK);
+
+    // Binding while manually overridden must be rejected with 400.
+    let (policy, _) = server.state.current_policy().unwrap();
+    let pid = policy.profiles[0].profile_id.clone();
+    let bind_while_ov = http
+        .post(format!("{}/api/v1/accounts/bind", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "machine_id": "DISP-PC",
+            "os_user_id": "S-1-5-21-1-2-3-1020",
+            "profile_id": pid,
+            "username": "BackupParent"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bind_while_ov.status(), StatusCode::BAD_REQUEST);
+
+    // Mark PrinterHelper as Ignored.
+    let ok_ign = http
+        .post(format!("{}/api/v1/accounts/disposition", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "machine_id": "DISP-PC",
+            "os_user_id": "S-1-5-21-1-2-3-1021",
+            "disposition": "ignored",
+            "username": "PrinterHelper"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_ign.status(), StatusCode::OK);
+
+    // Verify GET /api/v1/accounts reports exempt_source and unassigned query excludes overrides.
+    let accts: Value = http
+        .get(format!("{}/api/v1/accounts?machine_id=DISP-PC", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let arr = accts["accounts"].as_array().unwrap();
+    let os_row = arr.iter().find(|a| a["username"] == "parent@example.com").unwrap();
+    assert_eq!(os_row["status"], "exempt_admin");
+    assert_eq!(os_row["exempt_source"], "os");
+    let man_row = arr.iter().find(|a| a["username"] == "BackupParent").unwrap();
+    assert_eq!(man_row["status"], "exempt_admin");
+    assert_eq!(man_row["exempt_source"], "manual");
+    let ign_row = arr.iter().find(|a| a["username"] == "PrinterHelper").unwrap();
+    assert_eq!(ign_row["status"], "ignored");
+
+    let unassigned: Value = http
+        .get(format!("{}/api/v1/accounts?machine_id=DISP-PC&unassigned=true", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unassigned["accounts"].as_array().unwrap().len(), 0);
+
+    // Register a fake online agent sink for DISP-PC and verify RunLockdown includes both OS and manual exempt admins.
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(16);
+    let (raw_tx, _raw_rx) = tokio::sync::mpsc::channel(16);
+    server
+        .state
+        .agents
+        .register(guard_server::tunnel_server::ConnectedAgent {
+            machine_id: "DISP-PC".to_string(),
+            key_id: "key_disp".to_string(),
+            group_id: "default".to_string(),
+            cert_sha256: "deadbeef".to_string(),
+            peer_addr: "127.0.0.1:1".to_string(),
+            tx: cmd_tx,
+            raw_tx,
+            remote_viewer: Arc::new(tokio::sync::RwLock::new(None)),
+            cancel: CancellationToken::new(),
+        })
+        .await;
+    let ld_resp = http
+        .post(format!("{}/api/v1/machines/DISP-PC/lockdown", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "action": "verify" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ld_resp.status(), StatusCode::ACCEPTED);
+    match cmd_rx.recv().await.expect("lockdown cmd") {
+        guard_policy::GuardServerCommand::RunLockdown {
+            exempt_admin_accounts,
+            ..
+        } => {
+            assert!(exempt_admin_accounts.iter().any(|x| x == "parent@example.com"));
+            assert!(exempt_admin_accounts.iter().any(|x| x == "BackupParent"));
+        }
+        other => panic!("expected RunLockdown, got {:?}", other),
+    }
+
+    // Clear manual ExemptAdmin override back to unassigned.
+    let cleared = http
+        .post(format!("{}/api/v1/accounts/disposition", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "machine_id": "DISP-PC",
+            "os_user_id": "S-1-5-21-1-2-3-1020",
+            "disposition": "unassigned"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cleared.status(), StatusCode::OK);
+    let unassigned_after: Value = http
+        .get(format!("{}/api/v1/accounts?machine_id=DISP-PC&unassigned=true", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unassigned_after["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(unassigned_after["accounts"][0]["username"], "BackupParent");
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&srv_dir);
+}
+
+#[tokio::test]
+async fn remote_control_ws_rbac_origin_and_relay_e2e() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let srv_dir = temp_test_dir("remote-ws-e2e");
+    let cfg = test_server_config(&srv_dir);
+    let server = start_server(cfg, srv_dir.clone())
+        .await
+        .expect("start server");
+    let base = format!("http://{}", server.http_addr);
+    let ws_base = format!("ws://{}", server.http_addr);
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("http client");
+
+    let setup: Value = http
+        .post(format!("{}/api/v1/auth/setup", base))
+        .json(&json!({
+            "id": "parent_admin",
+            "display_name": "Admin Parent",
+            "password": "StrongPassword!1",
+            "enable_mfa": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let admin_token = setup["token"].as_str().unwrap().to_string();
+    let admin_hdr = format!("Bearer {}", admin_token);
+
+    // Create a Viewer parent and mint a session token to verify Admin-only RBAC on /remote-ws.
+    let _viewer_create = http
+        .post(format!("{}/api/v1/auth/parents", base))
+        .header("Authorization", &admin_hdr)
+        .json(&json!({
+            "id": "viewer_1",
+            "display_name": "Viewer Parent",
+            "password": "ViewerPassword!1",
+            "role": "viewer"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let viewer_login: Value = http
+        .post(format!("{}/api/v1/auth/login", base))
+        .json(&json!({
+            "id": "viewer_1",
+            "password": "ViewerPassword!1"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let viewer_token = viewer_login["token"].as_str().unwrap().to_string();
+
+    // 1. Offline machine returns 409 Conflict for Admin.
+    let offline_req = format!("{}/api/v1/machines/RC-PC/remote-ws", ws_base);
+    let mut r_off = offline_req.into_client_request().unwrap();
+    r_off
+        .headers_mut()
+        .insert("Authorization", admin_hdr.parse().unwrap());
+    let off_err = tokio_tungstenite::connect_async(r_off).await.unwrap_err();
+    match off_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status().as_u16(), 409);
+        }
+        other => panic!("expected 409 HTTP error for offline machine, got {:?}", other),
+    }
+
+    // 2. Register a mock online agent for RC-PC.
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(32);
+    let (raw_tx, mut raw_rx) = tokio::sync::mpsc::channel(32);
+    let remote_viewer = Arc::new(tokio::sync::RwLock::new(None::<guard_server::tunnel_server::RemoteViewerSink>));
+    server
+        .state
+        .agents
+        .register(guard_server::tunnel_server::ConnectedAgent {
+            machine_id: "RC-PC".to_string(),
+            key_id: "key_rc".to_string(),
+            group_id: "default".to_string(),
+            cert_sha256: "cafebabe".to_string(),
+            peer_addr: "127.0.0.1:2".to_string(),
+            tx: cmd_tx,
+            raw_tx,
+            remote_viewer: Arc::clone(&remote_viewer),
+            cancel: CancellationToken::new(),
+        })
+        .await;
+
+    // 3. Viewer role rejected with 403 Forbidden.
+    let mut r_view = format!("{}/api/v1/machines/RC-PC/remote-ws", ws_base)
+        .into_client_request()
+        .unwrap();
+    r_view.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", viewer_token).parse().unwrap(),
+    );
+    let view_err = tokio_tungstenite::connect_async(r_view).await.unwrap_err();
+    match view_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status().as_u16(), 403);
+        }
+        other => panic!("expected 403 for Viewer role, got {:?}", other),
+    }
+
+    // 4. Cross-origin Origin header rejected with 403 Forbidden (CSWSH protection).
+    let mut r_cors = format!("{}/api/v1/machines/RC-PC/remote-ws", ws_base)
+        .into_client_request()
+        .unwrap();
+    r_cors
+        .headers_mut()
+        .insert("Authorization", admin_hdr.parse().unwrap());
+    r_cors
+        .headers_mut()
+        .insert("Origin", "https://evil.example".parse().unwrap());
+    let cors_err = tokio_tungstenite::connect_async(r_cors).await.unwrap_err();
+    match cors_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status().as_u16(), 403);
+        }
+        other => panic!("expected 403 for cross-origin WS, got {:?}", other),
+    }
+
+    // 5. Admin connects cleanly and relays control + binary TerminalData frames.
+    let mut r_ok = format!("{}/api/v1/machines/RC-PC/remote-ws", ws_base)
+        .into_client_request()
+        .unwrap();
+    r_ok.headers_mut()
+        .insert("Authorization", admin_hdr.parse().unwrap());
+    let (mut ws, _resp) = tokio_tungstenite::connect_async(r_ok)
+        .await
+        .expect("admin remote-ws connect");
+
+    let ready_msg = ws.next().await.expect("ready msg").expect("ws ok");
+    let ready_json: Value = serde_json::from_str(ready_msg.to_text().unwrap()).unwrap();
+    assert_eq!(ready_json["type"], "session_ready");
+    assert_eq!(ready_json["machine_id"], "RC-PC");
+
+    // Send FsListDir and verify agent receives RemoteSession { FsListDir }.
+    ws.send(WsMsg::Text(
+        json!({ "type": "fs_list_dir", "req_id": 9, "path": "C:\\" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    match cmd_rx.recv().await.expect("cmd") {
+        guard_policy::GuardServerCommand::RemoteSession {
+            message: tether_core::ServerMessage::FsListDir { req_id, path },
+        } => {
+            assert_eq!(req_id, 9);
+            assert_eq!(path, "C:\\");
+        }
+        other => panic!("expected FsListDir, got {:?}", other),
+    }
+
+    // Send TermOpen and binary TerminalData.
+    ws.send(WsMsg::Text(
+        json!({ "type": "term_open", "session_id": 1, "shell": "powershell", "cols": 80, "rows": 24 })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        cmd_rx.recv().await.unwrap(),
+        guard_policy::GuardServerCommand::RemoteSession {
+            message: tether_core::ServerMessage::TermOpen { session_id: 1, .. }
+        }
+    ));
+
+    let term_frame = tether_core::WireFrame::terminal_data(1, b"echo hi\r\n");
+    ws.send(WsMsg::Binary(term_frame.to_ws_binary().into()))
+        .await
+        .unwrap();
+    let got_raw = raw_rx.recv().await.expect("raw terminal frame");
+    assert_eq!(got_raw.frame_type, tether_core::FrameType::TerminalData);
+
+    // Relay a TermOpened reply from agent back to browser WS.
+    {
+        let sink = remote_viewer.read().await.clone().expect("viewer sink");
+        sink.ctrl_tx
+            .send(
+                tether_core::WireFrame::control(&tether_core::ClientMessage::TermOpened {
+                    session_id: 1,
+                    shell: "powershell.exe".to_string(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    let reply_msg = ws.next().await.expect("term opened").expect("ws ok");
+    let reply_json: Value = serde_json::from_str(reply_msg.to_text().unwrap()).unwrap();
+    assert_eq!(reply_json["type"], "term_opened");
+
+    // Close browser WS and confirm automatic TermClose cleanup + audit entries.
+    ws.close(None).await.unwrap();
+    let cleanup = tokio::time::timeout(Duration::from_secs(2), cmd_rx.recv())
+        .await
+        .expect("cleanup timeout")
+        .expect("cleanup cmd");
+    assert!(matches!(
+        cleanup,
+        guard_policy::GuardServerCommand::RemoteSession {
+            message: tether_core::ServerMessage::TermClose { session_id: 1 }
+        }
+    ));
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let audit = server.state.store.list_audit(50).unwrap();
+    assert!(audit.iter().any(|e| e.action == "remote_session.started"));
+    assert!(audit.iter().any(|e| e.action == "remote_terminal.opened"));
+    assert!(audit.iter().any(|e| e.action == "remote_session.ended"));
+
+    // Verify /remote.html serves strict CSP HTML with embedded xterm assets.
+    let remote_html = http.get(format!("{}/remote.html", base)).send().await.unwrap();
+    assert_eq!(remote_html.status(), StatusCode::OK);
+    let body = remote_html.text().await.unwrap();
+    assert!(body.contains("remote.js"));
+    assert!(body.contains("vendor/xterm.js"));
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&srv_dir);
+}
+
+#[tokio::test]
+async fn phase1_security_hardening_headers_setup_ws_ssrf_and_discord() {
+    use futures_util::StreamExt;
+    use guard_server::config::DiscordAdapterConfig;
+    use tether_core::Ed25519SigningKey;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    // 1. Atomic initial parent creation (A2): concurrent calls allow only 1 admin.
+    let race_dir = temp_test_dir("p1-race");
+    let race_key = tether_core::MasterKey::from_raw_bytes([9u8; 32], tether_core::MasterKeySource::Memory);
+    let race_store = guard_server::storage::ServerStore::open(
+        &race_dir.join("race.db"),
+        &race_dir.join("snaps"),
+        race_key,
+    )
+    .expect("open race store");
+    let mut handles = Vec::new();
+    for i in 0..4 {
+        let s = race_store.clone();
+        handles.push(tokio::task::spawn_blocking(move || {
+            guard_server::auth::setup_initial_parent(
+                &s,
+                &format!("admin_{}", i),
+                "Admin",
+                "StrongPassword!1",
+                false,
+            )
+            .is_ok()
+        }));
+    }
+    let mut winners = 0;
+    for h in handles {
+        if h.await.expect("join") {
+            winners += 1;
+        }
+    }
+    assert_eq!(winners, 1, "Only one concurrent setup_initial_parent call may succeed");
+    assert_eq!(race_store.count_parents().unwrap(), 1);
+    let _ = std::fs::remove_dir_all(&race_dir);
+
+    // 2. Non-loopback setup token (A1), health redaction (A6), security headers (W1),
+    //    WS CSWSH/revocation/logout CSRF (W2), push SSRF, and Discord allowlist/replay (A3/A4).
+    let discord_key = Ed25519SigningKey::generate().expect("discord key");
+    let pubkey_env = "TETHERGUARD_P1_TEST_DISCORD_PUBKEY";
+    std::env::set_var(pubkey_env, discord_key.public_key_hex());
+
+    let srv_dir = temp_test_dir("p1-srv");
+    let mut cfg = test_server_config(&srv_dir);
+    cfg.server.trust_proxy_headers = true;
+    cfg.adapters.push.allowed_push_hosts = vec!["192.168.1.50".to_string()];
+    cfg.adapters.discord = DiscordAdapterConfig {
+        enabled: true,
+        webhook_url_env: "UNUSED".to_string(),
+        min_severity: Severity::Medium,
+        send_approval_requests: true,
+        interactive_bot_token_env: "UNUSED".to_string(),
+        interaction_public_key_env: pubkey_env.to_string(),
+        allowed_user_ids: vec!["111222".to_string()],
+    };
+
+    let server = start_server(cfg, srv_dir.clone())
+        .await
+        .expect("start phase1 server");
+    let base = format!("http://{}", server.http_addr);
+    let ws_base = format!("ws://{}", server.http_addr);
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("http client");
+
+    // 2a. Health omits version and signals setup_token_required for non-loopback XFF (A6/A1).
+    let health_resp = http
+        .get(format!("{}/api/v1/health", base))
+        .header("X-Forwarded-For", "203.0.113.5")
+        .send()
+        .await
+        .expect("health");
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    // W1 security headers on plain HTTP (no HSTS).
+    assert_eq!(
+        health_resp.headers().get("x-frame-options").and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert_eq!(
+        health_resp.headers().get("referrer-policy").and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    assert_eq!(
+        health_resp.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert!(health_resp.headers().get("permissions-policy").is_some());
+    assert!(health_resp.headers().get("strict-transport-security").is_none());
+    let health_json: Value = health_resp.json().await.expect("health json");
+    assert!(health_json.get("version").is_none(), "health must omit version");
+    assert_eq!(health_json["setup_required"], true);
+    assert_eq!(health_json["setup_token_required"], true);
+
+    // W1 CSP includes frame-ancestors 'none' on index.html.
+    let idx = http.get(format!("{}/", base)).send().await.expect("index");
+    let csp = idx
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(csp.contains("frame-ancestors 'none'"));
+    assert!(csp.contains("base-uri 'self'"));
+    assert!(csp.contains("form-action 'self'"));
+
+    // 2b. Non-loopback setup rejected without setup token, succeeds with setup.token (A1).
+    let token_path = srv_dir.join("setup.token");
+    let setup_token = std::fs::read_to_string(&token_path)
+        .expect("setup.token written")
+        .trim()
+        .to_string();
+    assert!(!setup_token.is_empty());
+
+    let denied_setup = http
+        .post(format!("{}/api/v1/auth/setup", base))
+        .header("X-Forwarded-For", "203.0.113.5")
+        .json(&json!({
+            "id": "parent_admin",
+            "display_name": "Parent",
+            "password": "StrongPassword!1",
+            "enable_mfa": false
+        }))
+        .send()
+        .await
+        .expect("denied setup");
+    assert_eq!(denied_setup.status(), StatusCode::FORBIDDEN);
+
+    let ok_setup = http
+        .post(format!("{}/api/v1/auth/setup", base))
+        .header("X-Forwarded-For", "203.0.113.5")
+        .json(&json!({
+            "id": "parent_admin",
+            "display_name": "Parent",
+            "password": "StrongPassword!1",
+            "enable_mfa": false,
+            "setup_token": setup_token
+        }))
+        .send()
+        .await
+        .expect("ok setup");
+    assert_eq!(ok_setup.status(), StatusCode::OK);
+    let cookie_val = ok_setup
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let setup_json: Value = ok_setup.json().await.expect("setup json");
+    let token = setup_json["token"].as_str().expect("token").to_string();
+    assert!(!token_path.exists(), "setup.token must be deleted after setup");
+
+    // 2c. Logout CSRF (W2): cookie logout requires X-Requested-With; Bearer logout does not.
+    let csrf_logout = http
+        .post(format!("{}/api/v1/auth/logout", base))
+        .header("Cookie", &cookie_val)
+        .send()
+        .await
+        .expect("csrf logout");
+    assert_eq!(csrf_logout.status(), StatusCode::FORBIDDEN);
+
+    // 2d. WS CSWSH & cookie Origin requirement (W2).
+    let mut r_cross = format!("{}/api/v1/ws", ws_base).into_client_request().unwrap();
+    r_cross.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", token).parse().unwrap(),
+    );
+    r_cross
+        .headers_mut()
+        .insert("Origin", "https://evil.example".parse().unwrap());
+    assert!(tokio_tungstenite::connect_async(r_cross).await.is_err());
+
+    let mut r_cookie_no_origin = format!("{}/api/v1/ws", ws_base).into_client_request().unwrap();
+    r_cookie_no_origin
+        .headers_mut()
+        .insert("Cookie", cookie_val.parse().unwrap());
+    assert!(tokio_tungstenite::connect_async(r_cookie_no_origin).await.is_err());
+
+    // Open a valid Bearer WS and verify live revocation closes it (W2).
+    let mut r_ok = format!("{}/api/v1/ws", ws_base).into_client_request().unwrap();
+    r_ok.headers_mut()
+        .insert("Authorization", format!("Bearer {}", token).parse().unwrap());
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(r_ok)
+        .await
+        .expect("valid ws connect");
+
+    // Bearer logout without X-Requested-With succeeds AND closes the live WS stream.
+    let bearer_logout = http
+        .post(format!("{}/api/v1/auth/logout", base))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("bearer logout");
+    assert_eq!(bearer_logout.status(), StatusCode::OK);
+
+    let ws_closed = tokio::time::timeout(Duration::from_secs(2), ws_stream.next()).await;
+    match ws_closed {
+        Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))) | Ok(None) => {}
+        other => panic!("Expected WS close after session revocation, got {:?}", other),
+    }
+
+    // Re-login to obtain a fresh Bearer token for push-token SSRF checks.
+    let login_json: Value = http
+        .post(format!("{}/api/v1/auth/login", base))
+        .json(&json!({
+            "id": "parent_admin",
+            "password": "StrongPassword!1"
+        }))
+        .send()
+        .await
+        .expect("login")
+        .json()
+        .await
+        .expect("login json");
+    let fresh_token = login_json["token"].as_str().expect("fresh token").to_string();
+
+    for bad_ep in [
+        "http://ntfy.example.com/topic",
+        "https://127.0.0.1/topic",
+        "https://169.254.169.254/latest/meta-data",
+        "https://192.168.1.5/topic",
+        "https://localhost/topic",
+    ] {
+        let r = http
+            .post(format!("{}/api/v1/auth/push-token", base))
+            .bearer_auth(&fresh_token)
+            .json(&json!({ "provider": "unifiedpush", "endpoint": bad_ep }))
+            .send()
+            .await
+            .expect("bad push token");
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "expected 400 for {}", bad_ep);
+    }
+    for ok_ep in ["https://ntfy.example.com/topic", "https://192.168.1.50/topic"] {
+        let r = http
+            .post(format!("{}/api/v1/auth/push-token", base))
+            .bearer_auth(&fresh_token)
+            .json(&json!({ "provider": "unifiedpush", "endpoint": ok_ep }))
+            .send()
+            .await
+            .expect("ok push token");
+        assert_eq!(r.status(), StatusCode::OK, "expected 200 for {}", ok_ep);
+    }
+
+    // 2e. Discord timestamp freshness (A4), replay dedupe (A4), and user allowlist (A3).
+    let sign_discord = |ts: &str, body: &[u8]| {
+        let mut msg = ts.as_bytes().to_vec();
+        msg.extend_from_slice(body);
+        discord_key.sign_hex(&msg)
+    };
+    let ping_body = br#"{"type":1}"#;
+    let stale_ts = "1700000000";
+    let stale_sig = sign_discord(stale_ts, ping_body);
+    let r_stale = http
+        .post(format!("{}/api/v1/adapters/discord/interactions", base))
+        .header("X-Signature-Ed25519", stale_sig)
+        .header("X-Signature-Timestamp", stale_ts)
+        .body(ping_body.to_vec())
+        .send()
+        .await
+        .expect("stale discord");
+    assert_eq!(r_stale.status(), StatusCode::UNAUTHORIZED);
+
+    let now_ts = now_unix_epoch().to_string();
+    let unlisted_body = serde_json::to_vec(&json!({
+        "id": "disc-unlisted-1",
+        "type": 3,
+        "member": { "user": { "id": "999999", "username": "Stranger" } },
+        "data": { "custom_id": "tg:action:kid_younger:lock" }
+    }))
+    .unwrap();
+    let unlisted_sig = sign_discord(&now_ts, &unlisted_body);
+    let r_unlisted = http
+        .post(format!("{}/api/v1/adapters/discord/interactions", base))
+        .header("X-Signature-Ed25519", &unlisted_sig)
+        .header("X-Signature-Timestamp", &now_ts)
+        .body(unlisted_body.clone())
+        .send()
+        .await
+        .expect("unlisted discord");
+    assert_eq!(r_unlisted.status(), StatusCode::FORBIDDEN);
+
+    // Replaying the same interaction id must fail with 401.
+    let r_replay = http
+        .post(format!("{}/api/v1/adapters/discord/interactions", base))
+        .header("X-Signature-Ed25519", &unlisted_sig)
+        .header("X-Signature-Timestamp", &now_ts)
+        .body(unlisted_body)
+        .send()
+        .await
+        .expect("replay discord");
+    assert_eq!(r_replay.status(), StatusCode::UNAUTHORIZED);
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&srv_dir);
+    std::env::remove_var(pubkey_env);
+
+    // 2f. HTTPS response sets Strict-Transport-Security (W1).
+    let tls_dir = temp_test_dir("p1-tls");
+    let mut tls_cfg = test_server_config(&tls_dir);
+    tls_cfg.server.tls.enabled = true;
+    tls_cfg.server.tls.auto_acme = false;
+    let tls_server = start_server(tls_cfg, tls_dir.clone())
+        .await
+        .expect("start tls server");
+    let https_client = reqwest::Client::builder()
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .expect("https client");
+    let h_resp = https_client
+        .get(format!("https://{}/api/v1/health", tls_server.http_addr))
+        .send()
+        .await
+        .expect("https health");
+    assert_eq!(
+        h_resp.headers().get("strict-transport-security").and_then(|v| v.to_str().ok()),
+        Some("max-age=31536000; includeSubDomains")
+    );
+    tls_server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tls_dir);
+}
+
+#[tokio::test]
+async fn phase4_fleet_enrollment_defaults_alerts_and_idle_timeout() {
+    let srv_dir = temp_test_dir("p4-fleet");
+    let mut cfg = test_server_config(&srv_dir);
+    cfg.server.tls.enabled = false;
+    let server = start_server(cfg, srv_dir.clone()).await.expect("start server");
+    let base = format!("http://{}", server.http_addr);
+    let tunnel_addr = server.tunnel_addr.to_string();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // Setup initial parent and obtain bearer token.
+    let setup_resp = http
+        .post(format!("{}/api/v1/auth/setup", base))
+        .json(&json!({
+            "id": "p4_admin",
+            "display_name": "Parent",
+            "password": "StrongPassword!123",
+            "enable_mfa": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(setup_resp.status(), StatusCode::OK);
+    let login_resp = http
+        .post(format!("{}/api/v1/auth/login", base))
+        .json(&json!({
+            "id": "p4_admin",
+            "password": "StrongPassword!123",
+            "device_label": "Phase4 Test"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let login_json: Value = login_resp.json().await.unwrap();
+    let auth_hdr = format!("Bearer {}", login_json["token"].as_str().unwrap());
+
+    // Mint a fleet enrollment profile WITHOUT specifying enrollment_ttl_hours or max_enrollments.
+    let fleet_resp = http
+        .post(format!("{}/api/v1/machines/enroll", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "device_name": "",
+            "use_hostname": true,
+            "label": "phase4-default-cap",
+            "server_addr": tunnel_addr,
+            "auto_persist": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fleet_resp.status(), StatusCode::OK);
+    let fleet_json: Value = fleet_resp.json().await.unwrap();
+    assert_eq!(
+        fleet_json["key_record"]["max_enrollments"],
+        json!(tether_core::DEFAULT_MAX_ENROLLMENTS)
+    );
+    assert!(fleet_json["key_record"]["enrollment_expires_at"].as_u64().is_some());
+    let fleet_key_id = fleet_json["key_record"]["id"].as_str().unwrap().to_string();
+    let fleet_stamped =
+        tether_core::verify_profile_input(fleet_json["profile_json"].as_str().unwrap())
+            .expect("verify fleet profile");
+
+    // 1. Successful fleet enrollment must emit AlertTriggered / fleet_device_enrolled.
+    let fleet_hello = |hostname: &str, uid: &str| {
+        let fs = fleet_stamped.clone();
+        let addr = tunnel_addr.clone();
+        let h = hostname.to_string();
+        let u = uid.to_string();
+        async move {
+            let tls_cfg = tether_core::build_tls_client_config_for_stamped(&fs).unwrap();
+            let mut framed = tether_core::tunnel::connect_mtls(
+                &addr,
+                &fs.server_sni,
+                tls_cfg,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("connect fleet mTLS");
+            framed
+                .send_frame(
+                    &tether_core::WireFrame::control(&guard_policy::GuardAgentEvent::Hello {
+                        machine_id: h.clone(),
+                        agent_version: "1.1.0".to_string(),
+                        active_revision_id: None,
+                        hostname: Some(h),
+                        hardware_machine_id: Some(u),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let frame = framed
+                .recv_frame_with_timeout(Duration::from_secs(5))
+                .await
+                .expect("recv frame")
+                .expect("expected command frame");
+            frame
+                .parse_control::<guard_policy::GuardServerCommand>()
+                .expect("parse command")
+        }
+    };
+
+    match fleet_hello("P4-KID-LAPTOP", "4444444444444444").await {
+        guard_policy::GuardServerCommand::EnrollIdentity { device_name, .. } => {
+            assert_eq!(device_name, "P4-KID-LAPTOP");
+        }
+        other => panic!("expected EnrollIdentity, got {:?}", other),
+    }
+
+    // 2. Expire the fleet key and verify denied enrollment emits TamperDetected / fleet_enrollment_denied.
+    {
+        let mut pki = server.state.pki.lock().unwrap();
+        assert!(pki.set_enrollment_expires_at_for_test(&fleet_key_id, Some(1)));
+    }
+    match fleet_hello("P4-ROGUE-LAPTOP", "5555555555555555").await {
+        guard_policy::GuardServerCommand::Revoked { reason } => {
+            assert!(
+                reason.to_lowercase().contains("expired"),
+                "unexpected revocation reason: {}",
+                reason
+            );
+        }
+        other => panic!("expected Revoked for expired fleet key, got {:?}", other),
+    }
+
+    // Verify both persisted alerts via the REST API.
+    let alerts_resp = http
+        .get(format!("{}/api/v1/alerts", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alerts_resp.status(), StatusCode::OK);
+    let alerts_json: Value = alerts_resp.json().await.unwrap();
+    let alerts = alerts_json["alerts"].as_array().expect("alerts array");
+    assert!(
+        alerts.iter().any(|a| {
+            a["event_kind"] == "AlertTriggered" && a["rule_id"] == "fleet_device_enrolled"
+        }),
+        "expected fleet_device_enrolled alert in {:?}",
+        alerts
+    );
+    assert!(
+        alerts.iter().any(|a| {
+            a["event_kind"] == "TamperDetected" && a["rule_id"] == "fleet_enrollment_denied"
+        }),
+        "expected fleet_enrollment_denied alert in {:?}",
+        alerts
+    );
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&srv_dir);
 }

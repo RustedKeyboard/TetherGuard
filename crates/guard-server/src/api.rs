@@ -13,21 +13,23 @@ use crate::auth::{
 use crate::error::ServerError;
 use crate::event_bus::ServerEvent;
 use crate::state::AppState;
-use crate::storage::{EncryptedBackupBundle, ParentRecord};
+use crate::storage::{DiscoveredAccountRecord, EncryptedBackupBundle, ParentRecord};
 use crate::templates::{available_targets, host_default_target_id, load_agent_template};
 use crate::tunnel_server::{
     broadcast_offline_totp_secret, broadcast_policy_update, broadcast_rules_update,
     credit_and_sync_pool_bonus, current_local_date_str, issue_and_push_allow_installs_token,
-    push_signed_agent_update, send_homework_toggle,
+    push_signed_agent_update, send_homework_toggle, RemoteViewerSink,
 };
 use axum::body::Bytes;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, SET_COOKIE,
-    X_CONTENT_TYPE_OPTIONS,
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG,
+    REFERRER_POLICY, SET_COOKIE, STRICT_TRANSPORT_SECURITY, X_CONTENT_TYPE_OPTIONS,
+    X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -37,24 +39,54 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use futures_util::stream::{Stream, StreamExt};
 use guard_policy::{
-    bound_account_matches, evaluate_budget, is_builtin_admin_or_system_sid,
-    is_exempt_admin_or_system, normalize_sid, parse_update_target, AgentUpdateManifest,
-    BindingSource, BoundAccount, DiscoveredAccount, DnsProxyConfig, LocalDate,
-    OfflineTotpVerifier, PolicyDocument, RulesDocument, SignedAgentUpdate,
+    account_override_matches, bound_account_matches, evaluate_budget, find_account_override,
+    is_builtin_admin_or_system_sid, is_default_windows_account_sid_or_name,
+    is_exempt_admin_or_system, normalize_sid, parse_update_target, AccountOverride,
+    AccountOverrideMode, AgentUpdateManifest, BindingSource, BoundAccount, DiscoveredAccount,
+    DnsProxyConfig, GuardServerCommand, LocalDate, OfflineTotpVerifier, PolicyDocument,
+    RulesDocument, SignedAgentUpdate,
 };
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashSet;
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tether_core::{encode_profile_uri, sha256_hex, DesktopCodec};
+use tether_core::{encode_profile_uri, sha256_hex, DesktopCodec, FrameType, ServerMessage, WireFrame};
+use tokio::sync::mpsc;
 use uuid::Uuid;
+
+static NEXT_REMOTE_VIEWER_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(RustEmbed)]
 #[folder = "ui/"]
 struct EmbeddedUi;
 
-const UI_CSP: &str = "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'";
+const UI_CSP: &str = "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+
+async fn apply_security_headers(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+    if cookie_is_secure(&state) {
+        headers.insert(
+            STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
+    resp
+}
 
 /// Build the complete Axum router with all `/api/v1/*` endpoints, SSE/WebSocket streams,
 /// and the zero-CDN embedded parent web dashboard.
@@ -90,6 +122,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/accounts", get(get_accounts))
         .route("/api/v1/accounts/bind", post(post_bind_account))
         .route("/api/v1/accounts/unbind", post(post_unbind_account))
+        .route("/api/v1/accounts/disposition", post(post_account_disposition))
         .route("/api/v1/policy", get(get_policy).put(put_policy))
         .route("/api/v1/profiles", post(post_create_profile))
         .route("/api/v1/profiles/{profile_id}", delete(delete_profile))
@@ -127,6 +160,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/machines/{machine_id}/lockdown",
             post(post_machine_lockdown),
+        )
+        .route(
+            "/api/v1/machines/{machine_id}/remote-ws",
+            get(machine_remote_ws),
         )
         .route("/api/v1/alerts", get(get_alerts))
         .route("/api/v1/alerts/{id}/ack", post(post_ack_alert))
@@ -181,11 +218,17 @@ pub fn build_router(state: AppState) -> Router {
     if state.config.server.serve_embedded_ui {
         router = router
             .route("/", get(serve_index))
+            .route("/remote.html", get(serve_remote))
             .route("/favicon.ico", get(serve_favicon))
             .route("/assets/{*path}", get(serve_asset));
     }
 
-    router.with_state(state)
+    router
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            apply_security_headers,
+        ))
+        .with_state(state)
 }
 
 fn require_auth(
@@ -316,6 +359,10 @@ fn embedded_short_hash(path: &str) -> Option<String> {
     Some(hex::encode(&hash[..6]))
 }
 
+async fn serve_remote() -> Response {
+    serve_embedded_file("remote.html")
+}
+
 fn serve_embedded_file(path: &str) -> Response {
     let Some(asset) = EmbeddedUi::get(path) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -352,6 +399,39 @@ fn serve_embedded_file(path: &str) -> Response {
             );
         }
         html.into_bytes()
+    } else if path == "remote.html" {
+        let mut html = String::from_utf8_lossy(&asset.data).into_owned();
+        if let Some(h) = embedded_short_hash("styles.css") {
+            html = html.replace(
+                "href=\"/assets/styles.css\"",
+                &format!("href=\"/assets/styles.css?v={}\"", h),
+            );
+        }
+        if let Some(h) = embedded_short_hash("vendor/xterm.css") {
+            html = html.replace(
+                "href=\"/assets/vendor/xterm.css\"",
+                &format!("href=\"/assets/vendor/xterm.css?v={}\"", h),
+            );
+        }
+        if let Some(h) = embedded_short_hash("vendor/xterm.js") {
+            html = html.replace(
+                "src=\"/assets/vendor/xterm.js\"",
+                &format!("src=\"/assets/vendor/xterm.js?v={}\"", h),
+            );
+        }
+        if let Some(h) = embedded_short_hash("vendor/xterm-addon-fit.js") {
+            html = html.replace(
+                "src=\"/assets/vendor/xterm-addon-fit.js\"",
+                &format!("src=\"/assets/vendor/xterm-addon-fit.js?v={}\"", h),
+            );
+        }
+        if let Some(h) = embedded_short_hash("remote.js") {
+            html = html.replace(
+                "src=\"/assets/remote.js\"",
+                &format!("src=\"/assets/remote.js?v={}\"", h),
+            );
+        }
+        html.into_bytes()
     } else {
         asset.data.into_owned()
     };
@@ -379,12 +459,35 @@ fn serve_embedded_file(path: &str) -> Response {
 // Health & Authentication
 // ---------------------------------------------------------------------------
 
-async fn health(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ServerError> {
+fn is_loopback_request(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    trust_proxy_headers: bool,
+) -> bool {
+    let peer_loopback = peer.map(|p| p.ip().is_loopback()).unwrap_or(false);
+    let client_ip = extract_client_ip(headers, peer, trust_proxy_headers);
+    let client_loopback = client_ip
+        .parse::<IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false);
+    peer_loopback && client_loopback
+}
+
+async fn health(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Result<Json<serde_json::Value>, ServerError> {
     let setup_required = state.store.count_parents()? == 0;
+    let is_loopback = is_loopback_request(
+        &headers,
+        peer.map(|p| p.0 .0),
+        state.config.server.trust_proxy_headers,
+    );
     Ok(Json(json!({
         "ok": true,
         "setup_required": setup_required,
-        "version": env!("CARGO_PKG_VERSION"),
+        "setup_token_required": setup_required && !is_loopback,
     })))
 }
 
@@ -395,12 +498,62 @@ struct SetupRequest {
     password: String,
     #[serde(default)]
     enable_mfa: bool,
+    #[serde(default)]
+    setup_token: Option<String>,
 }
 
 async fn auth_setup(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<SetupRequest>,
 ) -> Result<Response, ServerError> {
+    let peer_addr = peer.map(|p| p.0 .0);
+    let client_ip = extract_client_ip(
+        &headers,
+        peer_addr,
+        state.config.server.trust_proxy_headers,
+    );
+    let rate_keys = vec![format!("setup_ip:{}", client_ip)];
+    check_rate_limit(
+        &state,
+        &rate_keys,
+        "Too many failed setup attempts; please try again later",
+    )?;
+
+    if !is_loopback_request(&headers, peer_addr, state.config.server.trust_proxy_headers) {
+        let supplied = req
+            .setup_token
+            .as_deref()
+            .or_else(|| headers.get("x-setup-token").and_then(|v| v.to_str().ok()))
+            .map(str::trim)
+            .unwrap_or("");
+        let expected = state
+            .setup_token
+            .lock()
+            .map_err(|_| ServerError::Internal("Setup token mutex poisoned".to_string()))?
+            .clone();
+        let valid = match expected {
+            Some(ref exp) if !supplied.is_empty() => {
+                constant_time_eq::constant_time_eq(supplied.as_bytes(), exp.as_bytes())
+            }
+            _ => false,
+        };
+        if !valid {
+            record_rate_limit_failure(
+                &state,
+                &rate_keys,
+                "setup_rate_limited",
+                &client_ip,
+                json!({ "reason": "invalid_or_missing_setup_token" }),
+            );
+            return Err(ServerError::Forbidden(
+                "First-run setup from a non-loopback address requires the one-time setup token (see server console or <data-dir>/setup.token)"
+                    .to_string(),
+            ));
+        }
+    }
+
     let (parent, otpauth_uri, qr_svg) = setup_initial_parent(
         &state.store,
         &req.id,
@@ -408,6 +561,12 @@ async fn auth_setup(
         &req.password,
         req.enable_mfa,
     )?;
+
+    if let Ok(mut tok_slot) = state.setup_token.lock() {
+        *tok_slot = None;
+    }
+    let _ = std::fs::remove_file(state.data_dir.join("setup.token"));
+    clear_rate_limit(&state, &rate_keys);
 
     let now = now_unix_epoch();
     let (raw_token, expires_at) = mint_session_for_parent(
@@ -547,7 +706,23 @@ async fn auth_logout(
     headers: HeaderMap,
 ) -> Result<Response, ServerError> {
     if let Ok(parent) = authenticate_headers(&state.store, &headers) {
+        if parent.via_cookie {
+            let csrf_ok = headers
+                .get("x-requested-with")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.eq_ignore_ascii_case("TetherGuard"))
+                .unwrap_or(false);
+            if !csrf_ok {
+                return Err(ServerError::Forbidden(
+                    "Missing X-Requested-With: TetherGuard CSRF header for cookie-authenticated logout"
+                        .to_string(),
+                ));
+            }
+        }
         let _ = state.store.revoke_session(&parent.session_token_sha256);
+        let _ = state
+            .revoked_sessions_tx
+            .send(parent.session_token_sha256.clone());
         let _ = state.record_audit(
             &parent.id,
             &parent.display_name,
@@ -879,6 +1054,7 @@ async fn auth_revoke_session(
             token_sha256
         )));
     }
+    let _ = state.revoked_sessions_tx.send(token_sha256.clone());
     state.record_audit(
         &actor.id,
         &actor.display_name,
@@ -934,11 +1110,10 @@ async fn auth_register_push_token(
         })));
     }
 
-    if !clean_endpoint.starts_with("https://") && !clean_endpoint.starts_with("http://") {
-        return Err(ServerError::BadRequest(
-            "Push endpoint must be an http:// or https:// URL".to_string(),
-        ));
-    }
+    crate::adapters::push::validate_push_endpoint_url(
+        &clean_endpoint,
+        &state.config.adapters.push.allowed_push_hosts,
+    )?;
 
     state.store.upsert_push_token(
         &actor.session_token_sha256,
@@ -996,7 +1171,10 @@ async fn get_overview(
     let discovered_accounts = state.store.list_discovered_accounts(None, false)?;
     let unassigned_count = discovered_accounts
         .iter()
-        .filter(|a| !a.is_admin && a.bound_profile_id.is_none())
+        .filter(|a| {
+            is_default_windows_account_sid_or_name(&a.os_user_id, &a.username).is_none()
+                && classify_discovered_account(&policy, a).0 == "unassigned"
+        })
         .count();
     let snaps = state.store.list_snapshots(200)?;
     let audit_valid = state.store.verify_audit_chain()?;
@@ -1877,15 +2055,60 @@ async fn post_machine_lockdown(
         ));
     }
 
+    let (policy, _) = state.current_policy()?;
     let accounts = state.store.list_discovered_accounts(Some(&mid), false)?;
     let mut kid_accounts: Vec<String> = Vec::new();
-    for acct in accounts {
-        if acct.is_admin || acct.bound_profile_id.is_none() {
+    let mut exempt_admin_accounts: Vec<String> = Vec::new();
+    for acct in &accounts {
+        if is_default_windows_account_sid_or_name(&acct.os_user_id, &acct.username).is_some() {
             continue;
         }
+        let (status, _) = classify_discovered_account(&policy, acct);
         let u = acct.username.trim();
-        if !u.is_empty() && !kid_accounts.iter().any(|x| x.eq_ignore_ascii_case(u)) {
-            kid_accounts.push(u.to_string());
+        let label = if !u.is_empty() {
+            u
+        } else {
+            acct.os_user_id.trim()
+        };
+        if label.is_empty() {
+            continue;
+        }
+        match status {
+            "bound" => {
+                if !u.is_empty() && !kid_accounts.iter().any(|x| x.eq_ignore_ascii_case(u)) {
+                    kid_accounts.push(u.to_string());
+                }
+            }
+            "exempt_admin" => {
+                if !exempt_admin_accounts
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(label))
+                {
+                    exempt_admin_accounts.push(label.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    for ov in &policy.account_overrides {
+        if ov.mode != AccountOverrideMode::ExemptAdmin {
+            continue;
+        }
+        let norm_sid = normalize_sid(&ov.sid);
+        if !account_override_matches(ov, &mid, &norm_sid) {
+            continue;
+        }
+        let label = if !ov.username.trim().is_empty() {
+            ov.username.trim()
+        } else {
+            ov.sid.trim()
+        };
+        if !label.is_empty()
+            && !exempt_admin_accounts
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(label))
+        {
+            exempt_admin_accounts.push(label.to_string());
         }
     }
 
@@ -1894,6 +2117,7 @@ async fn post_machine_lockdown(
         request_id: request_id.clone(),
         action: req.action,
         kid_accounts: kid_accounts.clone(),
+        exempt_admin_accounts: exempt_admin_accounts.clone(),
         allow_lan_dns: req.allow_lan_dns,
         block_all_downloads: req.block_all_downloads,
         allowed_extension_ids: req.allowed_extension_ids.clone(),
@@ -1916,6 +2140,7 @@ async fn post_machine_lockdown(
             "request_id": request_id,
             "action": req.action.as_str(),
             "kid_accounts": kid_accounts,
+            "exempt_admin_accounts": exempt_admin_accounts,
             "allow_lan_dns": req.allow_lan_dns,
             "block_all_downloads": req.block_all_downloads,
             "allowed_extension_ids": req.allowed_extension_ids,
@@ -2269,21 +2494,41 @@ async fn events_sse(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ServerError> {
-    let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
+    let actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
     let rx = state.event_bus.subscribe();
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    if let Ok(json_str) = serde_json::to_string(&ev) {
-                        return Some((Ok(SseEvent::default().data(json_str)), rx));
+    let revoked_rx = state.revoked_sessions_tx.subscribe();
+    let session_hash = actor.session_token_sha256;
+    let stream = futures_util::stream::unfold(
+        (rx, revoked_rx, session_hash),
+        |(mut rx, mut revoked_rx, session_hash)| async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    rev = revoked_rx.recv() => {
+                        match rev {
+                            Ok(h) if h == session_hash => return None,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            _ => continue,
+                        }
+                    }
+                    ev = rx.recv() => {
+                        match ev {
+                            Ok(ev) => {
+                                if let Ok(json_str) = serde_json::to_string(&ev) {
+                                    return Some((
+                                        Ok(SseEvent::default().data(json_str)),
+                                        (rx, revoked_rx, session_hash),
+                                    ));
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
             }
-        }
-    });
+        },
+    );
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
 
@@ -2292,11 +2537,34 @@ async fn events_ws(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ServerError> {
-    let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
+    if !is_same_origin_ws(&headers, state.config.server.trust_proxy_headers, false) {
+        return Err(ServerError::Forbidden(
+            "Cross-origin WebSocket upgrade rejected".to_string(),
+        ));
+    }
+    let actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
+    if actor.via_cookie
+        && !is_same_origin_ws(&headers, state.config.server.trust_proxy_headers, true)
+    {
+        return Err(ServerError::Forbidden(
+            "Cookie-authenticated WebSocket requires a same-origin Origin header".to_string(),
+        ));
+    }
     let bus = state.event_bus.clone();
     let restart_requested = state.restart_requested.clone();
     let restart_notify = state.restart_notify.clone();
-    Ok(ws.on_upgrade(move |socket| drive_ws(socket, bus, restart_requested, restart_notify)))
+    let revoked_rx = state.revoked_sessions_tx.subscribe();
+    let session_hash = actor.session_token_sha256;
+    Ok(ws.on_upgrade(move |socket| {
+        drive_ws(
+            socket,
+            bus,
+            restart_requested,
+            restart_notify,
+            revoked_rx,
+            session_hash,
+        )
+    }))
 }
 
 async fn drive_ws(
@@ -2304,6 +2572,8 @@ async fn drive_ws(
     bus: crate::event_bus::EventBus,
     restart_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
     restart_notify: std::sync::Arc<tokio::sync::Notify>,
+    mut revoked_rx: tokio::sync::broadcast::Receiver<String>,
+    session_hash: String,
 ) {
     let mut rx = bus.subscribe();
     loop {
@@ -2312,6 +2582,15 @@ async fn drive_ws(
             break;
         }
         tokio::select! {
+            biased;
+            rev = revoked_rx.recv() => {
+                if let Ok(h) = rev {
+                    if h == session_hash {
+                        let _ = socket.send(WsMessage::Close(None)).await;
+                        break;
+                    }
+                }
+            }
             _ = restart_notify.notified() => {
                 if restart_requested.load(std::sync::atomic::Ordering::SeqCst) {
                     let _ = socket.send(WsMessage::Close(None)).await;
@@ -2389,44 +2668,74 @@ struct AccountsQuery {
     unassigned: bool,
 }
 
+/// Classify a discovered account against the active policy into `(status, exempt_source)`.
+/// `exempt_source` is `Some("os")` for OS-detected Administrators, `Some("manual")` for manual
+/// `policy.account_overrides`, and `None` for bound or unassigned accounts.
+fn classify_discovered_account(
+    policy: &PolicyDocument,
+    a: &DiscoveredAccountRecord,
+) -> (&'static str, Option<&'static str>) {
+    let check = DiscoveredAccount {
+        sid: a.os_user_id.clone(),
+        username: a.username.clone(),
+        machine_id: a.machine_id.clone(),
+        is_admin: a.is_admin,
+        group_sids: a.group_sids.clone(),
+    };
+    if a.is_admin || is_exempt_admin_or_system(&check).is_some() {
+        return ("exempt_admin", Some("os"));
+    }
+    if let Some(ov) = find_account_override(policy, &a.machine_id, &a.os_user_id) {
+        return match ov.mode {
+            AccountOverrideMode::ExemptAdmin => ("exempt_admin", Some("manual")),
+            AccountOverrideMode::Ignored => ("ignored", Some("manual")),
+        };
+    }
+    if a.bound_profile_id.is_some() {
+        ("bound", None)
+    } else {
+        ("unassigned", None)
+    }
+}
+
 async fn get_accounts(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<AccountsQuery>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
     let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
+    let (policy, _) = state.current_policy()?;
     let accounts = state
         .store
-        .list_discovered_accounts(q.machine_id.as_deref(), q.unassigned)?;
+        .list_discovered_accounts(q.machine_id.as_deref(), false)?;
     let machines = state.store.list_machines().unwrap_or_default();
-    let items: Vec<serde_json::Value> = accounts
-        .into_iter()
-        .map(|a| {
-            let status = if a.is_admin {
-                "exempt_admin"
-            } else if a.bound_profile_id.is_some() {
-                "bound"
-            } else {
-                "unassigned"
-            };
-            let machine = machines.iter().find(|m| m.machine_id == a.machine_id);
-            let os_family = a.os_family.or_else(|| machine.and_then(|m| m.os_family));
-            let arch = machine.and_then(|m| m.arch.clone());
-            json!({
-                "machine_id": a.machine_id,
-                "os_user_id": a.os_user_id,
-                "os_family": os_family,
-                "arch": arch,
-                "username": a.username,
-                "display_name": a.display_name,
-                "is_admin": a.is_admin,
-                "group_sids": a.group_sids,
-                "bound_profile_id": a.bound_profile_id,
-                "status": status,
-                "last_seen_epoch": a.last_seen_epoch,
-            })
-        })
-        .collect();
+    let mut items: Vec<serde_json::Value> = Vec::new();
+    for a in accounts {
+        if is_default_windows_account_sid_or_name(&a.os_user_id, &a.username).is_some() {
+            continue;
+        }
+        let (status, exempt_source) = classify_discovered_account(&policy, &a);
+        if q.unassigned && status != "unassigned" {
+            continue;
+        }
+        let machine = machines.iter().find(|m| m.machine_id == a.machine_id);
+        let os_family = a.os_family.or_else(|| machine.and_then(|m| m.os_family));
+        let arch = machine.and_then(|m| m.arch.clone());
+        items.push(json!({
+            "machine_id": a.machine_id,
+            "os_user_id": a.os_user_id,
+            "os_family": os_family,
+            "arch": arch,
+            "username": a.username,
+            "display_name": a.display_name,
+            "is_admin": a.is_admin,
+            "group_sids": a.group_sids,
+            "bound_profile_id": a.bound_profile_id,
+            "status": status,
+            "exempt_source": exempt_source,
+            "last_seen_epoch": a.last_seen_epoch,
+        }));
+    }
     Ok(Json(json!({ "accounts": items })))
 }
 
@@ -2485,6 +2794,27 @@ async fn post_bind_account(
         return Err(ServerError::NotFound(format!(
             "Kid profile '{}' not found",
             profile_id
+        )));
+    }
+    let check_name = req
+        .username
+        .as_deref()
+        .or_else(|| existing.as_ref().map(|e| e.username.as_str()))
+        .unwrap_or("");
+    if let Some(reason) = is_default_windows_account_sid_or_name(&norm_sid, check_name) {
+        return Err(ServerError::BadRequest(format!(
+            "Refused to bind built-in default Windows account '{}': {}",
+            norm_sid, reason
+        )));
+    }
+    if let Some(ov) = find_account_override(&policy, machine_id, &norm_sid) {
+        let label = match ov.mode {
+            AccountOverrideMode::ExemptAdmin => "Exempt Admin",
+            AccountOverrideMode::Ignored => "Ignored",
+        };
+        return Err(ServerError::BadRequest(format!(
+            "Account '{}' is manually marked as {}; clear that override before binding to a kid profile.",
+            norm_sid, label
         )));
     }
 
@@ -2610,6 +2940,558 @@ async fn post_unbind_account(
         "revision_id": new_rev,
         "pushed_machines": pushed,
     })))
+}
+
+#[derive(Deserialize)]
+struct AccountDispositionRequest {
+    machine_id: String,
+    #[serde(alias = "windows_sid")]
+    os_user_id: String,
+    disposition: String,
+    #[serde(default)]
+    username: Option<String>,
+}
+
+async fn post_account_disposition(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AccountDispositionRequest>,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
+    let machine_id = req.machine_id.trim();
+    let norm_sid = normalize_sid(&req.os_user_id);
+    let disp = req.disposition.trim().to_ascii_lowercase();
+    if machine_id.is_empty() || norm_sid.is_empty() {
+        return Err(ServerError::BadRequest(
+            "machine_id and os_user_id are required".to_string(),
+        ));
+    }
+    let override_mode = match disp.as_str() {
+        "exempt_admin" => Some(AccountOverrideMode::ExemptAdmin),
+        "ignored" => Some(AccountOverrideMode::Ignored),
+        "unassigned" => None,
+        _ => {
+            return Err(ServerError::BadRequest(
+                "disposition must be 'exempt_admin', 'ignored', or 'unassigned'".to_string(),
+            ));
+        }
+    };
+
+    // Safety Invariant: OS Administrators & built-in system accounts cannot be downgraded or overridden.
+    if let Some(reason) = is_builtin_admin_or_system_sid(&norm_sid) {
+        return Err(ServerError::BadRequest(format!(
+            "OS Administrator/system account '{}' cannot be modified: {}",
+            norm_sid, reason
+        )));
+    }
+    let existing = state.store.get_discovered_account(machine_id, &norm_sid)?;
+    if let Some(ref rec) = existing {
+        let check = DiscoveredAccount {
+            sid: rec.os_user_id.clone(),
+            username: rec.username.clone(),
+            machine_id: rec.machine_id.clone(),
+            is_admin: rec.is_admin,
+            group_sids: rec.group_sids.clone(),
+        };
+        if let Some(reason) = is_exempt_admin_or_system(&check) {
+            return Err(ServerError::BadRequest(format!(
+                "OS Administrator account '{}' cannot be modified: {}",
+                norm_sid, reason
+            )));
+        }
+    }
+
+    let username = req
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| existing.as_ref().map(|e| e.username.clone()))
+        .unwrap_or_else(|| norm_sid.clone());
+
+    let now = now_unix_epoch();
+    let (mut policy, _) = state.current_policy()?;
+    policy
+        .account_overrides
+        .retain(|ov| !account_override_matches(ov, machine_id, &norm_sid));
+
+    if let Some(mode) = override_mode {
+        for p in &mut policy.profiles {
+            p.bound_accounts
+                .retain(|b| !bound_account_matches(b, machine_id, &norm_sid));
+        }
+        let _ = state
+            .store
+            .set_discovered_account_binding(machine_id, &norm_sid, None);
+        policy.account_overrides.push(AccountOverride {
+            sid: norm_sid.clone(),
+            username: username.clone(),
+            machine_id: machine_id.to_string(),
+            mode,
+            updated_at: format!("{}", now),
+            updated_by: actor.display_name.clone(),
+        });
+    }
+    policy.validate()?;
+
+    let new_rev = format!("rev-{}", Uuid::new_v4().simple());
+    state.store.save_policy(&policy, &new_rev, now)?;
+    let dns_cfg = state.current_dns_config().ok();
+    let pushed = broadcast_policy_update(&state, &new_rev, policy, dns_cfg).await;
+
+    state.record_audit(
+        &actor.id,
+        &actor.display_name,
+        "set_account_disposition",
+        &format!("{}:{}", machine_id, norm_sid),
+        json!({
+            "disposition": disp,
+            "username": username,
+            "revision_id": new_rev,
+            "pushed_machines": pushed,
+        }),
+    )?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "machine_id": machine_id,
+        "os_user_id": norm_sid,
+        "disposition": disp,
+        "revision_id": new_rev,
+        "pushed_machines": pushed,
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// On-Demand Remote Control WebSocket Bridge (Desktop + Terminal + Files)
+// ---------------------------------------------------------------------------
+
+fn is_same_origin_ws(
+    headers: &HeaderMap,
+    trust_proxy_headers: bool,
+    require_origin: bool,
+) -> bool {
+    if let Some(sfs) = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+    {
+        if sfs.trim().eq_ignore_ascii_case("cross-site") {
+            return false;
+        }
+    }
+    let Some(origin_raw) = headers.get("origin").and_then(|v| v.to_str().ok()) else {
+        return !require_origin;
+    };
+    let origin_trim = origin_raw.trim();
+    if origin_trim.is_empty() || origin_trim.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let origin_authority = origin_trim
+        .split_once("://")
+        .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
+        .unwrap_or(origin_trim);
+    let host_raw = if trust_proxy_headers {
+        headers
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .or_else(|| headers.get("host").and_then(|v| v.to_str().ok()))
+    } else {
+        headers.get("host").and_then(|v| v.to_str().ok())
+    };
+    let Some(host_trim) = host_raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    origin_authority.eq_ignore_ascii_case(host_trim)
+}
+
+fn is_allowed_remote_server_message(msg: &ServerMessage) -> bool {
+    matches!(
+        msg,
+        ServerMessage::DesktopStart { .. }
+            | ServerMessage::DesktopUpdate { .. }
+            | ServerMessage::DesktopRequestKeyframe { .. }
+            | ServerMessage::DesktopStop { .. }
+            | ServerMessage::DesktopListMonitors { .. }
+            | ServerMessage::ClipboardGet { .. }
+            | ServerMessage::ClipboardSet { .. }
+            | ServerMessage::InputEvent { .. }
+            | ServerMessage::FsListDrives { .. }
+            | ServerMessage::FsListDir { .. }
+            | ServerMessage::FsMkdir { .. }
+            | ServerMessage::FsRename { .. }
+            | ServerMessage::FsDelete { .. }
+            | ServerMessage::FsDownloadStart { .. }
+            | ServerMessage::FsUploadStart { .. }
+            | ServerMessage::FsTransferCancel { .. }
+            | ServerMessage::TermOpen { .. }
+            | ServerMessage::TermResize { .. }
+            | ServerMessage::TermClose { .. }
+    )
+}
+
+async fn machine_remote_ws(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(machine_id): AxumPath<String>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ServerError> {
+    if !is_same_origin_ws(&headers, state.config.server.trust_proxy_headers, false) {
+        return Err(ServerError::Forbidden(
+            "Cross-origin WebSocket upgrade rejected".to_string(),
+        ));
+    }
+    let actor = require_auth(&state, &headers, false, ParentRole::Admin)?;
+    if actor.via_cookie
+        && !is_same_origin_ws(&headers, state.config.server.trust_proxy_headers, true)
+    {
+        return Err(ServerError::Forbidden(
+            "Cookie-authenticated WebSocket requires a same-origin Origin header".to_string(),
+        ));
+    }
+    let mid = machine_id.trim().to_string();
+    if mid.is_empty() {
+        return Err(ServerError::BadRequest(
+            "machine_id must not be empty".to_string(),
+        ));
+    }
+    let online = state
+        .agents
+        .online_machine_ids()
+        .await
+        .iter()
+        .any(|m| m == &mid);
+    if !online {
+        return Err(ServerError::Conflict(format!(
+            "Machine '{}' is offline; connect the agent before starting Remote Control.",
+            mid
+        )));
+    }
+    Ok(ws.on_upgrade(move |socket| drive_remote_ws(socket, state, mid, actor)))
+}
+
+async fn drive_remote_ws(
+    mut socket: WebSocket,
+    state: AppState,
+    machine_id: String,
+    actor: AuthenticatedParent,
+) {
+    let viewer_id = NEXT_REMOTE_VIEWER_ID.fetch_add(1, Ordering::Relaxed);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<WireFrame>(128);
+    let (video_tx, mut video_rx) = mpsc::channel::<WireFrame>(8);
+    if !state
+        .agents
+        .attach_remote_viewer(
+            &machine_id,
+            RemoteViewerSink {
+                viewer_id,
+                ctrl_tx,
+                video_tx,
+            },
+        )
+        .await
+    {
+        let _ = socket
+            .send(WsMessage::Text(
+                json!({
+                    "type": "agent_disconnected",
+                    "message": "Agent disconnected before session attached"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+        return;
+    }
+
+    let _ = state.record_audit(
+        &actor.id,
+        &actor.display_name,
+        "remote_session.started",
+        &machine_id,
+        json!({ "viewer_id": viewer_id }),
+    );
+
+    let machine_rec = state.store.get_machine(&machine_id).ok().flatten();
+    let ready = json!({
+        "type": "session_ready",
+        "machine_id": machine_id,
+        "os_family": machine_rec.as_ref().and_then(|m| m.os_family),
+        "arch": machine_rec.as_ref().and_then(|m| m.arch.clone()),
+    });
+    if socket
+        .send(WsMessage::Text(ready.to_string().into()))
+        .await
+        .is_err()
+    {
+        state
+            .agents
+            .detach_remote_viewer(&machine_id, viewer_id)
+            .await;
+        let _ = state.record_audit(
+            &actor.id,
+            &actor.display_name,
+            "remote_session.ended",
+            &machine_id,
+            json!({ "viewer_id": viewer_id }),
+        );
+        return;
+    }
+
+    let mut active_desktop_sessions: HashSet<u32> = HashSet::new();
+    let mut active_term_sessions: HashSet<u32> = HashSet::new();
+    let mut active_transfers: HashSet<u32> = HashSet::new();
+    let mut revoked_rx = state.revoked_sessions_tx.subscribe();
+
+    loop {
+        tokio::select! {
+            biased;
+            rev = revoked_rx.recv() => {
+                if let Ok(h) = rev {
+                    if h == actor.session_token_sha256 {
+                        let _ = socket.send(WsMessage::Close(None)).await;
+                        break;
+                    }
+                }
+            }
+            incoming = socket.next() => {
+                match incoming {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        let msg: ServerMessage = match serde_json::from_str(&text) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                let _ = socket
+                                    .send(WsMessage::Text(
+                                        json!({
+                                            "type": "error",
+                                            "message": format!("Invalid command JSON: {}", e)
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
+                                continue;
+                            }
+                        };
+                        if !is_allowed_remote_server_message(&msg) {
+                            let _ = socket
+                                .send(WsMessage::Text(
+                                    json!({
+                                        "type": "error",
+                                        "message": "Command is not permitted on remote-ws"
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await;
+                            continue;
+                        }
+                        match &msg {
+                            ServerMessage::DesktopStart { session_id, .. } => {
+                                active_desktop_sessions.insert(*session_id);
+                            }
+                            ServerMessage::DesktopStop { session_id } => {
+                                active_desktop_sessions.remove(session_id);
+                            }
+                            ServerMessage::TermOpen { session_id, shell, .. } => {
+                                active_term_sessions.insert(*session_id);
+                                let _ = state.record_audit(
+                                    &actor.id,
+                                    &actor.display_name,
+                                    "remote_terminal.opened",
+                                    &machine_id,
+                                    json!({
+                                        "session_id": session_id,
+                                        "shell": shell.as_deref().unwrap_or("default"),
+                                    }),
+                                );
+                            }
+                            ServerMessage::TermClose { session_id } => {
+                                active_term_sessions.remove(session_id);
+                            }
+                            ServerMessage::FsDownloadStart { transfer_id, path } => {
+                                active_transfers.insert(*transfer_id);
+                                let _ = state.record_audit(
+                                    &actor.id,
+                                    &actor.display_name,
+                                    "remote_fs.download",
+                                    &machine_id,
+                                    json!({ "transfer_id": transfer_id, "path": path }),
+                                );
+                            }
+                            ServerMessage::FsUploadStart { transfer_id, dir, filename, total_size } => {
+                                active_transfers.insert(*transfer_id);
+                                let _ = state.record_audit(
+                                    &actor.id,
+                                    &actor.display_name,
+                                    "remote_fs.upload",
+                                    &machine_id,
+                                    json!({
+                                        "transfer_id": transfer_id,
+                                        "dir": dir,
+                                        "filename": filename,
+                                        "total_size": total_size,
+                                    }),
+                                );
+                            }
+                            ServerMessage::FsDelete { path, recursive, .. } => {
+                                let _ = state.record_audit(
+                                    &actor.id,
+                                    &actor.display_name,
+                                    "remote_fs.delete",
+                                    &machine_id,
+                                    json!({ "path": path, "recursive": recursive }),
+                                );
+                            }
+                            ServerMessage::FsRename { from, to, .. } => {
+                                let _ = state.record_audit(
+                                    &actor.id,
+                                    &actor.display_name,
+                                    "remote_fs.rename",
+                                    &machine_id,
+                                    json!({ "from": from, "to": to }),
+                                );
+                            }
+                            ServerMessage::FsMkdir { path, .. } => {
+                                let _ = state.record_audit(
+                                    &actor.id,
+                                    &actor.display_name,
+                                    "remote_fs.mkdir",
+                                    &machine_id,
+                                    json!({ "path": path }),
+                                );
+                            }
+                            ServerMessage::FsTransferCancel { transfer_id } => {
+                                active_transfers.remove(transfer_id);
+                            }
+                            _ => {}
+                        }
+                        if !state
+                            .agents
+                            .send_to_machine(&machine_id, GuardServerCommand::RemoteSession { message: msg })
+                            .await
+                        {
+                            let _ = socket
+                                .send(WsMessage::Text(
+                                    json!({
+                                        "type": "agent_disconnected",
+                                        "message": "Agent disconnected"
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await;
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMessage::Binary(bin))) => {
+                        let Ok(frame) = WireFrame::from_ws_binary(&bin) else {
+                            continue;
+                        };
+                        if !matches!(frame.frame_type, FrameType::TerminalData | FrameType::FileChunk) {
+                            continue;
+                        }
+                        if !state.agents.send_raw_to_machine(&machine_id, frame).await {
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMessage::Ping(p))) => {
+                        let _ = socket.send(WsMessage::Pong(p)).await;
+                    }
+                    Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+            maybe_ctrl = ctrl_rx.recv() => {
+                match maybe_ctrl {
+                    Some(frame) => {
+                        let send_res = match frame.frame_type {
+                            FrameType::ControlJson => {
+                                let text = String::from_utf8_lossy(&frame.payload).into_owned();
+                                socket.send(WsMessage::Text(text.into())).await
+                            }
+                            FrameType::DesktopFrame | FrameType::TerminalData | FrameType::FileChunk => {
+                                socket.send(WsMessage::Binary(frame.to_ws_binary().into())).await
+                            }
+                            _ => Ok(()),
+                        };
+                        if send_res.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        let _ = socket
+                            .send(WsMessage::Text(
+                                json!({
+                                    "type": "agent_disconnected",
+                                    "message": "Agent disconnected"
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                        break;
+                    }
+                }
+            }
+            maybe_video = video_rx.recv() => {
+                match maybe_video {
+                    Some(frame) => {
+                        if socket.send(WsMessage::Binary(frame.to_ws_binary().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    state
+        .agents
+        .detach_remote_viewer(&machine_id, viewer_id)
+        .await;
+    for sid in active_desktop_sessions {
+        let _ = state
+            .agents
+            .send_to_machine(
+                &machine_id,
+                GuardServerCommand::RemoteSession {
+                    message: ServerMessage::DesktopStop { session_id: sid },
+                },
+            )
+            .await;
+    }
+    for sid in active_term_sessions {
+        let _ = state
+            .agents
+            .send_to_machine(
+                &machine_id,
+                GuardServerCommand::RemoteSession {
+                    message: ServerMessage::TermClose { session_id: sid },
+                },
+            )
+            .await;
+    }
+    for tid in active_transfers {
+        let _ = state
+            .agents
+            .send_to_machine(
+                &machine_id,
+                GuardServerCommand::RemoteSession {
+                    message: ServerMessage::FsTransferCancel { transfer_id: tid },
+                },
+            )
+            .await;
+    }
+    let _ = state.record_audit(
+        &actor.id,
+        &actor.display_name,
+        "remote_session.ended",
+        &machine_id,
+        json!({ "viewer_id": viewer_id }),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2763,6 +3645,7 @@ async fn post_publish_update(
         size_bytes: binary_bytes.len() as u64,
         download_path: format!("/api/v1/updates/{}/binary?target={}", version, canonical_target),
         released_at_epoch: now,
+        expires_at_epoch: Some(now.saturating_add(7 * 24 * 3600)),
         release_notes: req.release_notes.trim().to_string(),
     };
     let signed = SignedAgentUpdate::sign(&manifest, &state.signing_key)?;

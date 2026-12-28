@@ -1,5 +1,6 @@
 package com.rustedkeyboard.tetherguard.push
 
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
@@ -20,6 +21,7 @@ object PushNotificationChannels {
             description = "High-priority sound and vibration alerts for Critical safety rules and Kid-Flagged events."
             enableVibration(true)
             setBypassDnd(true)
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
 
         val standard = NotificationChannel(
@@ -28,6 +30,7 @@ object PushNotificationChannels {
             NotificationManager.IMPORTANCE_DEFAULT,
         ).apply {
             description = "High/Medium alerts, tamper attempts, and offline device notifications."
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
 
         val approvals = NotificationChannel(
@@ -36,6 +39,7 @@ object PushNotificationChannels {
             NotificationManager.IMPORTANCE_DEFAULT,
         ).apply {
             description = "Kid time requests, chore claims, and blocked executable, USB, or domain approvals."
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
 
         val wsService = NotificationChannel(
@@ -47,6 +51,7 @@ object PushNotificationChannels {
             setSound(null, null)
             setShowBadge(false)
             enableVibration(false)
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
 
         manager.createNotificationChannels(listOf(critical, standard, approvals, wsService))

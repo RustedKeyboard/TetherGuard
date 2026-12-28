@@ -133,6 +133,16 @@ fn lookup_account_sid(account_name: &str) -> Option<String> {
     }
 }
 
+/// Resolve a Windows system executable under `%SystemRoot%\System32\` so SYSTEM-context
+/// subprocess launches never fall back to the agent's application directory or untrusted `PATH`.
+pub fn windows_system32_exe(rel_path: &str) -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(rel_path)
+}
+
 /// Extract `(user_sid, group_sids)` from a Windows access token handle.
 pub(crate) unsafe fn read_token_sid_and_groups(token: HANDLE) -> Option<(String, Vec<String>)> {
     let mut user_len: u32 = 0;
@@ -140,7 +150,7 @@ pub(crate) unsafe fn read_token_sid_and_groups(token: HANDLE) -> Option<(String,
     if user_len == 0 {
         return None;
     }
-    let mut user_buf = vec![0u8; user_len as usize];
+    let mut user_buf = vec![0u64; (user_len as usize).div_ceil(8)];
     if GetTokenInformation(
         token,
         TokenUser,
@@ -158,7 +168,7 @@ pub(crate) unsafe fn read_token_sid_and_groups(token: HANDLE) -> Option<(String,
     let mut grp_len: u32 = 0;
     GetTokenInformation(token, TokenGroups, null_mut(), 0, &mut grp_len);
     if grp_len > 0 {
-        let mut grp_buf = vec![0u8; grp_len as usize];
+        let mut grp_buf = vec![0u64; (grp_len as usize).div_ceil(8)];
         if GetTokenInformation(
             token,
             TokenGroups,
@@ -264,7 +274,7 @@ impl NativeHostPlatform {
     }
 
     fn list_active_ipv4_interface_names() -> Vec<String> {
-        let out = match Command::new("netsh.exe")
+        let out = match Command::new(windows_system32_exe("netsh.exe"))
             .args(["interface", "ipv4", "show", "interfaces"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -359,12 +369,27 @@ impl HostPlatform for NativeHostPlatform {
                                 is_admin = true;
                             }
                             group_sids.push(gsid);
-                        } else if gname.eq_ignore_ascii_case("Administrators") {
+                        } else {
+                            // Fail closed on unresolvable/localized group names (e.g. non-English Administrators).
+                            tracing::warn!(
+                                username = %username,
+                                group = %gname,
+                                "Failed to resolve local group SID; failing closed by marking account admin-exempt"
+                            );
                             is_admin = true;
-                            group_sids.push(ADMIN_GROUP_SID.to_string());
+                            if gname.eq_ignore_ascii_case("Administrators") {
+                                group_sids.push(ADMIN_GROUP_SID.to_string());
+                            }
                         }
                     }
                     NetApiBufferFree(grp_buf as *const c_void);
+                } else {
+                    tracing::warn!(
+                        username = %username,
+                        status = g_status,
+                        "NetUserGetLocalGroups failed; failing closed by marking account admin-exempt"
+                    );
+                    is_admin = true;
                 }
 
                 accounts.push(DiscoveredAccount {
@@ -629,7 +654,7 @@ impl HostPlatform for NativeHostPlatform {
             return Ok(true);
         }
         // Fallback for Session 0 LocalSystem service -> user-session GUI/console apps.
-        let status = Command::new("taskkill.exe")
+        let status = Command::new(windows_system32_exe("taskkill.exe"))
             .args(["/PID", &pid.to_string()])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -693,7 +718,7 @@ impl HostPlatform for NativeHostPlatform {
         if actions.disable_webcam || actions.disable_mic {
             let cam_val = if actions.disable_webcam { "Deny" } else { "Allow" };
             let mic_val = if actions.disable_mic { "Deny" } else { "Allow" };
-            let _ = Command::new("reg.exe")
+            let _ = Command::new(windows_system32_exe("reg.exe"))
                 .args([
                     "add",
                     r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam",
@@ -707,7 +732,7 @@ impl HostPlatform for NativeHostPlatform {
                 ])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output();
-            let _ = Command::new("reg.exe")
+            let _ = Command::new(windows_system32_exe("reg.exe"))
                 .args([
                     "add",
                     r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone",
@@ -726,7 +751,7 @@ impl HostPlatform for NativeHostPlatform {
     }
 
     fn flush_dns_cache(&self) -> Result<(), AgentError> {
-        let out = Command::new("ipconfig.exe")
+        let out = Command::new(windows_system32_exe("ipconfig.exe"))
             .arg("/flushdns")
             .creation_flags(CREATE_NO_WINDOW)
             .output()?;
@@ -750,7 +775,7 @@ impl HostPlatform for NativeHostPlatform {
             return Ok(());
         }
         for iface in Self::list_active_ipv4_interface_names() {
-            let primary = Command::new("netsh.exe")
+            let primary = Command::new(windows_system32_exe("netsh.exe"))
                 .args([
                     "interface",
                     "ipv4",
@@ -770,7 +795,7 @@ impl HostPlatform for NativeHostPlatform {
                 )));
             }
             for (idx, extra) in ipv4s.iter().enumerate().skip(1) {
-                let _ = Command::new("netsh.exe")
+                let _ = Command::new(windows_system32_exe("netsh.exe"))
                     .args([
                         "interface",
                         "ipv4",
@@ -792,7 +817,7 @@ impl HostPlatform for NativeHostPlatform {
     fn restore_fallback_dns(&self, fallback_addrs: &[IpAddr]) -> Result<(), AgentError> {
         if fallback_addrs.is_empty() {
             for iface in Self::list_active_ipv4_interface_names() {
-                let _ = Command::new("netsh.exe")
+                let _ = Command::new(windows_system32_exe("netsh.exe"))
                     .args([
                         "interface",
                         "ipv4",

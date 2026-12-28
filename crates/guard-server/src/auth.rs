@@ -289,7 +289,11 @@ pub fn setup_initial_parent(
         totp_last_step: None,
         created_at: now_unix_epoch(),
     };
-    store.create_parent(&rec)?;
+    if !store.create_initial_parent(&rec)? {
+        return Err(ServerError::Conflict(
+            "Initial setup has already been completed".to_string(),
+        ));
+    }
     Ok((rec, otpauth_uri, qr_svg))
 }
 

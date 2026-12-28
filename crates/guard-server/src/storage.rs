@@ -478,7 +478,46 @@ impl ServerStore {
                  ALTER TABLE agent_updates_v2 RENAME TO agent_updates;"
             ))?;
         }
+        let _ = self.prune_default_windows_accounts_with_conn(&conn);
         Ok(())
+    }
+
+    fn prune_default_windows_accounts_with_conn(
+        &self,
+        conn: &Connection,
+    ) -> Result<usize, ServerError> {
+        let mut stmt = conn.prepare(
+            "SELECT machine_id, os_user_id, username FROM discovered_accounts WHERE bound_profile_id IS NULL",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut to_delete: Vec<(String, String)> = Vec::new();
+        for row in rows {
+            let (machine_id, os_user_id, username) = row?;
+            if guard_policy::is_default_windows_account_sid_or_name(&os_user_id, &username).is_some()
+            {
+                to_delete.push((machine_id, os_user_id));
+            }
+        }
+        drop(stmt);
+        let mut removed = 0usize;
+        for (machine_id, os_user_id) in to_delete {
+            removed += conn.execute(
+                "DELETE FROM discovered_accounts WHERE machine_id = ?1 AND os_user_id = ?2",
+                params![machine_id, os_user_id],
+            )?;
+        }
+        Ok(removed)
+    }
+
+    pub fn prune_default_windows_accounts(&self) -> Result<usize, ServerError> {
+        let conn = self.lock()?;
+        self.prune_default_windows_accounts_with_conn(&conn)
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, ServerError> {
@@ -667,6 +706,31 @@ impl ServerStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// Atomically insert the very first parent account only if `parents` is empty.
+    /// Returns `Ok(true)` if inserted, `Ok(false)` if another setup request won the race.
+    pub fn create_initial_parent(&self, parent: &ParentRecord) -> Result<bool, ServerError> {
+        let totp_enc = match &parent.totp_secret_base32 {
+            Some(s) => Some(self.seal_bytes(AAD_PARENT, s.as_bytes())?),
+            None => None,
+        };
+        let conn = self.lock()?;
+        let rows = conn.execute(
+            "INSERT INTO parents (id, display_name, role, password_hash, totp_secret_enc, totp_last_step, created_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+             WHERE NOT EXISTS (SELECT 1 FROM parents)",
+            params![
+                parent.id,
+                parent.display_name,
+                parent.role,
+                parent.password_hash,
+                totp_enc,
+                parent.totp_last_step.map(|v| v as i64),
+                parent.created_at as i64,
+            ],
+        )?;
+        Ok(rows == 1)
     }
 
     pub fn get_parent(&self, id: &str) -> Result<Option<ParentRecord>, ServerError> {

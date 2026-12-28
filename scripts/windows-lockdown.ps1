@@ -62,6 +62,8 @@ param(
 
     [string[]]$KidAccounts = @(),
 
+    [string[]]$ExemptAdminAccounts = @(),
+
     [string[]]$AllowedExtensionIds = @(),
 
     [switch]$MachineWideBrowserPolicies,
@@ -85,6 +87,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Numerics
 
 $script:FirewallGroup = 'TetherGuard'
 $script:HelperTaskFolder = '\TetherGuard\'
@@ -257,6 +260,141 @@ function Get-ExcludedIpv4Ranges {
             $ranges.Add((ConvertFrom-Ipv4UInt64 -Value $cursor))
         } else {
             $ranges.Add("$(ConvertFrom-Ipv4UInt64 -Value $cursor)-$(ConvertFrom-Ipv4UInt64 -Value $maxIp)")
+        }
+    }
+
+    return ,$ranges.ToArray()
+}
+
+function ConvertTo-Ipv6BigInt {
+    param([Parameter(Mandatory = $true)][string]$IpAddress)
+
+    $addr = [System.Net.IPAddress]::Parse($IpAddress.Trim())
+    if ($addr.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
+        throw "Not an IPv6 address: '$IpAddress'"
+    }
+    $be = $addr.GetAddressBytes()
+    $le = New-Object byte[] 17
+    for ($i = 0; $i -lt 16; $i++) {
+        $le[$i] = $be[15 - $i]
+    }
+    $le[16] = 0
+    return [System.Numerics.BigInteger]::new($le)
+}
+
+function ConvertFrom-Ipv6BigInt {
+    param([Parameter(Mandatory = $true)][System.Numerics.BigInteger]$Value)
+
+    if ($Value -lt [System.Numerics.BigInteger]::Zero) {
+        throw "IPv6 BigInteger cannot be negative"
+    }
+    $le = $Value.ToByteArray()
+    $be = New-Object byte[] 16
+    $copyLen = [Math]::Min(16, $le.Length)
+    for ($i = 0; $i -lt $copyLen; $i++) {
+        $be[15 - $i] = $le[$i]
+    }
+    return ([System.Net.IPAddress]::new($be)).ToString()
+}
+
+function Convert-Ipv6CidrToInterval {
+    param([Parameter(Mandatory = $true)][string]$CidrOrIp)
+
+    $trimmed = $CidrOrIp.Trim()
+    $prefix = 128
+    $ipPart = $trimmed
+    if ($trimmed.Contains('/')) {
+        $split = $trimmed.Split('/')
+        if ($split.Count -ne 2) {
+            throw "Invalid IPv6 CIDR notation: '$CidrOrIp'"
+        }
+        $ipPart = $split[0]
+        if (-not [int]::TryParse($split[1], [ref]$prefix) -or $prefix -lt 0 -or $prefix -gt 128) {
+            throw "Invalid IPv6 CIDR prefix in '$CidrOrIp'"
+        }
+    }
+
+    $ipVal = ConvertTo-Ipv6BigInt -IpAddress $ipPart
+    $maxV6 = ConvertTo-Ipv6BigInt -IpAddress 'ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'
+    if ($prefix -eq 0) {
+        return [PSCustomObject]@{ Start = [System.Numerics.BigInteger]::Zero; End = $maxV6 }
+    }
+    $hostBits = 128 - $prefix
+    $blockSize = [System.Numerics.BigInteger]::Pow([System.Numerics.BigInteger]2, $hostBits)
+    $start = ($ipVal / $blockSize) * $blockSize
+    $end = $start + $blockSize - [System.Numerics.BigInteger]::One
+    return [PSCustomObject]@{ Start = $start; End = $end }
+}
+
+function Get-ExcludedIpv6Ranges {
+    param(
+        [string[]]$ExcludeIpsOrCidrs = @(),
+        [switch]$IncludeLanExclusions
+    )
+
+    $exclusions = New-Object System.Collections.Generic.List[string]
+    foreach ($base in @('::/128', '::1/128', 'fe80::/10', 'ff00::/8')) {
+        $exclusions.Add($base)
+    }
+    if ($IncludeLanExclusions) {
+        $exclusions.Add('fc00::/7')
+    }
+    foreach ($item in $ExcludeIpsOrCidrs) {
+        if ([string]::IsNullOrWhiteSpace($item)) { continue }
+        $clean = $item.Trim()
+        if (-not $clean.Contains(':')) { continue }
+        $exclusions.Add($clean)
+    }
+
+    $intervals = @()
+    foreach ($ex in $exclusions) {
+        $intervals += Convert-Ipv6CidrToInterval -CidrOrIp $ex
+    }
+    $sorted = $intervals | Sort-Object Start, End
+
+    $one = [System.Numerics.BigInteger]::One
+    $merged = New-Object System.Collections.Generic.List[object]
+    foreach ($iv in $sorted) {
+        if ($merged.Count -eq 0) {
+            $merged.Add([PSCustomObject]@{ Start = $iv.Start; End = $iv.End })
+        } else {
+            $last = $merged[$merged.Count - 1]
+            if ($iv.Start -le ($last.End + $one)) {
+                if ($iv.End -gt $last.End) {
+                    $last.End = $iv.End
+                }
+            } else {
+                $merged.Add([PSCustomObject]@{ Start = $iv.Start; End = $iv.End })
+            }
+        }
+    }
+
+    $ranges = New-Object System.Collections.Generic.List[string]
+    $cursor = [System.Numerics.BigInteger]::Zero
+    $maxIp = ConvertTo-Ipv6BigInt -IpAddress 'ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'
+
+    foreach ($ex in $merged) {
+        if ($ex.Start -gt $cursor) {
+            $rStart = $cursor
+            $rEnd = $ex.Start - $one
+            if ($rStart -eq $rEnd) {
+                $ranges.Add((ConvertFrom-Ipv6BigInt -Value $rStart))
+            } else {
+                $ranges.Add("$(ConvertFrom-Ipv6BigInt -Value $rStart)-$(ConvertFrom-Ipv6BigInt -Value $rEnd)")
+            }
+        }
+        if ($ex.End -ge $maxIp) {
+            $cursor = $maxIp + $one
+            break
+        }
+        $cursor = $ex.End + $one
+    }
+
+    if ($cursor -le $maxIp) {
+        if ($cursor -eq $maxIp) {
+            $ranges.Add((ConvertFrom-Ipv6BigInt -Value $cursor))
+        } else {
+            $ranges.Add("$(ConvertFrom-Ipv6BigInt -Value $cursor)-$(ConvertFrom-Ipv6BigInt -Value $maxIp)")
         }
     }
 
@@ -610,33 +748,203 @@ function Read-LockdownBackup {
 # System Operations (All mutations guarded by $PSCmdlet.ShouldProcess)
 # ---------------------------------------------------------------------------
 
-function Test-HasEnabledLocalAdmin {
-    # Pure read-only query; suppress inherited -WhatIf so module autoloading works cleanly.
-    $WhatIfPreference = $false
-    try {
-        $members = Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop
-        foreach ($m in $members) {
-            if ($m.ObjectClass -eq 'User' -and $m.PrincipalSource -eq 'Local') {
-                $user = Get-LocalUser -SID $m.SID.Value -ErrorAction SilentlyContinue
-                if ($user -and $user.Enabled) {
-                    return $true
+function Normalize-LockdownAccountName {
+    param([string]$Raw)
+    if ([string]::IsNullOrWhiteSpace($Raw)) { return '' }
+    $trimmed = $Raw.Trim()
+    if ($trimmed.Contains('\')) {
+        $parts = $trimmed.Split('\')
+        return $parts[$parts.Length - 1].Trim().ToLowerInvariant()
+    }
+    return $trimmed.ToLowerInvariant()
+}
+
+function Test-AdminMembersSatisfyLockdown {
+    param(
+        [object[]]$Members = @(),
+        [string[]]$ExemptAdminAccounts = @()
+    )
+
+    $exemptNorm = @{}
+    if ($null -ne $ExemptAdminAccounts) {
+        foreach ($ea in $ExemptAdminAccounts) {
+            if ([string]::IsNullOrWhiteSpace($ea)) { continue }
+            $exemptNorm[$ea.Trim().ToLowerInvariant()] = $true
+            $short = Normalize-LockdownAccountName -Raw $ea
+            if (-not [string]::IsNullOrWhiteSpace($short)) {
+                $exemptNorm[$short] = $true
+            }
+        }
+    }
+
+    $acceptedSources = @('Local', 'MicrosoftAccount', 'AzureAD', 'ActiveDirectory', 'Unknown', '')
+    foreach ($m in @($Members)) {
+        if ($null -eq $m) { continue }
+        $objClass = if ($m.PSObject.Properties['ObjectClass']) { "$($m.ObjectClass)" } else { 'User' }
+        if ($objClass -ne '' -and $objClass -ne 'User') { continue }
+
+        $enabledProp = $m.PSObject.Properties['Enabled']
+        $isExplicitlyDisabled = ($null -ne $enabledProp -and $null -ne $enabledProp.Value -and $enabledProp.Value -eq $false)
+        if ($isExplicitlyDisabled) { continue }
+
+        $source = if ($m.PSObject.Properties['PrincipalSource']) { "$($m.PrincipalSource)" } else { '' }
+        $sidVal = if ($m.PSObject.Properties['SID'] -and $null -ne $m.SID) {
+            if ($m.SID.PSObject.Properties['Value']) { "$($m.SID.Value)" } else { "$($m.SID)" }
+        } else { '' }
+        $nameVal = if ($m.PSObject.Properties['Name']) { "$($m.Name)" } else { '' }
+
+        $isExemptMatch = $false
+        if ($exemptNorm.Count -gt 0) {
+            if (-not [string]::IsNullOrWhiteSpace($sidVal) -and $exemptNorm.ContainsKey($sidVal.Trim().ToLowerInvariant())) {
+                $isExemptMatch = $true
+            } elseif (-not [string]::IsNullOrWhiteSpace($nameVal)) {
+                $shortName = Normalize-LockdownAccountName -Raw $nameVal
+                if ($exemptNorm.ContainsKey($nameVal.Trim().ToLowerInvariant()) -or $exemptNorm.ContainsKey($shortName)) {
+                    $isExemptMatch = $true
                 }
             }
         }
-    } catch {
-        # Fallback to CIM/WMI query when LocalAccounts cmdlets are unavailable.
-        try {
-            $admins = Get-CimInstance -ClassName Win32_UserAccount -Filter "LocalAccount=True AND Disabled=False" -ErrorAction Stop
-            foreach ($u in $admins) {
-                if ($u.SID -like '*-500') { return $true }
-            }
-        } catch {
-            # Fallback to current process token check (if running elevated as Administrator, an active admin exists).
-            if (Test-IsAdministrator) {
+
+        if ($isExemptMatch) {
+            return $true
+        }
+
+        if ($acceptedSources -contains $source) {
+            # Local accounts must be confirmed enabled (Enabled=$true or unknown);
+            # MicrosoftAccount / AzureAD / ActiveDirectory admins are not in Get-LocalUser
+            # and are considered active unless explicitly marked Enabled=$false.
+            if ($source -eq 'Local') {
+                if ($null -eq $enabledProp -or $enabledProp.Value -eq $true) {
+                    return $true
+                }
+            } else {
                 return $true
             }
-            return $false
         }
+    }
+
+    return $false
+}
+
+function Test-ResolvableNonLocalAccount {
+    param([Parameter(Mandatory = $true)][string]$AccountName)
+
+    $trimmed = $AccountName.Trim()
+    if ([string]::IsNullOrWhiteSpace($trimmed)) { return $false }
+    try {
+        if ($trimmed -match '^S-1-(5-21|12-1)-') {
+            $sid = New-Object System.Security.Principal.SecurityIdentifier($trimmed)
+            $null = $sid.Translate([System.Security.Principal.NTAccount])
+            return $true
+        }
+        if ($trimmed.Contains('\')) {
+            $nt = New-Object System.Security.Principal.NTAccount($trimmed)
+            $null = $nt.Translate([System.Security.Principal.SecurityIdentifier])
+            return $true
+        }
+        return $false
+    } catch {
+        return $false
+    }
+}
+
+function Test-HasEnabledLocalAdmin {
+    param(
+        [string[]]$ExemptAdminAccounts = @(),
+        [string[]]$KidAccountNames = @()
+    )
+
+    $kidNorm = @{}
+    foreach ($ka in @($KidAccountNames)) {
+        if ([string]::IsNullOrWhiteSpace($ka)) { continue }
+        $kidNorm[$ka.Trim().ToLowerInvariant()] = $true
+        $shortK = Normalize-LockdownAccountName -Raw $ka
+        if (-not [string]::IsNullOrWhiteSpace($shortK)) {
+            $kidNorm[$shortK] = $true
+        }
+    }
+
+    # Pure read-only query; suppress inherited -WhatIf so module autoloading works cleanly.
+    $WhatIfPreference = $false
+    $resolvedMembers = New-Object System.Collections.Generic.List[object]
+    $enumerated = $false
+    try {
+        $members = Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop
+        $enumerated = $true
+        foreach ($m in $members) {
+            $src = if ($m.PSObject.Properties['PrincipalSource']) { "$($m.PrincipalSource)" } else { '' }
+            $enabled = $null
+            if ($m.ObjectClass -eq 'User' -and $src -eq 'Local') {
+                $user = Get-LocalUser -SID $m.SID.Value -ErrorAction SilentlyContinue
+                if ($null -ne $user) {
+                    $enabled = [bool]$user.Enabled
+                }
+            }
+            $resolvedMembers.Add([PSCustomObject]@{
+                ObjectClass     = "$($m.ObjectClass)"
+                PrincipalSource = $src
+                Name            = "$($m.Name)"
+                SID             = if ($null -ne $m.SID) { "$($m.SID.Value)" } else { '' }
+                Enabled         = $enabled
+            })
+        }
+        if (Test-AdminMembersSatisfyLockdown -Members $resolvedMembers.ToArray() -ExemptAdminAccounts $ExemptAdminAccounts) {
+            return $true
+        }
+    } catch {
+        # Fallback to CIM/WMI Win32_GroupUser query when LocalAccounts cmdlets are unavailable.
+        try {
+            $group = Get-CimInstance -ClassName Win32_Group -Filter "SID='S-1-5-32-544'" -ErrorAction Stop | Select-Object -First 1
+            if ($null -ne $group) {
+                $links = Get-CimAssociatedInstance -InputObject $group -ResultClassName Win32_UserAccount -Association Win32_GroupUser -ErrorAction Stop
+                $enumerated = $true
+                foreach ($u in $links) {
+                    $resolvedMembers.Add([PSCustomObject]@{
+                        ObjectClass     = 'User'
+                        PrincipalSource = if ($u.LocalAccount) { 'Local' } else { 'ActiveDirectory' }
+                        Name            = "$($u.Caption)"
+                        SID             = "$($u.SID)"
+                        Enabled         = (-not [bool]$u.Disabled)
+                    })
+                }
+                if (Test-AdminMembersSatisfyLockdown -Members $resolvedMembers.ToArray() -ExemptAdminAccounts $ExemptAdminAccounts) {
+                    return $true
+                }
+            }
+        } catch {
+            # Continue to ExemptAdminAccounts & elevated token fallback below.
+        }
+    }
+
+    # Honor explicit parent-configured -ExemptAdminAccounts (e.g. Microsoft/cloud admins or manually exempted accounts).
+    if ($null -ne $ExemptAdminAccounts -and $ExemptAdminAccounts.Count -gt 0) {
+        foreach ($ea in $ExemptAdminAccounts) {
+            if ([string]::IsNullOrWhiteSpace($ea)) { continue }
+            $trimmed = $ea.Trim()
+            $short = Normalize-LockdownAccountName -Raw $trimmed
+            if ($kidNorm.ContainsKey($trimmed.ToLowerInvariant()) -or $kidNorm.ContainsKey($short)) {
+                continue
+            }
+            $localUser = $null
+            try {
+                if ($trimmed -match '^S-1-') {
+                    $localUser = Get-LocalUser -SID $trimmed -ErrorAction SilentlyContinue
+                } else {
+                    $localUser = Get-LocalUser -Name $short -ErrorAction SilentlyContinue
+                }
+            } catch {
+                $localUser = $null
+            }
+            if ($null -ne $localUser) {
+                if ($localUser.Enabled) { return $true }
+            } elseif (Test-ResolvableNonLocalAccount -AccountName $trimmed) {
+                return $true
+            }
+        }
+    }
+
+    if (-not $enumerated -and (Test-IsAdministrator)) {
+        return $true
     }
     return $false
 }
@@ -647,6 +955,84 @@ function Get-GuestAccountObject {
         return (Get-LocalUser -ErrorAction Stop | Where-Object { $_.SID.Value -like '*-501' } | Select-Object -First 1)
     } catch {
         return $null
+    }
+}
+
+function New-KidPolicyRegistryAcl {
+    param([Parameter(Mandatory = $true)][string]$KidSid)
+
+    if (-not ($KidSid -like 'S-1-5-21-*')) {
+        throw "Refusing to build kid policy registry ACL for non-user SID '$KidSid'"
+    }
+    $acl = New-Object System.Security.AccessControl.RegistrySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+
+    $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit
+    $prop = [System.Security.AccessControl.PropagationFlags]::None
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+    $full = [System.Security.AccessControl.RegistryRights]::FullControl
+    $read = [System.Security.AccessControl.RegistryRights]::ReadKey
+
+    $sysSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+    $admSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    $userSid = New-Object System.Security.Principal.SecurityIdentifier($KidSid)
+
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule($sysSid, $full, $inherit, $prop, $allow)))
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule($admSid, $full, $inherit, $prop, $allow)))
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule($userSid, $read, $inherit, $prop, $allow)))
+    return $acl
+}
+
+function Invoke-HardenKidPolicyRegistryAcls {
+    param([string[]]$KidSids = @())
+
+    if ($null -eq $KidSids -or $KidSids.Count -eq 0) { return }
+    foreach ($sid in $KidSids) {
+        $trimmed = "$sid".Trim()
+        if (-not ($trimmed -like 'S-1-5-21-*')) { continue }
+        $targets = @(
+            "Registry::HKEY_USERS\$trimmed\SOFTWARE\Policies",
+            "Registry::HKEY_USERS\$trimmed\SOFTWARE\Policies\Microsoft\Edge",
+            "Registry::HKEY_USERS\$trimmed\SOFTWARE\Policies\Google\Chrome",
+            "Registry::HKEY_USERS\$trimmed\SOFTWARE\Policies\Mozilla\Firefox"
+        )
+        $acl = New-KidPolicyRegistryAcl -KidSid $trimmed
+        foreach ($keyPath in $targets) {
+            if (Test-Path -LiteralPath $keyPath) {
+                if ($PSCmdlet.ShouldProcess($keyPath, 'Lock registry ACL (SYSTEM/Admins FullControl, Kid ReadKey only)')) {
+                    Set-Acl -LiteralPath $keyPath -AclObject $acl
+                }
+            }
+        }
+    }
+}
+
+function Invoke-RevertKidPolicyRegistryAcls {
+    param([string[]]$KidSids = @())
+
+    if ($null -eq $KidSids -or $KidSids.Count -eq 0) { return }
+    foreach ($sid in $KidSids) {
+        $trimmed = "$sid".Trim()
+        if (-not ($trimmed -like 'S-1-5-21-*')) { continue }
+        $targets = @(
+            "Registry::HKEY_USERS\$trimmed\SOFTWARE\Policies",
+            "Registry::HKEY_USERS\$trimmed\SOFTWARE\Policies\Microsoft\Edge",
+            "Registry::HKEY_USERS\$trimmed\SOFTWARE\Policies\Google\Chrome",
+            "Registry::HKEY_USERS\$trimmed\SOFTWARE\Policies\Mozilla\Firefox"
+        )
+        foreach ($keyPath in $targets) {
+            if (Test-Path -LiteralPath $keyPath) {
+                if ($PSCmdlet.ShouldProcess($keyPath, 'Restore inherited registry ACL')) {
+                    try {
+                        $acl = Get-Acl -LiteralPath $keyPath -ErrorAction Stop
+                        $acl.SetAccessRuleProtection($false, $false)
+                        Set-Acl -LiteralPath $keyPath -AclObject $acl
+                    } catch {
+                        Write-Warning "Could not restore registry ACL on ${keyPath}: $($_.Exception.Message)"
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -723,13 +1109,16 @@ function Get-LocalAdministratorNames {
 }
 
 function Invoke-ApplyAccountHardening {
-    param([string[]]$KidAccountNames = @())
+    param(
+        [string[]]$KidAccountNames = @(),
+        [string[]]$ExemptAdminAccounts = @()
+    )
 
-    if (-not (Test-HasEnabledLocalAdmin)) {
+    if (-not (Test-HasEnabledLocalAdmin -ExemptAdminAccounts $ExemptAdminAccounts -KidAccountNames $KidAccountNames)) {
         if ($WhatIfPreference) {
-            Write-Warning '[WHATIF] Could not enumerate local Administrators (S-1-5-32-544) in preview context; real Apply requires an enabled local Administrator.'
+            Write-Warning '[WHATIF] Could not verify an enabled Administrator (local, Microsoft Account, Entra ID, or AD) or -ExemptAdminAccounts entry in preview context; real Apply requires at least one exempt admin.'
         } else {
-            throw 'Safety abort: could not verify an enabled local Administrator (S-1-5-32-544) account.'
+            throw 'Safety abort: could not verify an enabled Administrator (local, Microsoft Account, Entra ID, or AD) in S-1-5-32-544 or -ExemptAdminAccounts.'
         }
     }
 
@@ -809,6 +1198,7 @@ function Invoke-ApplyFirewallRules {
         }
 
         $blockedExternalDnsRanges = Get-ExcludedIpv4Ranges -ExcludeIpsOrCidrs $excludeForDns.ToArray() -IncludeLanExclusions:$LanDnsAllowed
+        $blockedExternalDnsV6Ranges = Get-ExcludedIpv6Ranges -ExcludeIpsOrCidrs $excludeForDns.ToArray() -IncludeLanExclusions:$LanDnsAllowed
         $publicDohBypassIps = Get-PublicDohBypassIps -ProtectedUpstreamIps $ProtectedUpstreamIps
 
         # 1. Explicit ALLOW rules for guard-agent.exe (tunnel + upstream DoH/DoT)
@@ -881,6 +1271,29 @@ function Invoke-ApplyFirewallRules {
             -Protocol UDP -RemotePort 853 -RemoteAddress $blockedExternalDnsRanges `
             -Profile Any -Enabled True | Out-Null
 
+        # 2b. Block direct external IPv6 DNS/DoT/DoQ (UDP/TCP 53 and UDP/TCP 853) outside loopback/link-local + protected upstream IPs
+        if ($blockedExternalDnsV6Ranges.Count -gt 0) {
+            New-NetFirewallRule -DisplayName 'TetherGuard-Block-External-DNS-IPv6-UDP53' `
+                -Group $script:FirewallGroup -Direction Outbound -Action Block `
+                -Protocol UDP -RemotePort 53 -RemoteAddress $blockedExternalDnsV6Ranges `
+                -Profile Any -Enabled True | Out-Null
+
+            New-NetFirewallRule -DisplayName 'TetherGuard-Block-External-DNS-IPv6-TCP53' `
+                -Group $script:FirewallGroup -Direction Outbound -Action Block `
+                -Protocol TCP -RemotePort 53 -RemoteAddress $blockedExternalDnsV6Ranges `
+                -Profile Any -Enabled True | Out-Null
+
+            New-NetFirewallRule -DisplayName 'TetherGuard-Block-External-DoT-IPv6-TCP853' `
+                -Group $script:FirewallGroup -Direction Outbound -Action Block `
+                -Protocol TCP -RemotePort 853 -RemoteAddress $blockedExternalDnsV6Ranges `
+                -Profile Any -Enabled True | Out-Null
+
+            New-NetFirewallRule -DisplayName 'TetherGuard-Block-External-DoQ-IPv6-UDP853' `
+                -Group $script:FirewallGroup -Direction Outbound -Action Block `
+                -Protocol UDP -RemotePort 853 -RemoteAddress $blockedExternalDnsV6Ranges `
+                -Profile Any -Enabled True | Out-Null
+        }
+
         # 3. Block well-known third-party public DoH/DoT bypass resolvers (strictly disjoint from upstream IPs)
         if ($publicDohBypassIps.Count -gt 0) {
             New-NetFirewallRule -DisplayName 'TetherGuard-Block-Public-DoH-TCP' `
@@ -911,7 +1324,8 @@ function Invoke-ApplyServiceAndAclProvisioning {
         [string]$TargetBinDir,
         [string]$SvcName,
         [string]$ResolvedAgentPath,
-        [string]$ResolvedHelperPath
+        [string]$ResolvedHelperPath,
+        [switch]$SkipServiceInstall
     )
 
     # 1. Harden DataDir ACL: SYSTEM + Administrators Full Control ONLY (protects master.key & guard-agent.db)
@@ -930,14 +1344,15 @@ function Invoke-ApplyServiceAndAclProvisioning {
         & icacls.exe $TargetBinDir /inheritance:r /grant:r 'NT AUTHORITY\SYSTEM:(OI)(CI)F' 'BUILTIN\Administrators:(OI)(CI)F' 'BUILTIN\Users:(OI)(CI)RX' | Out-Null
     }
 
-    # 3. Install & harden TetherGuardAgent Windows Service if binary exists
-    if (-not [string]::IsNullOrWhiteSpace($ResolvedAgentPath) -and (Test-Path -LiteralPath $ResolvedAgentPath)) {
-        $svc = Get-Service -Name $SvcName -ErrorAction SilentlyContinue
-        if ($null -eq $svc) {
-            if ($PSCmdlet.ShouldProcess($SvcName, "Install Windows service using $ResolvedAgentPath --install")) {
-                & $ResolvedAgentPath --install | Out-Null
-            }
+    # 3. Always harden an existing TetherGuardAgent Windows Service; only run --install when not skipped.
+    $svc = Get-Service -Name $SvcName -ErrorAction SilentlyContinue
+    if ($null -eq $svc -and -not $SkipServiceInstall -and -not [string]::IsNullOrWhiteSpace($ResolvedAgentPath) -and (Test-Path -LiteralPath $ResolvedAgentPath)) {
+        if ($PSCmdlet.ShouldProcess($SvcName, "Install Windows service using $ResolvedAgentPath --install")) {
+            & $ResolvedAgentPath --install | Out-Null
         }
+        $svc = Get-Service -Name $SvcName -ErrorAction SilentlyContinue
+    }
+    if ($null -ne $svc) {
         if ($PSCmdlet.ShouldProcess($SvcName, 'Configure SCM restart-on-failure recovery and tamper-resistant service SDDL')) {
             & sc.exe failure $SvcName reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null
             & sc.exe failureflag $SvcName 1 | Out-Null
@@ -946,7 +1361,7 @@ function Invoke-ApplyServiceAndAclProvisioning {
     }
 
     # 4. Register TetherGuardHelper logon Scheduled Task using the unified guard-agent.exe --helper mode
-    if (-not [string]::IsNullOrWhiteSpace($ResolvedHelperPath) -and (Test-Path -LiteralPath $ResolvedHelperPath)) {
+    if (-not $SkipServiceInstall -and -not [string]::IsNullOrWhiteSpace($ResolvedHelperPath) -and (Test-Path -LiteralPath $ResolvedHelperPath)) {
         if (Get-Command -Name 'Register-ScheduledTask' -ErrorAction SilentlyContinue) {
             if ($PSCmdlet.ShouldProcess("$($script:HelperTaskFolder)$($script:HelperTaskName)", "Register logon task for $ResolvedHelperPath --helper")) {
                 $action = New-ScheduledTaskAction -Execute $ResolvedHelperPath -Argument '--helper'
@@ -993,6 +1408,7 @@ function Invoke-VerifyCompliance {
         [object[]]$Specs,
         [string]$SvcName,
         [string[]]$KidAccountNames = @(),
+        [string[]]$ExemptAdminAccounts = @(),
         [switch]$SkipFirewallCheck,
         [switch]$SkipAccountCheck
     )
@@ -1021,6 +1437,15 @@ function Invoke-VerifyCompliance {
     }
 
     if (-not $SkipAccountCheck) {
+        $hasAdmin = Test-HasEnabledLocalAdmin -ExemptAdminAccounts $ExemptAdminAccounts -KidAccountNames $KidAccountNames
+        $results.Add([PSCustomObject]@{
+            Section  = 'Accounts'
+            Check    = 'At least one enabled Administrator or Exempt Admin present'
+            Expected = '>= 1 enabled/exempt admin'
+            Actual   = if ($hasAdmin) { 'Verified' } else { 'None verified' }
+            Passed   = $hasAdmin
+        })
+
         $guest = Get-GuestAccountObject
         $guestDisabled = ($null -eq $guest) -or (-not $guest.Enabled)
         $results.Add([PSCustomObject]@{
@@ -1054,13 +1479,17 @@ function Invoke-VerifyCompliance {
             'TetherGuard-Block-External-DNS-UDP53',
             'TetherGuard-Block-External-DNS-TCP53',
             'TetherGuard-Block-External-DoT-TCP853',
-            'TetherGuard-Block-External-DoQ-UDP853'
+            'TetherGuard-Block-External-DoQ-UDP853',
+            'TetherGuard-Block-External-DNS-IPv6-UDP53',
+            'TetherGuard-Block-External-DNS-IPv6-TCP53',
+            'TetherGuard-Block-External-DoT-IPv6-TCP853',
+            'TetherGuard-Block-External-DoQ-IPv6-UDP853'
         )
         $missing = @($requiredRules | Where-Object { $ruleNames -notcontains $_ })
         $results.Add([PSCustomObject]@{
             Section  = 'Firewall'
-            Check    = "Windows Firewall Group '$($script:FirewallGroup)' rules (Allow agent + Block UDP/TCP 53 & 853)"
-            Expected = '>= 7 required rules'
+            Check    = "Windows Firewall Group '$($script:FirewallGroup)' rules (Allow agent + Block IPv4/IPv6 UDP/TCP 53 & 853)"
+            Expected = '>= 11 required rules'
             Actual   = if ($missing.Count -eq 0) { "$($fwRules.Count) rules (all required present)" } else { "$($fwRules.Count) rules; missing: $($missing -join ', ')" }
             Passed   = ($missing.Count -eq 0)
         })
@@ -1106,6 +1535,7 @@ function Split-CsvArray {
 }
 
 $KidAccounts = Split-CsvArray -Values $KidAccounts
+$ExemptAdminAccounts = Split-CsvArray -Values $ExemptAdminAccounts
 $UpstreamDnsIps = Split-CsvArray -Values $UpstreamDnsIps
 $AllowedExtensionIds = Split-CsvArray -Values $AllowedExtensionIds
 
@@ -1191,6 +1621,7 @@ if ($effectiveMode -eq 'Verify') {
             -Specs $registrySpecs `
             -SvcName $ServiceName `
             -KidAccountNames $KidAccounts `
+            -ExemptAdminAccounts $ExemptAdminAccounts `
             -SkipFirewallCheck:$SkipFirewall `
             -SkipAccountCheck:$SkipAccountHardening
     } finally {
@@ -1213,7 +1644,7 @@ if (-not $WhatIfPreference -and -not (Test-IsAdministrator)) {
 
 if ($effectiveMode -eq 'Apply') {
     if (-not $SkipAccountHardening) {
-        Invoke-ApplyAccountHardening -KidAccountNames $KidAccounts
+        Invoke-ApplyAccountHardening -KidAccountNames $KidAccounts -ExemptAdminAccounts $ExemptAdminAccounts
     }
 
     $tempMounted = Mount-OfflineKidUserHives -KidSids $resolvedKidSids
@@ -1230,6 +1661,9 @@ if ($effectiveMode -eq 'Apply') {
         }
 
         Invoke-ApplyRegistrySpecs -Specs $registrySpecs
+        if (-not $SkipBrowserPolicies -and -not $MachineWideBrowserPolicies -and @($resolvedKidSids).Count -gt 0) {
+            Invoke-HardenKidPolicyRegistryAcls -KidSids $resolvedKidSids
+        }
     } finally {
         Dismount-OfflineKidUserHives -LoadedSids $tempMounted
     }
@@ -1243,19 +1677,21 @@ if ($effectiveMode -eq 'Apply') {
             -LanDnsAllowed:$AllowLanDns
     }
 
-    if (-not $SkipServiceSetup) {
-        Invoke-ApplyServiceAndAclProvisioning `
-            -TargetDataDir $DataDir `
-            -TargetBinDir $BinDir `
-            -SvcName $ServiceName `
-            -ResolvedAgentPath $resolvedAgentPath `
-            -ResolvedHelperPath $resolvedHelperPath
-    }
+    Invoke-ApplyServiceAndAclProvisioning `
+        -TargetDataDir $DataDir `
+        -TargetBinDir $BinDir `
+        -SvcName $ServiceName `
+        -ResolvedAgentPath $resolvedAgentPath `
+        -ResolvedHelperPath $resolvedHelperPath `
+        -SkipServiceInstall:$SkipServiceSetup
 
     Write-Output "TetherGuard Windows hardening ($effectiveMode) completed."
 } elseif ($effectiveMode -eq 'Revert') {
     $tempMounted = Mount-OfflineKidUserHives -KidSids $resolvedKidSids
     try {
+        if (-not $MachineWideBrowserPolicies -and @($resolvedKidSids).Count -gt 0) {
+            Invoke-RevertKidPolicyRegistryAcls -KidSids $resolvedKidSids
+        }
         Invoke-RevertRegistrySpecs -BackupPath $backupPath -Specs $registrySpecs
     } finally {
         Dismount-OfflineKidUserHives -LoadedSids $tempMounted

@@ -309,7 +309,8 @@ async fn helper_agent_e2e_offline_totp_unlock_replay_rejection_and_chore_complet
         })
         .unwrap();
 
-    // 2. Complete chore `clean_room` (+20m) twice -> first granted + status refreshed, second rejected (max_per_day=1).
+    // 2. Submit chore `clean_room` (+20m) twice -> first submitted for parent approval (auto_approve=false),
+    //    second rejected (max_per_day=1).
     action_tx
         .send(UiAction::CompleteChore {
             chore_id: "clean_room".to_string(),
@@ -324,13 +325,7 @@ async fn helper_agent_e2e_offline_totp_unlock_replay_rejection_and_chore_complet
     let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
         let st = ui.snapshot();
-        if st.unlock_results.len() >= 2
-            && st.chore_results.len() >= 2
-            && st
-                .statuses
-                .last()
-                .is_some_and(|last| last.remaining_minutes == initial_remaining + 20)
-        {
+        if st.unlock_results.len() >= 2 && st.chore_results.len() >= 2 {
             break;
         }
         assert!(
@@ -352,15 +347,35 @@ async fn helper_agent_e2e_offline_totp_unlock_replay_rejection_and_chore_complet
         !final_ui.unlock_results[1].0,
         "Replayed TOTP code must be rejected"
     );
-    assert!(final_ui.chore_results[0].0, "First clean_room chore must succeed");
-    assert_eq!(final_ui.chore_results[0].1, 20);
+    assert!(
+        !final_ui.chore_results[0].0,
+        "Default clean_room chore must submit for parent approval instead of auto-granting"
+    );
+    assert_eq!(final_ui.chore_results[0].1, 0);
+    assert!(
+        final_ui.chore_results[0]
+            .2
+            .to_lowercase()
+            .contains("parent approval"),
+        "Expected parent approval message, got: {}",
+        final_ui.chore_results[0].2
+    );
     assert!(
         !final_ui.chore_results[1].0,
         "Second clean_room chore on same day must be rejected"
     );
+    assert_eq!(final_ui.chore_results[1].1, 0);
+    assert!(
+        final_ui.chore_results[1]
+            .2
+            .to_lowercase()
+            .contains("daily limit"),
+        "Expected daily limit message, got: {}",
+        final_ui.chore_results[1].2
+    );
     assert_eq!(
         final_ui.statuses.last().unwrap().remaining_minutes,
-        initial_remaining + 20
+        initial_remaining
     );
 }
 

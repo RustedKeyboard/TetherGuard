@@ -16,37 +16,22 @@
 .env
 .env.*
 /data/
-rmm-client-*.exe
-tether-agent-*.exe
 *.jks
 *.keystore
 keystore.properties
-tether-android/local.properties
-tether-android/.gradle/
-tether-android/build/
-tether-android/app/build/
-tether-android/app/src/main/jniLibs/
 *.apk
 *.aab
 
-# Stale backups, scratch HTML, and historical reports
+# Stale backups and scratch files
 /src_backup/
 /current_dashboard.html
 /dashboard_view.html
 /serve_this.html
 /CHROME_FIX_GUIDE.txt
-/features_complete.md
-/FIX_SUMMARY.md
-/MFA_IMPLEMENTATION.md
-/MFA_IMPLEMENTATION_COMPLETE.md
-/MFA_TEST_RESULTS.md
-/PROJECT_STRUCTURE.md
-/README_FEATURES.md
-/README_FINAL.md
-/rmm-hardening-validation-summary.md
-/RMM_HARDENING_FINAL_REPORT.md
-/SECURITY_FIX_SUMMARY.md
-/security_review_report.md
+
+# Markdown documentation & local reports (keep only root README.md tracked for GitHub)
+*.md
+!/README.md
 
 # OS / editor artifacts
 .DS_Store

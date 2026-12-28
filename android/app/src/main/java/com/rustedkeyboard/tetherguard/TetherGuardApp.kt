@@ -76,10 +76,11 @@ class TetherGuardApp : Application() {
         val networkStateProvider = AndroidNetworkStateProvider(this)
         secureStore = SecureStore.createAndroid(this)
         guardDatabase = GuardDatabase.create(this)
-        overviewCacheStore = RoomOverviewCacheStore(guardDatabase.overviewCacheDao())
-        approvalsCacheStore = RoomApprovalsCacheStore(guardDatabase.approvalsCacheDao())
-        alertsCacheStore = RoomAlertsCacheStore(guardDatabase.alertsCacheDao())
-        policiesCacheStore = RoomPoliciesCacheStore(guardDatabase.policiesCacheDao())
+        val cacheCipher = secureStore.createRoomPayloadCipher()
+        overviewCacheStore = RoomOverviewCacheStore(guardDatabase.overviewCacheDao(), cacheCipher)
+        approvalsCacheStore = RoomApprovalsCacheStore(guardDatabase.approvalsCacheDao(), cacheCipher)
+        alertsCacheStore = RoomAlertsCacheStore(guardDatabase.alertsCacheDao(), cacheCipher)
+        policiesCacheStore = RoomPoliciesCacheStore(guardDatabase.policiesCacheDao(), cacheCipher)
         apiClientFactory = GuardApiClientFactory(
             secureStore = secureStore,
             networkStateProvider = networkStateProvider,
@@ -112,8 +113,10 @@ class TetherGuardApp : Application() {
             networkStateProvider = networkStateProvider,
             onLocalDataCleared = {
                 PersistentWebSocketService.stop(this)
-                secureStore.credentials.value.unifiedPushDistributor?.let { dist ->
-                    runCatching { UnifiedPushManager.unregister(this, dist) }
+                secureStore.credentials.value.let { creds ->
+                    creds.unifiedPushDistributor?.let { dist ->
+                        runCatching { UnifiedPushManager.unregister(this, dist, creds.unifiedPushToken) }
+                    }
                 }
                 webSocketManager.stop()
                 overviewCacheStore.clear()

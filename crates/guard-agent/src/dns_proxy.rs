@@ -280,7 +280,7 @@ impl RequestHandler for GuardDnsHandler {
 
             // Scan DNS queries against rules.toml regardless of allow/block unless active user is an ExemptAdmin.
             let active_profile_id = match &guard.active_console_resolution {
-                AccountResolution::ExemptAdmin { .. } => None,
+                AccountResolution::ExemptAdmin { .. } | AccountResolution::Ignored { .. } => None,
                 AccountResolution::MatchedBound { profile_id }
                 | AccountResolution::AutoMatched { profile_id, .. } => Some(profile_id.clone()),
                 AccountResolution::Unassigned { .. } => None,
@@ -289,7 +289,7 @@ impl RequestHandler for GuardDnsHandler {
             if let Some(ref scanner) = guard.scanner {
                 if !matches!(
                     guard.active_console_resolution,
-                    AccountResolution::ExemptAdmin { .. }
+                    AccountResolution::ExemptAdmin { .. } | AccountResolution::Ignored { .. }
                 ) {
                     let hits = scanner.scan(RuleSource::Dns, &fqdn);
                     if !hits.is_empty() {

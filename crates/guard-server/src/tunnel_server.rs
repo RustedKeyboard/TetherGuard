@@ -8,7 +8,8 @@ use crate::storage::{
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use guard_policy::{
-    bind_discovered_account, evaluate_budget, is_exempt_admin_or_system, normalize_sid,
+    bind_discovered_account, evaluate_budget, extract_basename, find_account_override,
+    is_default_windows_system_or_builtin_account, is_exempt_admin_or_system, normalize_sid,
     AllowInstallsClaims, BindOutcome, DnsProxyConfig, GuardAgentEvent, GuardServerCommand,
     HardwareControlsConfig, KidProfile, LocalDate, OutboxEvent, PolicyDocument, ReportedAccount,
     Severity, SignedAgentUpdate, SignedAllowInstallsToken,
@@ -18,13 +19,23 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tether_core::{
-    accept_client_hello, complete_mtls_handshake, read_frame, write_frame, FramedTunnel,
-    HandshakeRateLimiter, InspectedClientHello, WireFrame,
+    accept_client_hello, complete_mtls_handshake, read_frame_with_timeout, write_frame,
+    FramedTunnel, HandshakeRateLimiter, InspectedClientHello, WireFrame,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, RwLock};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+/// Viewer sink receiving remote assistance frames forwarded from an online `guard-agent`.
+/// Video frames use a separate bounded channel (`try_send`) so slow browsers never stall
+/// control, terminal, or file-transfer traffic.
+#[derive(Clone)]
+pub struct RemoteViewerSink {
+    pub viewer_id: u64,
+    pub ctrl_tx: mpsc::Sender<WireFrame>,
+    pub video_tx: mpsc::Sender<WireFrame>,
+}
 
 #[derive(Clone)]
 pub struct ConnectedAgent {
@@ -34,6 +45,8 @@ pub struct ConnectedAgent {
     pub cert_sha256: String,
     pub peer_addr: String,
     pub tx: mpsc::Sender<GuardServerCommand>,
+    pub raw_tx: mpsc::Sender<WireFrame>,
+    pub remote_viewer: Arc<RwLock<Option<RemoteViewerSink>>>,
     pub cancel: CancellationToken,
 }
 
@@ -70,6 +83,45 @@ impl AgentRegistry {
         match sender {
             Some(tx) => tx.send(cmd).await.is_ok(),
             None => false,
+        }
+    }
+
+    pub async fn send_raw_to_machine(&self, machine_id: &str, frame: WireFrame) -> bool {
+        let sender = {
+            let map = self.inner.read().await;
+            map.get(machine_id).map(|a| a.raw_tx.clone())
+        };
+        match sender {
+            Some(tx) => tx.send(frame).await.is_ok(),
+            None => false,
+        }
+    }
+
+    pub async fn attach_remote_viewer(&self, machine_id: &str, sink: RemoteViewerSink) -> bool {
+        let slot = {
+            let map = self.inner.read().await;
+            map.get(machine_id).map(|a| Arc::clone(&a.remote_viewer))
+        };
+        match slot {
+            Some(arc) => {
+                let mut guard = arc.write().await;
+                *guard = Some(sink);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub async fn detach_remote_viewer(&self, machine_id: &str, viewer_id: u64) {
+        let slot = {
+            let map = self.inner.read().await;
+            map.get(machine_id).map(|a| Arc::clone(&a.remote_viewer))
+        };
+        if let Some(arc) = slot {
+            let mut guard = arc.write().await;
+            if guard.as_ref().map(|v| v.viewer_id) == Some(viewer_id) {
+                *guard = None;
+            }
         }
     }
 
@@ -304,12 +356,15 @@ pub async fn handle_inspected_tunnel(
 
     let (mut reader, mut writer) = FramedTunnel::new(accepted.stream).into_split();
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<GuardServerCommand>(128);
+    let (raw_tx, mut raw_rx) = mpsc::channel::<WireFrame>(128);
+    let remote_viewer: Arc<RwLock<Option<RemoteViewerSink>>> = Arc::new(RwLock::new(None));
     let session_cancel = shutdown.child_token();
 
     let writer_cancel = session_cancel.clone();
     let writer_task = tokio::spawn(async move {
         loop {
             tokio::select! {
+                biased;
                 _ = writer_cancel.cancelled() => break,
                 maybe_cmd = cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else { break };
@@ -324,16 +379,37 @@ pub async fn handle_inspected_tunnel(
                         }
                     }
                 }
+                maybe_raw = raw_rx.recv() => {
+                    let Some(frame) = maybe_raw else { continue };
+                    if write_frame(&mut writer, &frame).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
 
     let mut bound_machine_id: Option<String> = None;
+    let hb_idle_timeout = Duration::from_secs(
+        state
+            .config
+            .agent_defaults
+            .heartbeat_interval_secs
+            .max(5)
+            .saturating_mul(3)
+            .max(30),
+    );
+    const INITIAL_HELLO_TIMEOUT: Duration = Duration::from_secs(15);
 
     loop {
+        let idle_timeout = if bound_machine_id.is_some() {
+            hb_idle_timeout
+        } else {
+            INITIAL_HELLO_TIMEOUT
+        };
         let frame_res = tokio::select! {
             _ = session_cancel.cancelled() => break,
-            res = read_frame(&mut reader) => res,
+            res = read_frame_with_timeout(&mut reader, idle_timeout) => res,
         };
 
         let frame = match frame_res {
@@ -344,6 +420,23 @@ pub async fn handle_inspected_tunnel(
                 break;
             }
         };
+
+        if matches!(
+            frame.frame_type,
+            tether_core::FrameType::DesktopFrame
+                | tether_core::FrameType::TerminalData
+                | tether_core::FrameType::FileChunk
+        ) {
+            let viewer_opt = remote_viewer.read().await.clone();
+            if let Some(viewer) = viewer_opt {
+                if frame.frame_type == tether_core::FrameType::DesktopFrame {
+                    let _ = viewer.video_tx.try_send(frame);
+                } else {
+                    let _ = viewer.ctrl_tx.try_send(frame);
+                }
+            }
+            continue;
+        }
 
         let event: GuardAgentEvent = match frame.parse_control() {
             Ok(ev) => ev,
@@ -393,12 +486,34 @@ pub async fn handle_inspected_tunnel(
                     };
                     match enrolled {
                         Ok((new_rec, cert_pem, key_pem)) => {
+                            let now = now_unix_epoch();
                             let _ = state.record_audit(
                                 "agent",
                                 "Fleet Auto-Enroll",
                                 "agent.auto_enrolled",
                                 &new_rec.id,
                                 json!({
+                                    "device_name": new_rec.device_name,
+                                    "via_fleet_key": key_rec.id,
+                                    "group_id": new_rec.group_id,
+                                    "peer_addr": inspected.peer_addr,
+                                }),
+                            );
+                            let summary = format!(
+                                "New device '{}' auto-enrolled via fleet key '{}' from {}",
+                                new_rec.device_name, key_rec.id, inspected.peer_addr
+                            );
+                            let _ = state.emit_persisted_event(
+                                DomainEventKind::AlertTriggered,
+                                &new_rec.device_name,
+                                None,
+                                Some(Severity::Medium),
+                                Some("fleet_device_enrolled"),
+                                None,
+                                now,
+                                summary,
+                                &json!({
+                                    "key_id": new_rec.id,
                                     "device_name": new_rec.device_name,
                                     "via_fleet_key": key_rec.id,
                                     "group_id": new_rec.group_id,
@@ -415,6 +530,7 @@ pub async fn handle_inspected_tunnel(
                                 .await;
                         }
                         Err(reason) => {
+                            let now = now_unix_epoch();
                             let _ = state.record_audit(
                                 "agent",
                                 "Fleet Auto-Enroll",
@@ -422,6 +538,26 @@ pub async fn handle_inspected_tunnel(
                                 &key_rec.id,
                                 json!({
                                     "hostname": effective_host,
+                                    "peer_addr": inspected.peer_addr,
+                                    "reason": reason,
+                                }),
+                            );
+                            let summary = format!(
+                                "Fleet enrollment denied for '{}' via key '{}': {}",
+                                effective_host, key_rec.id, reason
+                            );
+                            let _ = state.emit_persisted_event(
+                                DomainEventKind::TamperDetected,
+                                effective_host,
+                                None,
+                                Some(Severity::High),
+                                Some("fleet_enrollment_denied"),
+                                None,
+                                now,
+                                summary,
+                                &json!({
+                                    "hostname": effective_host,
+                                    "via_fleet_key": key_rec.id,
                                     "peer_addr": inspected.peer_addr,
                                     "reason": reason,
                                 }),
@@ -457,6 +593,8 @@ pub async fn handle_inspected_tunnel(
                         cert_sha256: accepted.peer_cert_sha256.clone(),
                         peer_addr: inspected.peer_addr.clone(),
                         tx: cmd_tx.clone(),
+                        raw_tx: raw_tx.clone(),
+                        remote_viewer: Arc::clone(&remote_viewer),
                         cancel: session_cancel.clone(),
                     })
                     .await;
@@ -665,12 +803,15 @@ pub async fn handle_inspected_tunnel(
                         format!("Clock drift {}s detected", drift),
                         &payload,
                     );
-                    let _ = cmd_tx
-                        .send(GuardServerCommand::ServerTimeSync {
-                            server_utc_epoch: now,
-                        })
-                        .await;
                 }
+
+                // Always reply with ServerTimeSync so healthy agents receive a liveness frame
+                // within their read-idle timeout window.
+                let _ = cmd_tx
+                    .send(GuardServerCommand::ServerTimeSync {
+                        server_utc_epoch: now,
+                    })
+                    .await;
 
                 let existing_ver = state
                     .store
@@ -839,10 +980,24 @@ pub async fn handle_inspected_tunnel(
                     executed_at_epoch: report.executed_at_epoch,
                 });
             }
+            GuardAgentEvent::RemoteSession { message } => {
+                let viewer_opt = remote_viewer.read().await.clone();
+                if let Some(viewer) = viewer_opt {
+                    if let Ok(raw_frame) = WireFrame::control(&message) {
+                        let _ = viewer.ctrl_tx.try_send(raw_frame);
+                    }
+                }
+            }
         }
     }
 
+    // Drop any attached browser remote viewer immediately on tunnel teardown.
+    {
+        let mut guard = remote_viewer.write().await;
+        *guard = None;
+    }
     session_cancel.cancel();
+    drop(raw_tx);
     let _ = writer_task.await;
 
     if let Some(machine_id) = bound_machine_id {
@@ -942,13 +1097,43 @@ fn ingest_outbox_event(state: &AppState, machine_id: &str, ev: &OutboxEvent) {
                 .unwrap_or(Severity::Low)
         });
 
-    let summary = payload
+    let base_summary = payload
         .get("summary")
         .or_else(|| payload.get("reason"))
         .or_else(|| payload.get("message"))
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .unwrap_or_else(|| format!("{} on {}", ev.event_kind, machine_id));
+
+    let summary = if matches!(
+        ev.event_kind.as_str(),
+        "AppBlocked" | "AppSoftWarn" | "InstallBlocked"
+    ) {
+        let app_label = payload
+            .get("app_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                payload
+                    .get("exe_path")
+                    .or_else(|| payload.get("file_path"))
+                    .and_then(|v| v.as_str())
+                    .map(extract_basename)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+        match app_label {
+            Some(app) if !base_summary.to_ascii_lowercase().contains(&app.to_ascii_lowercase()) => {
+                format!("{} — {}", app, base_summary)
+            }
+            _ => base_summary,
+        }
+    } else {
+        base_summary
+    };
 
     let persisted_res = if let Some(kind) = canonical_kind {
         state.emit_persisted_event(
@@ -1044,6 +1229,11 @@ pub fn process_account_inventory(
             reported.display_name.clone()
         };
 
+        // Skip built-in default Windows service/virtual accounts completely.
+        if is_default_windows_system_or_builtin_account(&discovered).is_some() {
+            continue;
+        }
+
         // Safety Invariant: Administrators & root/system accounts are NEVER auto-bound.
         if is_exempt_admin_or_system(&discovered).is_some() {
             state.store.upsert_discovered_account(&DiscoveredAccountRecord {
@@ -1060,12 +1250,34 @@ pub fn process_account_inventory(
             continue;
         }
 
+        // Respect manual parent overrides (`ExemptAdmin` / `Ignored`): keep row tracked without
+        // auto-binding or emitting unassigned-account alerts. Keep `is_admin: false` because
+        // `discovered_accounts.is_admin` strictly tracks OS-detected Administrators; manual
+        // overrides live in `policy.account_overrides`.
+        if find_account_override(&policy, machine_id, &norm_sid).is_some() {
+            state.store.upsert_discovered_account(&DiscoveredAccountRecord {
+                machine_id: machine_id.to_string(),
+                os_user_id: norm_sid,
+                username: reported.username.clone(),
+                display_name,
+                is_admin: false,
+                group_sids: reported.group_sids.clone(),
+                bound_profile_id: None,
+                last_seen_epoch: now_epoch,
+                os_family: Some(os_family),
+            })?;
+            continue;
+        }
+
         let previously_known = state
             .store
             .get_discovered_account(machine_id, &norm_sid)?
             .is_some();
 
         match bind_discovered_account(&mut policy, &discovered, &bound_at) {
+            Ok(BindOutcome::Ignored { .. }) => {
+                continue;
+            }
             Ok(BindOutcome::NewlyBound {
                 profile_id,
                 matched_username,

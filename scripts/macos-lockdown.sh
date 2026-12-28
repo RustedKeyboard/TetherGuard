@@ -72,6 +72,30 @@ if [ "$DRY_RUN" -eq 0 ] && [ "$VERIFY" -eq 0 ] && [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
+is_valid_ext_id() {
+    local val="$1"
+    [[ "$val" =~ ^[A-Za-z0-9._@-]+$ ]] && [[ "$val" != -* ]] && [ "${#val}" -le 128 ]
+}
+
+is_valid_ip() {
+    local val="$1"
+    [[ "$val" =~ ^[0-9A-Fa-f:.]+$ ]] && [[ "$val" != -* ]] && [ "${#val}" -le 45 ]
+}
+
+is_upstream_ip() {
+    local needle
+    needle="$(echo "$1" | tr '[:upper:]' '[:lower:]')"
+    IFS=',' read -r -a up_arr <<< "$UPSTREAM_DNS_IPS"
+    for up in "${up_arr[@]}"; do
+        up="${up#"${up%%[![:space:]]*}"}"
+        up="${up%"${up##*[![:space:]]}"}"
+        local up_l
+        up_l="$(echo "$up" | tr '[:upper:]' '[:lower:]')"
+        [ "$up_l" = "$needle" ] && return 0
+    done
+    return 1
+}
+
 build_mobileconfig_xml() {
     local dl_restriction=1
     if [ "$BLOCK_ALL_DOWNLOADS" -eq 1 ]; then
@@ -93,6 +117,10 @@ build_mobileconfig_xml() {
             ext="${ext#"${ext%%[![:space:]]*}"}"
             ext="${ext%"${ext##*[![:space:]]}"}"
             [ -z "$ext" ] && continue
+            if ! is_valid_ext_id "$ext"; then
+                echo "Warning: skipping invalid extension ID '${ext}'" >&2
+                continue
+            fi
             ext_allow_xml="${ext_allow_xml}
                             <string>${ext}</string>"
             ff_ext_xml="${ff_ext_xml}
@@ -362,7 +390,27 @@ for ip in "${ip_arr[@]}"; do
     ip="${ip#"${ip%%[![:space:]]*}"}"
     ip="${ip%"${ip##*[![:space:]]}"}"
     [ -z "$ip" ] && continue
+    if ! is_valid_ip "$ip"; then
+        echo "Warning: skipping invalid upstream DNS IP '${ip}'" >&2
+        continue
+    fi
     UPSTREAM_PF_RULES="${UPSTREAM_PF_RULES}pass out quick proto {tcp, udp} to ${ip} port {53, 443, 853}
+"
+done
+
+BYPASS_PF_RULES=""
+KNOWN_DOH_IPS=(
+    "8.8.8.8" "8.8.4.4" "1.1.1.1" "1.0.0.1"
+    "9.9.9.9" "149.112.112.112" "208.67.222.222" "208.67.220.220"
+    "2001:4860:4860::8888" "2001:4860:4860::8844"
+    "2606:4700:4700::1111" "2606:4700:4700::1001"
+    "2620:fe::fe" "2620:fe::9"
+)
+for bip in "${KNOWN_DOH_IPS[@]}"; do
+    if is_upstream_ip "$bip"; then
+        continue
+    fi
+    BYPASS_PF_RULES="${BYPASS_PF_RULES}block drop out quick proto {tcp, udp} to ${bip} port {53, 443, 853}
 "
 done
 
@@ -372,9 +420,12 @@ pass quick on lo0 all
 # Allow configured upstream family DNS & failsafe resolvers
 ${UPSTREAM_PF_RULES}# Allow guard-agent service user and root daemon DNS
 pass out quick proto {tcp, udp} to any port {53, 853} user $AGENT_USER
-# Block direct external DNS / DoT / DoQ bypasses for all other processes
+pass out quick proto {tcp, udp} to any port {53, 853} user root
+# Block known third-party public DoH/DoT bypass resolvers
+${BYPASS_PF_RULES}# Block direct external DNS / DoT / DoQ bypasses for all other processes
 block drop out proto {tcp, udp} to any port {53, 853}
 EOF
+chmod 600 /etc/pf.anchors/com.tetherguard
 
 if ! grep -q "com.tetherguard" /etc/pf.conf; then
     echo 'anchor "com.tetherguard"' >> /etc/pf.conf
@@ -414,6 +465,7 @@ fi
 # Generate Apple Configuration Profile (.mobileconfig) for Chrome, Edge, and Firefox
 mkdir -p "$(dirname "$PROFILE_PATH")"
 build_mobileconfig_xml > "$PROFILE_PATH"
+chmod 644 "$PROFILE_PATH"
 
 echo "Lockdown applied successfully."
 echo "Install '${PROFILE_PATH}' in System Settings > Privacy & Security > Profiles for each kid account (or via MDM)."

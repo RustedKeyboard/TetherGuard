@@ -24,6 +24,7 @@ import java.io.IOException
 import java.security.cert.CertPathValidatorException
 import java.security.cert.CertificateException
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.X509TrustManager
 import javax.net.ssl.SSLException
 
 sealed interface PairingError {
@@ -66,6 +67,7 @@ class PairingRepository(
     private val lanConnectTimeoutMs: Int = FailoverInterceptor.DEFAULT_LAN_CONNECT_TIMEOUT_MS,
     private val requireHttps: Boolean = true,
     private val onLocalDataCleared: suspend () -> Unit = {},
+    private val wanTrustManagerOverride: X509TrustManager? = null,
 ) {
     suspend fun pairFromRawPayload(
         rawPayload: String,
@@ -85,9 +87,12 @@ class PairingRepository(
     ): PairingResult {
         val cleanLabel = deviceLabel.trim().ifEmpty { DEFAULT_DEVICE_LABEL }
         val tls = try {
-            CustomCaTrustHelper.buildTlsMaterials(
+            CustomCaTrustHelper.buildEndpointScopedTlsMaterials(
+                primaryUrl = payload.publicUrl,
+                lanUrl = payload.lanUrl,
                 pinnedCaCertPem = payload.caCertPem,
                 pinnedCaSha256 = payload.caSha256,
+                wanTrustManagerOverride = wanTrustManagerOverride,
             )
         } catch (e: Exception) {
             return PairingResult.Failure(

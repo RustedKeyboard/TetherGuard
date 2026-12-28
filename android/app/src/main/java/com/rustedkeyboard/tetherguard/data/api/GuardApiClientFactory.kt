@@ -8,6 +8,7 @@ import okhttp3.OkHttpClient
 import retrofit2.Retrofit
 import retrofit2.converter.kotlinx.serialization.asConverterFactory
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.X509TrustManager
 
 /**
  * Builds and manages the shared OkHttp + Retrofit client bound to [SecureStore],
@@ -20,6 +21,7 @@ class GuardApiClientFactory(
     lanConnectTimeoutMs: Int = FailoverInterceptor.DEFAULT_LAN_CONNECT_TIMEOUT_MS,
     lanCooldownMs: Long = FailoverInterceptor.DEFAULT_LAN_COOLDOWN_MS,
     requireHttps: Boolean = true,
+    internal val wanTrustManagerOverride: X509TrustManager? = null,
 ) {
     private val lock = Any()
     private val authInterceptor = AuthHeaderInterceptor { secureStore.bearerToken() }
@@ -40,7 +42,14 @@ class GuardApiClientFactory(
 
     val activeRoute: StateFlow<EndpointRoute> = failoverInterceptor.activeRoute
 
-    private var cachedTlsSignature: Pair<String?, String?>? = null
+    private data class TlsCacheKey(
+        val primaryServerUrl: String?,
+        val lanServerUrl: String?,
+        val pinnedCaCertPem: String?,
+        val pinnedCaSha256: String?,
+    )
+
+    private var cachedTlsSignature: TlsCacheKey? = null
     private var cachedClient: OkHttpClient? = null
     private var cachedWsClient: OkHttpClient? = null
     private var cachedService: GuardApiService? = null
@@ -66,13 +75,21 @@ class GuardApiClientFactory(
 
     private fun ensureFreshClientLocked() {
         val creds = secureStore.credentials.value
-        val signature = creds.pinnedCaCertPem to creds.pinnedCaSha256
+        val signature = TlsCacheKey(
+            primaryServerUrl = creds.primaryServerUrl,
+            lanServerUrl = creds.lanServerUrl,
+            pinnedCaCertPem = creds.pinnedCaCertPem,
+            pinnedCaSha256 = creds.pinnedCaSha256,
+        )
         if (cachedClient != null && cachedTlsSignature == signature) {
             return
         }
-        val tls = CustomCaTrustHelper.buildTlsMaterials(
+        val tls = CustomCaTrustHelper.buildEndpointScopedTlsMaterials(
+            primaryUrl = creds.primaryServerUrl,
+            lanUrl = creds.lanServerUrl,
             pinnedCaCertPem = creds.pinnedCaCertPem,
             pinnedCaSha256 = creds.pinnedCaSha256,
+            wanTrustManagerOverride = wanTrustManagerOverride,
         )
         val client = OkHttpClient.Builder()
             .sslSocketFactory(tls.sslSocketFactory, tls.trustManager)

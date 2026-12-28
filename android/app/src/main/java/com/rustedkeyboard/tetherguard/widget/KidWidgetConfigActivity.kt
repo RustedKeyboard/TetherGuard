@@ -4,6 +4,7 @@ import android.appwidget.AppWidgetManager
 import android.content.Intent
 import android.os.Bundle
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -43,6 +44,37 @@ import com.rustedkeyboard.tetherguard.security.AppLockState
 import com.rustedkeyboard.tetherguard.security.BiometricAuthHelper
 import kotlinx.coroutines.launch
 
+internal object WidgetConfigSecurity {
+    enum class AuthDecision {
+        ALLOW_UNLOCKED,
+        REQUIRE_BIOMETRIC,
+        DENY_NOT_PAIRED,
+        DENY_NO_DEVICE_LOCK,
+    }
+
+    fun isOwnedWidgetProvider(
+        providerPackage: String?,
+        providerClassName: String?,
+        expectedPackage: String,
+        expectedReceiverClassName: String,
+    ): Boolean {
+        return providerPackage == expectedPackage && providerClassName == expectedReceiverClassName
+    }
+
+    fun evaluateAuthDecision(
+        isPaired: Boolean,
+        isAppUnlocked: Boolean,
+        hasDeviceSecurity: Boolean,
+    ): AuthDecision {
+        return when {
+            !isPaired -> AuthDecision.DENY_NOT_PAIRED
+            !hasDeviceSecurity -> AuthDecision.DENY_NO_DEVICE_LOCK
+            isAppUnlocked -> AuthDecision.ALLOW_UNLOCKED
+            else -> AuthDecision.REQUIRE_BIOMETRIC
+        }
+    }
+}
+
 /**
  * Widget configuration activity letting parents choose which kid profile(s) appear on the
  * Home Screen widget.
@@ -55,6 +87,7 @@ class KidWidgetConfigActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setResult(RESULT_CANCELED)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
 
         appWidgetId = intent?.extras?.getInt(
             AppWidgetManager.EXTRA_APPWIDGET_ID,
@@ -66,14 +99,47 @@ class KidWidgetConfigActivity : FragmentActivity() {
             return
         }
 
-        val app = application as TetherGuardApp
-        val needsBiometric = app.secureStore.isPaired() &&
-            app.appLockController.state.value !is AppLockState.Unlocked &&
-            BiometricAuthHelper.hasDeviceSecurityConfigured(this)
-
-        if (needsBiometric) {
-            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        val widgetInfo = AppWidgetManager.getInstance(this).getAppWidgetInfo(appWidgetId)
+        val isOwnedWidget = WidgetConfigSecurity.isOwnedWidgetProvider(
+            providerPackage = widgetInfo?.provider?.packageName,
+            providerClassName = widgetInfo?.provider?.className,
+            expectedPackage = packageName,
+            expectedReceiverClassName = TetherGuardWidgetReceiver::class.java.name,
+        )
+        if (!isOwnedWidget) {
+            finish()
+            return
         }
+
+        val app = application as TetherGuardApp
+        val authDecision = WidgetConfigSecurity.evaluateAuthDecision(
+            isPaired = app.secureStore.isPaired(),
+            isAppUnlocked = app.appLockController.state.value is AppLockState.Unlocked,
+            hasDeviceSecurity = BiometricAuthHelper.hasDeviceSecurityConfigured(this),
+        )
+        when (authDecision) {
+            WidgetConfigSecurity.AuthDecision.DENY_NOT_PAIRED -> {
+                Toast.makeText(
+                    this,
+                    "Open TetherGuard to pair this device first.",
+                    Toast.LENGTH_SHORT,
+                ).show()
+                finish()
+                return
+            }
+            WidgetConfigSecurity.AuthDecision.DENY_NO_DEVICE_LOCK -> {
+                Toast.makeText(
+                    this,
+                    "Configure a device screen lock (PIN/biometric) to configure TetherGuard widgets.",
+                    Toast.LENGTH_LONG,
+                ).show()
+                finish()
+                return
+            }
+            WidgetConfigSecurity.AuthDecision.ALLOW_UNLOCKED,
+            WidgetConfigSecurity.AuthDecision.REQUIRE_BIOMETRIC -> Unit
+        }
+        val needsBiometric = authDecision == WidgetConfigSecurity.AuthDecision.REQUIRE_BIOMETRIC
 
         setContent {
             MaterialTheme {

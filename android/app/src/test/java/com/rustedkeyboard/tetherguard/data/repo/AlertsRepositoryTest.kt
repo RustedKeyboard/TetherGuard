@@ -164,7 +164,7 @@ class AlertsRepositoryTest {
             val store = createTestSecureStore(
                 StoredCredentials(
                     bearerToken = "tok-alerts-secret",
-                    primaryServerUrl = server.url("/").toString().trimEnd('/'),
+                    primaryServerUrl = "https://127.0.0.1:${server.port}",
                     pinnedCaCertPem = rootCa.certificatePem(),
                 )
             )

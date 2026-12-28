@@ -764,6 +764,9 @@ impl AgentStore {
     // Offline Telemetry & Alert Outbox Queue
     // ------------------------------------------------------------------------
 
+    /// Maximum number of encrypted outbox rows retained locally to prevent unbounded growth.
+    pub const MAX_OUTBOX_ROWS: usize = 5_000;
+
     pub fn enqueue_outbox(
         &self,
         created_at_epoch: u64,
@@ -777,7 +780,17 @@ impl AgentStore {
              VALUES (?1, ?2, ?3)",
             params![created_at_epoch as i64, event_kind, enc],
         )?;
-        Ok(conn.last_insert_rowid())
+        let row_id = conn.last_insert_rowid();
+        let _ = conn.execute(
+            "DELETE FROM telemetry_outbox
+             WHERE id IN (
+                 SELECT id FROM telemetry_outbox
+                 ORDER BY id ASC
+                 LIMIT MAX(0, (SELECT COUNT(*) FROM telemetry_outbox) - ?1)
+             )",
+            params![Self::MAX_OUTBOX_ROWS as i64],
+        );
+        Ok(row_id)
     }
 
     pub fn peek_outbox(&self, limit: usize) -> Result<Vec<OutboxEvent>, AgentError> {

@@ -5,6 +5,8 @@ import com.google.crypto.tink.KeysetHandle
 import com.google.crypto.tink.RegistryConfiguration
 import com.google.crypto.tink.aead.AeadConfig
 import com.google.crypto.tink.aead.PredefinedAeadParameters
+import com.rustedkeyboard.tetherguard.data.api.dto.OverviewResponse
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -121,5 +123,65 @@ class SecureStoreTest {
         assertFalse(store.isPaired())
         assertNull(store.bearerToken())
         assertEquals(StoredCredentials(), store.loadCredentials())
+    }
+
+    @Test
+    fun roomPayloadCipherEncryptsRoomCacheColumnsWithDomainSeparation() = runTest {
+        val cipher = RoomPayloadCipher(newJvmCipher())
+        val secretJson = """{"secret":"kid-maya-laptop"}"""
+        val encrypted = cipher.encrypt("overview:overview", secretJson)
+
+        assertTrue(encrypted.startsWith(RoomPayloadCipher.ENCRYPTED_PREFIX))
+        assertFalse(encrypted.contains("kid-maya-laptop"))
+        assertEquals(secretJson, cipher.decrypt("overview:overview", encrypted))
+
+        // Wrong domain AAD must fail authentication.
+        assertThrows(SecureStoreException::class.java) {
+            cipher.decrypt("alerts:alerts", encrypted)
+        }
+        // Legacy plaintext JSON must be rejected.
+        assertThrows(SecureStoreException::class.java) {
+            cipher.decrypt("overview:overview", secretJson)
+        }
+        // Tampered ciphertext must fail authentication.
+        val raw = Base64.getDecoder().decode(encrypted.removePrefix(RoomPayloadCipher.ENCRYPTED_PREFIX))
+        raw[raw.lastIndex] = (raw.last().toInt() xor 0x01).toByte()
+        assertThrows(SecureStoreException::class.java) {
+            cipher.decrypt("overview:overview", RoomPayloadCipher.ENCRYPTED_PREFIX + Base64.getEncoder().encodeToString(raw))
+        }
+
+        // Roundtrip through RoomOverviewCacheStore with a fake DAO and verify stored DB row is encrypted.
+        var row: OverviewCacheEntity? = null
+        val fakeDao = object : OverviewCacheDao {
+            override suspend fun load(id: Int): OverviewCacheEntity? = row
+            override suspend fun upsert(entity: OverviewCacheEntity) {
+                row = entity
+            }
+            override suspend fun clear() {
+                row = null
+            }
+        }
+        val cacheStore = RoomOverviewCacheStore(fakeDao, cipher)
+        val snapshot = CachedOverviewSnapshot(
+            overview = OverviewResponse(
+                policyRevisionId = "rev-secret-42",
+                signingPubkeyHex = "aa",
+            ),
+            tamperMachineIds = setOf("secret-pc-name"),
+            installModeExpiriesEpoch = mapOf("secret-kid" to 1_900_000_000L),
+            updatedAtMs = 1234L,
+        )
+        cacheStore.save(snapshot)
+
+        val stored = row!!
+        assertTrue(stored.overviewJson.startsWith(RoomPayloadCipher.ENCRYPTED_PREFIX))
+        assertFalse(stored.overviewJson.contains("rev-secret-42"))
+        assertFalse(stored.tamperMachineIdsJson.contains("secret-pc-name"))
+        assertFalse(stored.installModeExpiriesJson.contains("secret-kid"))
+
+        val reloaded = cacheStore.load()!!
+        assertEquals("rev-secret-42", reloaded.overview.policyRevisionId)
+        assertEquals(setOf("secret-pc-name"), reloaded.tamperMachineIds)
+        assertEquals(mapOf("secret-kid" to 1_900_000_000L), reloaded.installModeExpiriesEpoch)
     }
 }

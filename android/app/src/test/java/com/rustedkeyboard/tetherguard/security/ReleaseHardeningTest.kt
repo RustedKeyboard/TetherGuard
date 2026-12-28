@@ -44,12 +44,14 @@ class ReleaseHardeningTest {
             pinnedCaCertPem = "-----BEGIN CERTIFICATE-----SECRET-----END CERTIFICATE-----",
             offlineTotpSecretBase32 = "JBSWY3DPEHPK3PXP",
             unifiedPushEndpoint = "https://ntfy.example.com/private-topic-secret",
+            unifiedPushToken = "deadbeefcafebabe0123456789abcdef",
         )
         val credsStr = creds.toString()
         assertFalse(credsStr.contains("super-secret-bearer-token"))
         assertFalse(credsStr.contains("SECRET-----END"))
         assertFalse(credsStr.contains("JBSWY3DPEHPK3PXP"))
         assertFalse(credsStr.contains("private-topic-secret"))
+        assertFalse(credsStr.contains("deadbeefcafebabe0123456789abcdef"))
         assertTrue(credsStr.contains("[REDACTED]"))
 
         val pairing = PairingPayload(
@@ -135,6 +137,10 @@ class ReleaseHardeningTest {
         assertTrue(manifest.contains("""android:networkSecurityConfig="@xml/network_security_config""""))
         assertTrue(manifest.contains("""android:dataExtractionRules="@xml/data_extraction_rules""""))
         assertTrue(manifest.contains("""android:fullBackupContent="@xml/backup_rules""""))
+        assertTrue(manifest.contains("""android:name=".push.NotificationActionConfirmActivity""""))
+        assertTrue(
+            Regex("""android:name="\.push\.NotificationActionConfirmActivity"[^>]*android:exported="false"""").containsMatchIn(manifest)
+        )
 
         val nsc = resolveAppFile("src/main/res/xml/network_security_config.xml").readText()
         assertTrue(nsc.contains("""cleartextTrafficPermitted="false""""))
@@ -190,6 +196,7 @@ class ReleaseHardeningTest {
         assertTrue(rules.contains("com.rustedkeyboard.tetherguard.data.api.GuardApiService"))
         assertTrue(rules.contains("com.rustedkeyboard.tetherguard.push.UnifiedPushReceiver"))
         assertTrue(rules.contains("com.rustedkeyboard.tetherguard.push.NotificationActionWorker"))
+        assertTrue(rules.contains("com.rustedkeyboard.tetherguard.push.NotificationActionConfirmActivity"))
         assertTrue(rules.contains("com.rustedkeyboard.tetherguard.widget.WidgetActionWorker"))
         assertTrue(rules.contains("com.rustedkeyboard.tetherguard.widget.WidgetRefreshWorker"))
         assertTrue(rules.contains("androidx.glance.appwidget.action.ActionCallback"))

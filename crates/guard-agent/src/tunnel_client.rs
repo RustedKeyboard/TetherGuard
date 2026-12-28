@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tether_core::tunnel::{connect_mtls_stream, FramedTunnel, ReconnectBackoff, TunnelClientConfig};
 use tether_core::{
     build_tls_client_config_for_stamped, extract_and_verify_config, set_private_dir_permissions,
-    set_private_file_permissions, strip_existing_trailer, verify_profile_input,
+    strip_existing_trailer, verify_profile_input, write_private_file_atomic,
     StampedClientConfig, WireFrame,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -313,6 +313,7 @@ pub fn dispatch_server_command(
             ok: true,
             detail: format!("Queued lockdown {} ({})", action.as_str(), request_id),
         }]),
+        GuardServerCommand::RemoteSession { .. } => Ok(vec![]),
         GuardServerCommand::BudgetPoolSync {
             profile_id,
             local_date,
@@ -379,12 +380,9 @@ pub fn persist_stamped_trailer_to_data_dir(
         return Ok(None);
     };
     std::fs::create_dir_all(&config.data_dir)?;
-    let _ = set_private_dir_permissions(&config.data_dir);
+    set_private_dir_permissions(&config.data_dir).map_err(AgentError::Crypto)?;
     let dest = config.enrolled_profile_path();
-    let tmp = dest.with_extension("tethercfg.tmp");
-    std::fs::write(&tmp, &raw_trailer)?;
-    let _ = std::fs::remove_file(&dest);
-    std::fs::rename(&tmp, &dest)?;
+    write_private_file_atomic(&dest, &raw_trailer).map_err(AgentError::Crypto)?;
     Ok(Some(stamped))
 }
 
@@ -447,18 +445,17 @@ pub fn load_or_create_machine_uid(data_dir: &Path) -> Option<String> {
         }
     }
     let _ = std::fs::create_dir_all(data_dir);
-    let _ = set_private_dir_permissions(data_dir);
+    if let Err(e) = set_private_dir_permissions(data_dir) {
+        tracing::warn!(error = %e, path = %data_dir.display(), "Failed to secure data dir before writing machine_uid");
+    }
     let mut bytes = [0u8; 16];
     let rng = SystemRandom::new();
     if rng.fill(&mut bytes).is_err() {
         return None;
     }
     let generated = hex::encode(bytes);
-    let tmp = id_path.with_extension("tmp");
-    if std::fs::write(&tmp, &generated).is_ok() {
-        set_private_file_permissions(&tmp);
-        let _ = std::fs::rename(&tmp, &id_path);
-        set_private_file_permissions(&id_path);
+    if let Err(e) = write_private_file_atomic(&id_path, generated.as_bytes()) {
+        tracing::warn!(error = %e, path = %id_path.display(), "Failed to persist machine_uid securely");
     }
     Some(generated)
 }
@@ -506,15 +503,10 @@ pub fn save_enrolled_identity(
         .ok_or_else(|| AgentError::Tunnel("Invalid fleet_key_id for enrolled identity".to_string()))?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
-        set_private_dir_permissions(parent);
+        set_private_dir_permissions(parent).map_err(AgentError::Crypto)?;
     }
     let json = serde_json::to_vec_pretty(id)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &json)?;
-    set_private_file_permissions(&tmp);
-    let _ = std::fs::remove_file(&path);
-    std::fs::rename(&tmp, &path)?;
-    set_private_file_permissions(&path);
+    write_private_file_atomic(&path, &json).map_err(AgentError::Crypto)?;
     Ok(())
 }
 
@@ -949,13 +941,28 @@ where
 {
     let (mut reader, mut writer) = framed.into_split();
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<WireFrame>(128);
+    let (video_tx, mut video_rx) = tokio::sync::mpsc::channel::<WireFrame>(8);
     let session_cancel = shutdown.child_token();
     let lockdown_gate = Arc::new(tokio::sync::Semaphore::new(1));
+    let mut remote_mgr =
+        crate::remote_session::RemoteSessionManager::new(out_tx.clone(), video_tx);
 
-    // Dedicated writer task: drains queued outbound frames (including final CommandAck on update restart).
+    // Dedicated writer task: uses `biased;` select so control, heartbeat, terminal, and file
+    // frames always take priority over video frames under congestion.
     let writer_cancel = session_cancel.clone();
     let writer_task = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
+        loop {
+            let frame = tokio::select! {
+                biased;
+                ctrl = out_rx.recv() => match ctrl {
+                    Some(f) => f,
+                    None => break,
+                },
+                vid = video_rx.recv() => match vid {
+                    Some(f) => f,
+                    None => continue,
+                },
+            };
             if tether_core::write_frame(&mut writer, &frame).await.is_err() {
                 writer_cancel.cancel();
                 break;
@@ -1092,13 +1099,21 @@ where
         }
     });
 
+    let read_idle_timeout = if fleet_ctx.is_some() {
+        Duration::from_secs(15)
+    } else {
+        heartbeat_interval
+            .saturating_mul(3)
+            .max(Duration::from_secs(30))
+    };
+
     let mut outcome = SessionOutcome::Disconnected;
     let mut trigger_shutdown = false;
 
     loop {
         let incoming = tokio::select! {
             _ = session_cancel.cancelled() => break,
-            res = tether_core::read_frame(&mut reader) => res,
+            res = tether_core::read_frame_with_timeout(&mut reader, read_idle_timeout) => res,
         };
         let frame = match incoming {
             Ok(Some(f)) => f,
@@ -1108,6 +1123,13 @@ where
                 break;
             }
         };
+        if matches!(
+            frame.frame_type,
+            tether_core::FrameType::TerminalData | tether_core::FrameType::FileChunk
+        ) {
+            remote_mgr.handle_binary_frame(frame);
+            continue;
+        }
         let cmd: GuardServerCommand = match frame.parse_control() {
             Ok(c) => c,
             Err(e) => {
@@ -1115,6 +1137,14 @@ where
                 break;
             }
         };
+
+        if let GuardServerCommand::RemoteSession { message } = cmd {
+            if let Some(desktop_active) = remote_mgr.handle_control_message(message).await {
+                let mut guard = engine.lock().await;
+                let _ = guard.notify_remote_assistance_toast(desktop_active);
+            }
+            continue;
+        }
 
         if let GuardServerCommand::EnrollIdentity {
             client_key_id,
@@ -1142,6 +1172,7 @@ where
             request_id,
             action,
             kid_accounts,
+            exempt_admin_accounts,
             allow_lan_dns,
             block_all_downloads,
             allowed_extension_ids,
@@ -1208,6 +1239,7 @@ where
                     upstream_dns_ips,
                     kid_accounts,
                     admin_usernames,
+                    exempt_admin_accounts,
                     allow_lan_dns,
                     block_all_downloads,
                     allowed_extension_ids,
@@ -1266,7 +1298,10 @@ where
         }
     }
 
-    // Orderly teardown: stop heartbeats first, then drop out_tx so writer_task flushes queued frames.
+    // Orderly teardown: stop remote assistance streams/PTYs/transfers and drop remote_mgr
+    // BEFORE awaiting writer_task so its internal adapter task releases its `out_tx` clone.
+    remote_mgr.shutdown_all();
+    drop(remote_mgr);
     hb_cancel.cancel();
     let _ = heartbeat_task.await;
     drop(out_tx);

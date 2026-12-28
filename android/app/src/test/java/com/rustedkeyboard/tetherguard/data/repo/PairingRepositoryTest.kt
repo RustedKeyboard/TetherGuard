@@ -113,7 +113,7 @@ class PairingRepositoryTest {
             val repo = PairingRepository(store, factory, networkStateProvider = { false })
 
             val payload = PairingPayload(
-                publicUrl = server.url("/").toString().trimEnd('/'),
+                publicUrl = "https://127.0.0.1:${server.port}",
                 pairingToken = "one_time_qr_token_xyz",
                 caCertPem = rootCa.certificatePem(),
                 caSha256 = CustomCaTrustHelper.sha256FingerprintHex(rootCa.certificate),
@@ -171,7 +171,7 @@ class PairingRepositoryTest {
             val repo = PairingRepository(store, factory, networkStateProvider = { false })
 
             val payload = PairingPayload(
-                publicUrl = server.url("/").toString().trimEnd('/'),
+                publicUrl = "https://127.0.0.1:${server.port}",
                 pairingToken = "expired_token",
                 caCertPem = rootCa.certificatePem(),
             )
@@ -201,7 +201,7 @@ class PairingRepositoryTest {
             // Case 1: Wrong CA cert
             val wrongCaResult = repo.pair(
                 PairingPayload(
-                    publicUrl = server.url("/").toString().trimEnd('/'),
+                    publicUrl = "https://127.0.0.1:${server.port}",
                     pairingToken = "tok-1",
                     caCertPem = trustedCa.certificatePem(),
                 ),
@@ -214,7 +214,7 @@ class PairingRepositoryTest {
             // Case 2: Right CA cert, wrong SHA-256 fingerprint pin
             val wrongPinResult = repo.pair(
                 PairingPayload(
-                    publicUrl = server.url("/").toString().trimEnd('/'),
+                    publicUrl = "https://127.0.0.1:${server.port}",
                     pairingToken = "tok-2",
                     caCertPem = serverCa.certificatePem(),
                     caSha256 = "f".repeat(64),
@@ -231,8 +231,9 @@ class PairingRepositoryTest {
 
     @Test
     fun failsOverFromUnreachableLanToWanDuringPairing() = runTest {
-        val (rootCa, handshake) = createLocalTlsBundle()
-        val wanServer = MockWebServer().apply { useHttps(handshake.sslSocketFactory(), false) }
+        val (lanCa, _) = createLocalTlsBundle()
+        val (wanCa, wanHandshake) = createLocalTlsBundle()
+        val wanServer = MockWebServer().apply { useHttps(wanHandshake.sslSocketFactory(), false) }
         wanServer.start(InetAddress.getByName("127.0.0.1"), 0)
         val deadLanPort = allocateUnusedLocalPort()
         try {
@@ -253,20 +254,28 @@ class PairingRepositoryTest {
             )
             wanServer.enqueue(MockResponse().setResponseCode(404)) // TOTP optional
 
+            val wanTrustManager = CustomCaTrustHelper.buildTlsMaterials(
+                pinnedCaCertPem = wanCa.certificatePem(),
+            ).trustManager
             val store = createTestSecureStore()
-            val factory = GuardApiClientFactory(store, networkStateProvider = { true })
+            val factory = GuardApiClientFactory(
+                secureStore = store,
+                networkStateProvider = { true },
+                wanTrustManagerOverride = wanTrustManager,
+            )
             val repo = PairingRepository(
                 secureStore = store,
                 apiClientFactory = factory,
                 networkStateProvider = { true },
                 lanConnectTimeoutMs = 400,
+                wanTrustManagerOverride = wanTrustManager,
             )
 
             val payload = PairingPayload(
-                publicUrl = wanServer.url("/").toString().trimEnd('/'),
+                publicUrl = "https://127.0.0.1:${wanServer.port}",
                 lanUrl = "https://127.0.0.1:$deadLanPort",
                 pairingToken = "lan_failover_tok",
-                caCertPem = rootCa.certificatePem(),
+                caCertPem = lanCa.certificatePem(),
             )
 
             val result = repo.pair(payload, deviceLabel = "Samsung S24")
@@ -296,7 +305,7 @@ class PairingRepositoryTest {
                     tokenSha256 = hash,
                     parentId = "parent_mom",
                     parentDisplayName = "Mom",
-                    primaryServerUrl = server.url("/").toString().trimEnd('/'),
+                    primaryServerUrl = "https://127.0.0.1:${server.port}",
                     pinnedCaCertPem = rootCa.certificatePem(),
                     offlineTotpSecretBase32 = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
                 )
@@ -334,7 +343,7 @@ class PairingRepositoryTest {
                 StoredCredentials(
                     bearerToken = "tok_for_fallback",
                     tokenSha256 = hash,
-                    primaryServerUrl = server.url("/").toString().trimEnd('/'),
+                    primaryServerUrl = "https://127.0.0.1:${server.port}",
                     pinnedCaCertPem = rootCa.certificatePem(),
                 )
             )

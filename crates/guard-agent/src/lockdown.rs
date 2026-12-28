@@ -49,6 +49,7 @@ pub struct LockdownRequestContext {
     pub upstream_dns_ips: Vec<String>,
     pub kid_accounts: Vec<String>,
     pub admin_usernames: Vec<String>,
+    pub exempt_admin_accounts: Vec<String>,
     pub allow_lan_dns: bool,
     pub block_all_downloads: bool,
     pub allowed_extension_ids: Vec<String>,
@@ -117,9 +118,10 @@ pub fn sanitize_kid_accounts(requested: &[String], admin_usernames: &[String]) -
         if trimmed.is_empty() || trimmed.len() > 64 {
             continue;
         }
-        if !trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ' ' | '-'))
+        if trimmed.starts_with('-')
+            || !trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ' ' | '-'))
         {
             continue;
         }
@@ -140,6 +142,37 @@ pub fn sanitize_kid_accounts(requested: &[String], admin_usernames: &[String]) -
     out
 }
 
+/// Strictly filter and sanitize exempt administrator usernames or SIDs (including
+/// Microsoft Account email/name, `DOMAIN\User`, or `S-1-...`) so shell/script metacharacters
+/// can never be passed into lockdown scripts.
+pub fn sanitize_exempt_admin_accounts(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 {
+            continue;
+        }
+        if trimmed.starts_with('-')
+            || !trimmed.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ' ' | '-' | '@' | '\\')
+            })
+        {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(lower.as_str(), "guest" | "defaultaccount" | "wdagutilityaccount") {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 /// Filter and sanitize browser extension IDs (`[A-Za-z0-9._@-]`, max 128 chars).
 pub fn sanitize_extension_ids(raw: &[String]) -> Vec<String> {
     let mut out = Vec::new();
@@ -148,9 +181,10 @@ pub fn sanitize_extension_ids(raw: &[String]) -> Vec<String> {
         if trimmed.is_empty() || trimmed.len() > 128 {
             continue;
         }
-        if !trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '@' | '-'))
+        if trimmed.starts_with('-')
+            || !trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '@' | '-'))
         {
             continue;
         }
@@ -182,9 +216,10 @@ pub fn sanitize_server_host(raw: Option<&str>) -> Option<String> {
     if trimmed.is_empty() || trimmed.len() > 255 {
         return None;
     }
-    if trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+    if !trimmed.starts_with('-')
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
     {
         Some(trimmed.to_string())
     } else {
@@ -231,25 +266,27 @@ fn write_embedded_script(data_dir: &Path) -> Result<PathBuf, String> {
     let scripts_dir = data_dir.join("scripts");
     std::fs::create_dir_all(&scripts_dir)
         .map_err(|e| format!("Failed to create scripts directory: {}", e))?;
-    set_private_dir_permissions(&scripts_dir);
+    set_private_dir_permissions(&scripts_dir)?;
     let script_path = scripts_dir.join(SCRIPT_FILENAME);
     let tmp_path = scripts_dir.join(format!("{}.tmp", SCRIPT_FILENAME));
     std::fs::write(&tmp_path, EMBEDDED_LOCKDOWN_SCRIPT.as_bytes())
         .map_err(|e| format!("Failed to write embedded lockdown script: {}", e))?;
-    set_private_file_permissions(&tmp_path);
+    set_private_file_permissions(&tmp_path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Failed to chmod embedded lockdown script temp file: {}", e))?;
     }
     let _ = std::fs::remove_file(&script_path);
     std::fs::rename(&tmp_path, &script_path)
         .map_err(|e| format!("Failed to install embedded lockdown script: {}", e))?;
-    set_private_file_permissions(&script_path);
+    set_private_file_permissions(&script_path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Failed to chmod embedded lockdown script: {}", e))?;
     }
     Ok(script_path)
 }
@@ -258,12 +295,15 @@ fn build_command(
     script_path: &Path,
     ctx: &LockdownRequestContext,
     kid_accounts: &[String],
+    exempt_admin_accounts: &[String],
     upstream_dns_ips: &[String],
     allowed_exts: &[String],
 ) -> Command {
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = Command::new("powershell.exe");
+        let mut cmd = Command::new(crate::platform::windows::windows_system32_exe(
+            r"WindowsPowerShell\v1.0\powershell.exe",
+        ));
         let mode_str = match ctx.action {
             LockdownAction::Verify => "Verify",
             LockdownAction::Apply => "Apply",
@@ -296,6 +336,10 @@ fn build_command(
         if !kid_accounts.is_empty() {
             cmd.arg("-KidAccounts").arg(kid_accounts.join(","));
         }
+        if !exempt_admin_accounts.is_empty() {
+            cmd.arg("-ExemptAdminAccounts")
+                .arg(exempt_admin_accounts.join(","));
+        }
         if ctx.allow_lan_dns {
             cmd.arg("-AllowLanDns");
         }
@@ -311,7 +355,7 @@ fn build_command(
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (kid_accounts,);
+        let _ = (kid_accounts, exempt_admin_accounts);
         let mut cmd = Command::new("/bin/bash");
         cmd.arg(script_path).arg("--skip-service");
         match ctx.action {
@@ -426,6 +470,9 @@ impl LockdownRunner for NativeLockdownRunner {
         let now = now_unix_epoch();
         let os_family = OsFamily::current();
         let kid_accounts = sanitize_kid_accounts(&ctx.kid_accounts, &ctx.admin_usernames);
+        let mut merged_exempt: Vec<String> = ctx.exempt_admin_accounts.clone();
+        merged_exempt.extend(ctx.admin_usernames.iter().cloned());
+        let exempt_admin_accounts = sanitize_exempt_admin_accounts(&merged_exempt);
         let upstream_dns_ips = sanitize_ip_list(&ctx.upstream_dns_ips);
         let allowed_exts = sanitize_extension_ids(&ctx.allowed_extension_ids);
 
@@ -480,7 +527,14 @@ impl LockdownRunner for NativeLockdownRunner {
             }
         };
 
-        let mut cmd = build_command(&script_path, ctx, &kid_accounts, &upstream_dns_ips, &allowed_exts);
+        let mut cmd = build_command(
+            &script_path,
+            ctx,
+            &kid_accounts,
+            &exempt_admin_accounts,
+            &upstream_dns_ips,
+            &allowed_exts,
+        );
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let mut child = match cmd.spawn() {
@@ -684,6 +738,7 @@ mod tests {
             upstream_dns_ips: vec!["1.1.1.3".to_string()],
             kid_accounts: vec!["Leo".to_string(), "Dad".to_string()],
             admin_usernames: vec!["Dad".to_string()],
+            exempt_admin_accounts: vec!["parent@example.com".to_string()],
             allow_lan_dns: false,
             block_all_downloads: false,
             allowed_extension_ids: vec![],
@@ -692,5 +747,23 @@ mod tests {
         assert!(report.ok);
         assert_eq!(report.compliant, Some(true));
         assert_eq!(report.kid_accounts, vec!["Leo".to_string()]);
+    }
+
+    #[test]
+    fn sanitizers_reject_leading_dash_arguments() {
+        assert!(
+            sanitize_kid_accounts(&["-Mode".to_string(), "kid1".to_string()], &[]) == vec!["kid1"]
+        );
+        assert!(
+            sanitize_exempt_admin_accounts(&["-Bypass".to_string(), "parent@example.com".to_string()])
+                == vec!["parent@example.com"]
+        );
+        assert!(sanitize_extension_ids(&["-ext".to_string(), "cjpalhdlnbpafiamejdnhcphjbkeiagm".to_string()])
+            == vec!["cjpalhdlnbpafiamejdnhcphjbkeiagm"]);
+        assert!(sanitize_server_host(Some("-host.example.com")).is_none());
+        assert_eq!(
+            sanitize_server_host(Some("guard.example.com")).as_deref(),
+            Some("guard.example.com")
+        );
     }
 }

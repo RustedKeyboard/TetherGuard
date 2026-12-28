@@ -18,6 +18,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.BeforeClass
 import org.junit.Test
@@ -75,7 +76,7 @@ class NotificationActionWorkerTest {
                 StoredCredentials(
                     bearerToken = "tok-worker",
                     parentDisplayName = "Dad",
-                    primaryServerUrl = server.url("/").toString().trimEnd('/'),
+                    primaryServerUrl = "https://127.0.0.1:${server.port}",
                     pinnedCaCertPem = rootCa.certificatePem(),
                 )
             )
@@ -103,7 +104,12 @@ class NotificationActionWorkerTest {
             assertEquals("Approved by Dad", approveRes.statusText)
             val approveReq = server.takeRequest()
             assertEquals("/api/v1/approvals/12/resolve", approveReq.path)
-            assertEquals("approve", GuardJson.decodeFromString<ResolveApprovalRequest>(approveReq.body.readUtf8()).decision)
+            val parsedApprove = GuardJson.decodeFromString<ResolveApprovalRequest>(approveReq.body.readUtf8())
+            assertEquals("approve", parsedApprove.decision)
+            assertFalse(
+                "Shade Approve quick action must default to permanentWhitelist = false",
+                parsedApprove.permanentWhitelist,
+            )
 
             // 2. Deny -> "Denied by Dad"
             server.enqueue(

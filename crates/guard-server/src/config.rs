@@ -447,6 +447,8 @@ pub struct DiscordAdapterConfig {
     pub interactive_bot_token_env: String,
     #[serde(default = "default_discord_pubkey_env")]
     pub interaction_public_key_env: String,
+    #[serde(default)]
+    pub allowed_user_ids: Vec<String>,
 }
 
 impl Default for DiscordAdapterConfig {
@@ -458,6 +460,7 @@ impl Default for DiscordAdapterConfig {
             send_approval_requests: true,
             interactive_bot_token_env: default_discord_bot_env(),
             interaction_public_key_env: default_discord_pubkey_env(),
+            allowed_user_ids: Vec::new(),
         }
     }
 }
@@ -638,6 +641,8 @@ pub struct PushAdapterConfig {
     pub auth_token_env: String,
     #[serde(default = "default_min_severity")]
     pub min_severity: Severity,
+    #[serde(default)]
+    pub allowed_push_hosts: Vec<String>,
 }
 
 impl Default for PushAdapterConfig {
@@ -648,6 +653,7 @@ impl Default for PushAdapterConfig {
             endpoint: String::new(),
             auth_token_env: default_push_token_env(),
             min_severity: default_min_severity(),
+            allowed_push_hosts: Vec::new(),
         }
     }
 }

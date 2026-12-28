@@ -5,19 +5,31 @@ use crate::helper_ipc::{AgentToHelper, HelperToAgent, VerifiedIpcPeer};
 use crate::platform::{ActiveSession, HostPlatform, RunningProcess};
 use crate::storage::AgentStore;
 use crate::updater::{
-    verify_and_apply_signed_update, verify_update_target_matches_host, PendingChunkedUpdate,
-    UpdateApplyResult,
+    current_unix_epoch_secs, verify_and_apply_signed_update, verify_update_freshness_and_version,
+    verify_update_target_matches_host, PendingChunkedUpdate, UpdateApplyResult,
 };
+
+const TOTP_MAX_FAILURES_BEFORE_LOCKOUT: u32 = 5;
+const TOTP_BASE_LOCKOUT_SECS: u64 = 900;
+const TOTP_MAX_LOCKOUT_SECS: u64 = 3600;
+const SESSION_ACTIVITY_STALE_SECS: u64 = 60;
+
+#[derive(Clone, Debug, Default)]
+struct TotpAttemptState {
+    consecutive_failures: u32,
+    locked_until_epoch: u64,
+}
 use guard_policy::{
     app_rule_matches, apply_chore_reward, bind_discovered_account, compute_end_of_day_rollover,
     evaluate_app_launch, evaluate_budget, evaluate_curfew, evaluate_install, extract_basename,
-    is_homework_mode_active, normalize_sid, resolve_account, text_glob_matches, AccountResolution,
-    AlertEscalationEngine, AppLaunchContext, BindOutcome, BudgetState, BudgetedAppRule,
-    DiscoveredAccount, EscalationConfig, EvaluatedAlert, GuardAgentEvent, HardwareControlsConfig,
-    InstallCheckContext, KidLiveStatus, KidProfile, LocalDate, LocalDateTime, OfflineTotpConfig,
-    OfflineTotpVerifier, PolicyAction, PolicyDocument, ReportedAccount, RuleScanner, RuleSource,
-    RulesDocument, SelfProtectionScope, Severity, SeverityScores, SignedAgentUpdate,
-    SignedAllowInstallsToken, UnassignedAccountMode, ADMIN_GROUP_SID,
+    is_default_windows_system_or_builtin_account, is_homework_mode_active, normalize_sid,
+    resolve_account, text_glob_matches, AccountResolution, AlertEscalationEngine, AppLaunchContext,
+    BindOutcome, BudgetState, BudgetedAppRule, DiscoveredAccount, EscalationConfig, EvaluatedAlert,
+    GuardAgentEvent, HardwareControlsConfig, InstallCheckContext, KidLiveStatus, KidProfile,
+    LocalDate, LocalDateTime, OfflineTotpConfig, OfflineTotpVerifier, PolicyAction, PolicyDocument,
+    ReportedAccount, RuleScanner, RuleSource, RulesDocument, SelfProtectionScope, Severity,
+    SeverityScores, SignedAgentUpdate, SignedAllowInstallsToken, UnassignedAccountMode,
+    ADMIN_GROUP_SID,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -65,6 +77,8 @@ pub struct EnforcementEngine {
     active_console_sid: Option<String>,
     notified_unassigned_sids: HashSet<String>,
     totp_unlock_until: HashMap<String, u64>,
+    totp_failures: HashMap<String, TotpAttemptState>,
+    claimed_chores_today: HashMap<(String, String, String), u32>,
     rolled_over_dates: HashSet<(String, String)>,
     emitted_curfew_warnings: HashSet<(String, String, u32)>,
     pending_graceful_closes: HashMap<u32, u64>,
@@ -169,6 +183,8 @@ impl EnforcementEngine {
             active_console_sid: None,
             notified_unassigned_sids: HashSet::new(),
             totp_unlock_until: HashMap::new(),
+            totp_failures: HashMap::new(),
+            claimed_chores_today: HashMap::new(),
             rolled_over_dates: HashSet::new(),
             emitted_curfew_warnings: HashSet::new(),
             pending_graceful_closes: HashMap::new(),
@@ -295,6 +311,11 @@ impl EnforcementEngine {
             AgentError::Crypto(format!("Signed agent update verification failed: {}", e))
         })?;
         verify_update_target_matches_host(&manifest)?;
+        verify_update_freshness_and_version(
+            &manifest,
+            env!("CARGO_PKG_VERSION"),
+            current_unix_epoch_secs(),
+        )?;
         let target_exe = self.config.resolve_update_target_exe()?;
         let res = verify_and_apply_signed_update(update, payload_bytes, &pubkey, &target_exe)?;
         self.pending_update_restart = Some(res.clone());
@@ -314,7 +335,13 @@ impl EnforcementEngine {
         })?;
         // Clear any superseded transfer before starting a new one.
         self.pending_chunked_update = None;
-        let pending = PendingChunkedUpdate::start(&self.config.data_dir, update, &pubkey)?;
+        let pending = PendingChunkedUpdate::start_checked(
+            &self.config.data_dir,
+            update,
+            &pubkey,
+            env!("CARGO_PKG_VERSION"),
+            current_unix_epoch_secs(),
+        )?;
         let manifest = pending.manifest().clone();
         self.pending_chunked_update = Some(pending);
         Ok(manifest)
@@ -387,6 +414,7 @@ impl EnforcementEngine {
         }
         Ok(all_accounts
             .iter()
+            .filter(|a| is_default_windows_system_or_builtin_account(a).is_none())
             .map(|a| ReportedAccount::from_discovered_account(a, None))
             .collect())
     }
@@ -453,8 +481,8 @@ impl EnforcementEngine {
 
         for acct in &all_accounts {
             match resolve_account(&self.policy, acct) {
-                AccountResolution::ExemptAdmin { .. } => {
-                    // Windows Safety Invariant: NEVER bind or restrict Administrators.
+                AccountResolution::ExemptAdmin { .. } | AccountResolution::Ignored { .. } => {
+                    // Windows Safety Invariant: NEVER bind or restrict Administrators, default Windows, or ignored accounts.
                 }
                 AccountResolution::AutoMatched { .. } => {
                     match bind_discovered_account(&mut self.policy, acct, &bound_at) {
@@ -477,6 +505,7 @@ impl EnforcementEngine {
                             );
                         }
                         Ok(BindOutcome::AlreadyBound { .. })
+                        | Ok(BindOutcome::Ignored { .. })
                         | Ok(BindOutcome::Unassigned { .. }) => {}
                         Err(e) => {
                             tracing::warn!(sid = %acct.sid, error = %e, "Refused to bind account");
@@ -564,8 +593,8 @@ impl EnforcementEngine {
         for session in &active_sessions {
             let resolution = resolve_account(&self.policy, &session.account);
             let profile_id = match resolution {
-                AccountResolution::ExemptAdmin { .. } => {
-                    // Windows Safety Invariant: NEVER enforce kid restrictions on Administrators.
+                AccountResolution::ExemptAdmin { .. } | AccountResolution::Ignored { .. } => {
+                    // Windows Safety Invariant: NEVER enforce kid restrictions on Administrators, default, or ignored accounts.
                     continue;
                 }
                 AccountResolution::MatchedBound { profile_id }
@@ -670,7 +699,7 @@ impl EnforcementEngine {
             let (mut budget_state, mut used_secs) =
                 self.ensure_daily_budget(&session.account.sid, &profile, now_dt.date)?;
 
-            let is_active = self.is_session_active(session);
+            let is_active = self.is_session_active(session, now_epoch);
             if !session.is_locked && is_active && elapsed_secs > 0 {
                 used_secs = used_secs.saturating_add(elapsed_secs);
                 budget_state.used_minutes = (used_secs / 60) as u32;
@@ -933,9 +962,11 @@ impl EnforcementEngine {
 
                         self.platform.terminate_process(proc_info.pid)?;
                         report.terminated_pids.push(proc_info.pid);
+                        let app_name = extract_basename(&proc_info.exe_path).to_string();
+                        let summary = format!("{} — {}", app_name, decision.reason);
                         let toast = AgentToHelper::ToastNotification {
                             title: "Application Blocked".to_string(),
-                            body: decision.reason.clone(),
+                            body: summary.clone(),
                             severity: Severity::Medium,
                         };
                         self.push_toast(session.session_id, toast, &mut report);
@@ -946,16 +977,20 @@ impl EnforcementEngine {
                                 "profile_id": profile.profile_id,
                                 "sid": session.account.sid,
                                 "pid": proc_info.pid,
+                                "app_name": app_name,
                                 "exe_path": proc_info.exe_path,
                                 "reason": decision.reason,
+                                "summary": summary,
                                 "matched_rule": decision.matched_rule,
                             }),
                         );
                     }
                     PolicyAction::WarnAndLog if !unlocked => {
+                        let app_name = extract_basename(&proc_info.exe_path).to_string();
+                        let summary = format!("{} — {}", app_name, decision.reason);
                         let toast = AgentToHelper::ToastNotification {
                             title: "Trust Mode Reminder".to_string(),
-                            body: decision.reason.clone(),
+                            body: summary.clone(),
                             severity: Severity::Low,
                         };
                         self.push_toast(session.session_id, toast, &mut report);
@@ -966,8 +1001,10 @@ impl EnforcementEngine {
                                 "profile_id": profile.profile_id,
                                 "sid": session.account.sid,
                                 "pid": proc_info.pid,
+                                "app_name": app_name,
                                 "exe_path": proc_info.exe_path,
                                 "reason": decision.reason,
+                                "summary": summary,
                                 "matched_rule": decision.matched_rule,
                                 "trust_mode_softened": decision.trust_mode_softened,
                             }),
@@ -1458,7 +1495,7 @@ impl EnforcementEngine {
         let mut locked = 0usize;
         for sess in sessions {
             match resolve_account(&self.policy, &sess.account) {
-                AccountResolution::ExemptAdmin { .. } => continue,
+                AccountResolution::ExemptAdmin { .. } | AccountResolution::Ignored { .. } => continue,
                 AccountResolution::MatchedBound { profile_id: pid }
                 | AccountResolution::AutoMatched {
                     profile_id: pid, ..
@@ -1484,6 +1521,46 @@ impl EnforcementEngine {
         Ok(locked)
     }
 
+    /// Queue a kid-visible transparency toast on active non-admin sessions when a parent starts
+    /// or ends a live remote assistance session (controlled by `soft_landing.notify_on_parent_snapshot`).
+    pub fn notify_remote_assistance_toast(&mut self, active: bool) -> Result<usize, AgentError> {
+        if !self.policy.defaults.soft_landing.notify_on_parent_snapshot {
+            return Ok(0);
+        }
+        let sessions = self.platform.list_active_sessions()?;
+        let (title, body) = if active {
+            (
+                "Parent Remote Assistance Active",
+                "A parent started a live remote assistance session on this device.",
+            )
+        } else {
+            (
+                "Remote Assistance Ended",
+                "The parent remote assistance session has ended.",
+            )
+        };
+        let mut queued = 0usize;
+        for sess in sessions {
+            match resolve_account(&self.policy, &sess.account) {
+                AccountResolution::ExemptAdmin { .. } | AccountResolution::Ignored { .. } => {
+                    continue
+                }
+                AccountResolution::MatchedBound { .. } | AccountResolution::AutoMatched { .. } => {
+                    self.pending_toasts.entry(sess.session_id).or_default().push(
+                        AgentToHelper::ToastNotification {
+                            title: title.to_string(),
+                            body: body.to_string(),
+                            severity: Severity::Low,
+                        },
+                    );
+                    queued += 1;
+                }
+                AccountResolution::Unassigned { .. } => {}
+            }
+        }
+        Ok(queued)
+    }
+
     /// Queue an on-demand `SnapshotTrigger` to all active non-admin sessions bound to `profile_id`.
     pub fn request_profile_snapshot(
         &mut self,
@@ -1500,7 +1577,7 @@ impl EnforcementEngine {
         };
         for sess in sessions {
             match resolve_account(&self.policy, &sess.account) {
-                AccountResolution::ExemptAdmin { .. } => continue,
+                AccountResolution::ExemptAdmin { .. } | AccountResolution::Ignored { .. } => continue,
                 AccountResolution::MatchedBound { profile_id: pid }
                 | AccountResolution::AutoMatched {
                     profile_id: pid, ..
@@ -1542,7 +1619,7 @@ impl EnforcementEngine {
 
         for sess in sessions {
             let profile_id = match resolve_account(&self.policy, &sess.account) {
-                AccountResolution::ExemptAdmin { .. } => continue,
+                AccountResolution::ExemptAdmin { .. } | AccountResolution::Ignored { .. } => continue,
                 AccountResolution::MatchedBound { profile_id }
                 | AccountResolution::AutoMatched { profile_id, .. } => profile_id,
                 AccountResolution::Unassigned { .. } => continue,
@@ -1630,7 +1707,7 @@ impl EnforcementEngine {
 
         let resolution = resolve_account(&self.policy, &acct);
         let profile = match resolution {
-            AccountResolution::ExemptAdmin { .. } => {
+            AccountResolution::ExemptAdmin { .. } | AccountResolution::Ignored { .. } => {
                 // Administrators are never monitored or restricted; respond cleanly to status requests.
                 return Ok(match msg {
                     HelperToAgent::Hello { .. } | HelperToAgent::StatusRequest => {
@@ -1685,12 +1762,37 @@ impl EnforcementEngine {
                 idle_secs,
                 audio_playing,
             } => {
+                // Anti-spoof clamping for kid-session idle_secs (K3):
+                // - A freshly changed active window/process cannot simultaneously be idle.
+                // - Idle time cannot jump faster than real elapsed wall time + 15s jitter.
+                // - An uncorroborated first report cannot jump straight to >= idle_threshold_secs.
+                let idle_threshold = self.policy.defaults.idle_threshold_secs;
+                let sanitized_idle_secs = if let Some(prev) =
+                    self.session_activity.get(&peer.session_id)
+                {
+                    let dt = now_epoch.saturating_sub(prev.updated_at_epoch);
+                    let max_plausible = prev.idle_secs.saturating_add(dt).saturating_add(15);
+                    let window_changed = (!active_window_title.is_empty()
+                        && active_window_title != prev.active_window_title)
+                        || (!active_process_name.is_empty()
+                            && !active_process_name.eq_ignore_ascii_case(&prev.active_process_name));
+                    if window_changed && idle_secs >= idle_threshold {
+                        0
+                    } else {
+                        idle_secs.min(max_plausible)
+                    }
+                } else if idle_secs >= idle_threshold {
+                    0
+                } else {
+                    idle_secs
+                };
+
                 self.session_activity.insert(
                     peer.session_id,
                     SessionActivity {
                         active_window_title: active_window_title.clone(),
                         active_process_name: active_process_name.clone(),
-                        idle_secs,
+                        idle_secs: sanitized_idle_secs,
                         audio_playing,
                         updated_at_epoch: now_epoch,
                     },
@@ -1766,6 +1868,21 @@ impl EnforcementEngine {
                 code,
                 duration_minutes,
             } => {
+                if let Some(fail_state) = self.totp_failures.get(&norm_sid) {
+                    if fail_state.locked_until_epoch > now_epoch {
+                        let remaining = fail_state.locked_until_epoch - now_epoch;
+                        replies.push(AgentToHelper::UnlockResult {
+                            granted: false,
+                            expires_at_epoch: None,
+                            message: format!(
+                                "Too many failed TOTP attempts. Try again in {}s.",
+                                remaining
+                            ),
+                        });
+                        return Ok(replies);
+                    }
+                }
+
                 let Some(ref mut verifier) = self.totp_verifier else {
                     replies.push(AgentToHelper::UnlockResult {
                         granted: false,
@@ -1778,6 +1895,7 @@ impl EnforcementEngine {
 
                 let ok = verifier.verify_at(&code, now_epoch)?;
                 if ok {
+                    self.totp_failures.remove(&norm_sid);
                     if let Some(step) = verifier.last_used_step() {
                         self.store.save_totp_last_used_step(step, now_epoch)?;
                     }
@@ -1800,18 +1918,37 @@ impl EnforcementEngine {
                         message: format!("Unlocked for {} minutes.", mins),
                     });
                 } else {
+                    let entry = self.totp_failures.entry(norm_sid.clone()).or_default();
+                    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                    let locked_secs = if entry.consecutive_failures >= TOTP_MAX_FAILURES_BEFORE_LOCKOUT {
+                        let shift = (entry.consecutive_failures - TOTP_MAX_FAILURES_BEFORE_LOCKOUT).min(2);
+                        let dur = (TOTP_BASE_LOCKOUT_SECS << shift).min(TOTP_MAX_LOCKOUT_SECS);
+                        entry.locked_until_epoch = now_epoch.saturating_add(dur);
+                        Some(dur)
+                    } else {
+                        None
+                    };
                     self.store.enqueue_outbox(
                         now_epoch,
                         "OfflineTotpFailed",
                         &json!({
                             "sid": peer.user_sid,
                             "profile_id": profile.as_ref().map(|p| &p.profile_id),
+                            "consecutive_failures": entry.consecutive_failures,
+                            "locked_out_secs": locked_secs,
                         }),
                     )?;
+                    let msg = match locked_secs {
+                        Some(secs) => format!(
+                            "Invalid TOTP code. Locked out for {} minutes.",
+                            secs / 60
+                        ),
+                        None => "Invalid or already-used TOTP code.".to_string(),
+                    };
                     replies.push(AgentToHelper::UnlockResult {
                         granted: false,
                         expires_at_epoch: None,
-                        message: "Invalid or already-used TOTP code.".to_string(),
+                        message: msg,
                     });
                 }
             }
@@ -1827,33 +1964,86 @@ impl EnforcementEngine {
                 let date_str = now_dt.date.to_string();
                 let (mut state, used_secs) =
                     self.ensure_daily_budget(&peer.user_sid, &prof, now_dt.date)?;
-                match apply_chore_reward(&prof, &mut state, &chore_id) {
-                    Ok(reward) => {
-                        self.store
-                            .save_budget_state(&peer.user_sid, &date_str, &state, used_secs)?;
-                        self.store.enqueue_outbox(
-                            now_epoch,
-                            "ChoreCompleted",
-                            &json!({
-                                "sid": peer.user_sid,
-                                "profile_id": prof.profile_id,
-                                "chore_id": chore_id,
-                                "reward_minutes": reward,
-                            }),
-                        )?;
-                        replies.push(AgentToHelper::ChoreResult {
-                            granted: true,
-                            reward_minutes: reward,
-                            message: format!("Awarded +{} bonus minutes!", reward),
-                        });
+                let Some(chore) = prof
+                    .chores
+                    .iter()
+                    .find(|c| c.id.eq_ignore_ascii_case(chore_id.trim()))
+                    .cloned()
+                else {
+                    replies.push(AgentToHelper::ChoreResult {
+                        granted: false,
+                        reward_minutes: 0,
+                        message: format!("Unknown chore '{}'.", chore_id),
+                    });
+                    return Ok(replies);
+                };
+
+                let claim_key = (
+                    norm_sid.clone(),
+                    date_str.clone(),
+                    chore.id.to_ascii_lowercase(),
+                );
+                let approved_today = state.completed_chores.get(&chore.id).copied().unwrap_or(0);
+                let submitted_today = self.claimed_chores_today.get(&claim_key).copied().unwrap_or(0);
+                if approved_today.saturating_add(submitted_today) >= chore.max_per_day {
+                    replies.push(AgentToHelper::ChoreResult {
+                        granted: false,
+                        reward_minutes: 0,
+                        message: "Chore daily limit already reached.".to_string(),
+                    });
+                    return Ok(replies);
+                }
+
+                if chore.auto_approve {
+                    match apply_chore_reward(&prof, &mut state, &chore.id) {
+                        Ok(reward) => {
+                            self.store
+                                .save_budget_state(&peer.user_sid, &date_str, &state, used_secs)?;
+                            self.store.enqueue_outbox(
+                                now_epoch,
+                                "ChoreCompleted",
+                                &json!({
+                                    "sid": peer.user_sid,
+                                    "profile_id": prof.profile_id,
+                                    "chore_id": chore.id,
+                                    "reward_minutes": reward,
+                                }),
+                            )?;
+                            replies.push(AgentToHelper::ChoreResult {
+                                granted: true,
+                                reward_minutes: reward,
+                                message: format!("Awarded +{} bonus minutes!", reward),
+                            });
+                        }
+                        Err(e) => {
+                            replies.push(AgentToHelper::ChoreResult {
+                                granted: false,
+                                reward_minutes: 0,
+                                message: e.to_string(),
+                            });
+                        }
                     }
-                    Err(e) => {
-                        replies.push(AgentToHelper::ChoreResult {
-                            granted: false,
-                            reward_minutes: 0,
-                            message: e.to_string(),
-                        });
-                    }
+                } else {
+                    *self.claimed_chores_today.entry(claim_key).or_insert(0) += 1;
+                    self.store.enqueue_outbox(
+                        now_epoch,
+                        "ChoreSubmitted",
+                        &json!({
+                            "sid": peer.user_sid,
+                            "profile_id": prof.profile_id,
+                            "chore_id": chore.id,
+                            "label": chore.label,
+                            "reward_minutes": chore.reward_minutes,
+                        }),
+                    )?;
+                    replies.push(AgentToHelper::ChoreResult {
+                        granted: false,
+                        reward_minutes: 0,
+                        message: format!(
+                            "Submitted '{}' (+{}m) for parent approval.",
+                            chore.label, chore.reward_minutes
+                        ),
+                    });
                 }
             }
             HelperToAgent::SnapshotCaptured {
@@ -1997,11 +2187,14 @@ impl EnforcementEngine {
             .is_some_and(|&exp| exp > now_epoch)
     }
 
-    fn is_session_active(&self, session: &ActiveSession) -> bool {
+    fn is_session_active(&self, session: &ActiveSession, now_epoch: u64) -> bool {
         if session.is_locked {
             return false;
         }
         if let Some(act) = self.session_activity.get(&session.session_id) {
+            if now_epoch.saturating_sub(act.updated_at_epoch) > SESSION_ACTIVITY_STALE_SECS {
+                return session.is_console_active;
+            }
             act.idle_secs < self.policy.defaults.idle_threshold_secs
                 || (act.audio_playing && self.policy.defaults.count_audio_playback_as_active)
         } else {

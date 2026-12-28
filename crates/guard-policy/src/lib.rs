@@ -34,18 +34,20 @@ pub use schedule::{
     RecurrenceOrdinal, RecurrenceRule, Weekday,
 };
 pub use schema::{
-    AppRule, AppRulesConfig, BindingSource, BoundAccount, BudgetConfig, BudgetedAppRule,
-    ChoreDefinition, CurfewConfig, CurfewWindow, HardwareControlsConfig, HolidayDateRange,
-    HomeworkModeConfig, HomeworkSchedule, InstallBlockerConfig, InstallWhitelist, KidProfile,
-    MachinePolicyOverride, PolicyDefaults, PolicyDocument, ProfileDnsConfig, RecurrenceOverride,
-    SoftLandingConfig, TamperDetectionConfig, TimeBankConfig, TimeRange, UiaProbeConfig,
-    UnassignedAccountMode, UsbWhitelistEntry, POLICY_SCHEMA_VERSION,
+    AccountOverride, AccountOverrideMode, AppRule, AppRulesConfig, BindingSource, BoundAccount,
+    BudgetConfig, BudgetedAppRule, ChoreDefinition, CurfewConfig, CurfewWindow,
+    HardwareControlsConfig, HolidayDateRange, HomeworkModeConfig, HomeworkSchedule,
+    InstallBlockerConfig, InstallWhitelist, KidProfile, MachinePolicyOverride, PolicyDefaults,
+    PolicyDocument, ProfileDnsConfig, RecurrenceOverride, SoftLandingConfig, TamperDetectionConfig,
+    TimeBankConfig, TimeRange, UiaProbeConfig, UnassignedAccountMode, UsbWhitelistEntry,
+    POLICY_SCHEMA_VERSION,
 };
 pub use sid_binding::{
-    bind_discovered_account, bound_account_matches, is_builtin_admin_or_system_sid,
-    is_exempt_admin_or_system, normalize_sid, normalize_windows_username, resolve_account,
-    AccountResolution, BindOutcome, DiscoveredAccount, ADMIN_GROUP_SID, LOCAL_SERVICE_SID,
-    LOCAL_SYSTEM_SID, NETWORK_SERVICE_SID,
+    account_override_matches, bind_discovered_account, bound_account_matches,
+    find_account_override, is_builtin_admin_or_system_sid, is_default_windows_account_sid_or_name,
+    is_default_windows_system_or_builtin_account, is_exempt_admin_or_system, normalize_sid,
+    normalize_windows_username, resolve_account, AccountResolution, BindOutcome, DiscoveredAccount,
+    ADMIN_GROUP_SID, LOCAL_SERVICE_SID, LOCAL_SYSTEM_SID, NETWORK_SERVICE_SID,
 };
 pub use totp::{OfflineTotpConfig, OfflineTotpVerifier};
 pub use whitelist::{

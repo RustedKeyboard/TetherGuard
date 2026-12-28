@@ -5,16 +5,24 @@ edition = "2021"
 description = "Self-contained Windows LocalSystem parental control agent with automatic SID discovery, encrypted offline SQLite storage, embedded hickory-server DoH/DoT DNS proxy, enforcement loop, helper IPC, and mTLS reverse tunnel"
 license = "AGPL-3.0-only"
 
+[features]
+default = ["desktop"]
+desktop = ["dep:enigo", "dep:jpeg-encoder", "dep:openh264", "dep:xcap"]
+
 [dependencies]
 async-trait = { workspace = true }
 base64 = { workspace = true }
 clap = { workspace = true }
+enigo = { workspace = true, optional = true }
 guard-helper = { path = "../guard-helper" }
 guard-policy = { workspace = true }
 hex = { workspace = true }
 hickory-proto = { workspace = true }
 hickory-resolver = { workspace = true }
 hickory-server = { workspace = true }
+jpeg-encoder = { workspace = true, optional = true }
+openh264 = { workspace = true, optional = true }
+portable-pty = { workspace = true }
 ring = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
@@ -28,10 +36,12 @@ tokio-util = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+xcap = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_NetManagement",
     "Win32_Security",
     "Win32_Security_Authorization",
@@ -43,6 +53,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
+    "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",

@@ -621,8 +621,8 @@ pub fn evaluate_app_launch(
         return PolicyDecision::block_or_trust_warn(
             profile.trust_mode,
             format!(
-                "Curfew active (allowed hours {}..{})",
-                curfew.allow_start, curfew.allow_end
+                "Curfew active — '{}' blocked (allowed hours {}..{})",
+                exe_base, curfew.allow_start, curfew.allow_end
             ),
             Some("curfew".to_string()),
         );
@@ -637,12 +637,12 @@ pub fn evaluate_app_launch(
             .any(|app| path_glob_matches(app, ctx.exe_path));
         if allowed_for_hw {
             return PolicyDecision::allow(
-                "Allowed during active Homework Mode",
+                format!("Allowed '{}' during active Homework Mode", exe_base),
                 Some("homework_mode:allowed_app".to_string()),
             );
         }
         return PolicyDecision::block(
-            "Blocked while Homework Mode is active",
+            format!("Blocked '{}' while Homework Mode is active", exe_base),
             Some("homework_mode".to_string()),
         );
     }
@@ -722,7 +722,7 @@ pub fn evaluate_app_launch(
     if ctx.daily_budget_remaining_mins == 0 {
         return PolicyDecision::block_or_trust_warn(
             profile.trust_mode,
-            "Daily screen-time budget exhausted",
+            format!("Daily screen-time budget exhausted — '{}' blocked", exe_base),
             Some("daily_budget".to_string()),
         );
     }
@@ -1226,5 +1226,40 @@ mod tests {
             r"C:\Users\*\Downloads\*.exe",
             r"C:\Program Files\..\Users\kid1\Downloads\evil.exe"
         ));
+    }
+
+    #[test]
+    fn homework_mode_block_reason_includes_app_basename() {
+        let mut policy = crate::schema::PolicyDocument::from_json_str(include_str!(
+            "../../../config/policy.example.json"
+        ))
+        .expect("example policy");
+        let prof = policy.profile_mut("kid_younger").expect("kid_younger");
+        prof.homework_mode.enabled_manual = true;
+        prof.app_rules.blocked.clear();
+        let profile = prof.clone();
+        let dt = crate::schedule::LocalDateTime::new(
+            crate::schedule::LocalDate::parse("2026-12-27").expect("date"),
+            LocalTime::parse("16:00").expect("time"),
+        );
+        let decision = evaluate_app_launch(
+            &policy,
+            &profile,
+            &SelfProtectionScope::default(),
+            AppLaunchContext {
+                exe_path: r"C:\Games\RobloxPlayerBeta.exe",
+                cmdline: None,
+                parent_exe_path: None,
+                dt,
+                daily_budget_remaining_mins: 60,
+                app_used_minutes_today: 0,
+            },
+        );
+        assert_eq!(decision.action, PolicyAction::Block);
+        assert!(
+            decision.reason.contains("RobloxPlayerBeta.exe"),
+            "expected app name in reason, got: {}",
+            decision.reason
+        );
     }
 }

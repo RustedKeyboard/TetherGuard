@@ -1,5 +1,5 @@
 use crate::crypto::{
-    set_private_dir_permissions, set_private_file_permissions, sha256_hex, EncryptedEnvelope,
+    set_private_dir_permissions, sha256_hex, write_private_file_atomic, EncryptedEnvelope,
     MasterKey, ENVELOPE_FORMAT,
 };
 use crate::signing::{
@@ -7,19 +7,19 @@ use crate::signing::{
     StampedClientConfig, STAMPED_CONFIG_VERSION,
 };
 use rcgen::{
-    date_time_ymd, BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose,
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 #[allow(deprecated)]
 use rustls::crypto::ring::default_provider;
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -43,9 +43,8 @@ pub const ALLOWED_PERMISSIONS: &[&str] = &[
 
 /// Parse a single X.509 certificate from PEM text into DER bytes.
 pub fn pem_to_single_cert_der(pem: &str) -> Result<CertificateDer<'static>, String> {
-    let mut cursor = Cursor::new(pem.as_bytes());
     let mut certs = Vec::new();
-    for item in rustls_pemfile::certs(&mut cursor) {
+    for item in CertificateDer::pem_slice_iter(pem.as_bytes()) {
         let cert = item.map_err(|e| format!("Invalid certificate PEM: {}", e))?;
         certs.push(cert);
     }
@@ -60,10 +59,8 @@ pub fn pem_to_single_cert_der(pem: &str) -> Result<CertificateDer<'static>, Stri
 
 /// Parse a private key from PEM text into `PrivateKeyDer`.
 pub fn pem_to_private_key_der(pem: &str) -> Result<PrivateKeyDer<'static>, String> {
-    let mut cursor = Cursor::new(pem.as_bytes());
-    rustls_pemfile::private_key(&mut cursor)
-        .map_err(|e| format!("Invalid private key PEM: {}", e))?
-        .ok_or_else(|| "No private key found in PEM".to_string())
+    PrivateKeyDer::from_pem_slice(pem.as_bytes())
+        .map_err(|e| format!("Invalid private key PEM: {}", e))
 }
 
 /// Derive the canonical SNI name for a Key Group ID.
@@ -231,8 +228,22 @@ struct PkiStoreFile {
 
 const PKI_STORE_AAD: &[u8] = b"tether-pki-store-v1";
 pub const DEFAULT_ENROLLMENT_TTL_HOURS: u64 = 24;
-const MAX_ENROLLMENT_TTL_HOURS: u64 = 24 * 365 * 10;
+pub const DEFAULT_MAX_ENROLLMENTS: u32 = 25;
+const MAX_ENROLLMENT_TTL_HOURS: u64 = 24 * 365;
 const MAX_ENROLLMENTS_CAP: u32 = 100_000;
+
+pub const CA_CERT_LIFETIME_DAYS: i64 = 365 * 5;
+pub const SERVER_CERT_LIFETIME_DAYS: i64 = 365 * 2;
+pub const CLIENT_CERT_LIFETIME_DAYS: i64 = 365;
+const CERT_NOT_BEFORE_SKEW_MINS: i64 = 5;
+
+fn cert_validity_window(lifetime_days: i64) -> (time::OffsetDateTime, time::OffsetDateTime) {
+    let now = time::OffsetDateTime::now_utc();
+    (
+        now - time::Duration::minutes(CERT_NOT_BEFORE_SKEW_MINS),
+        now + time::Duration::days(lifetime_days),
+    )
+}
 
 pub struct PkiStore {
     store_path: PathBuf,
@@ -295,7 +306,7 @@ impl PkiStore {
                 e
             )
         })?;
-        set_private_dir_permissions(data_dir);
+        set_private_dir_permissions(data_dir)?;
         let store_path = data_dir.join("pki_store.json");
 
         let mut migrated_from_plaintext = false;
@@ -370,13 +381,7 @@ impl PkiStore {
         let env = self.master_key.seal_bytes(PKI_STORE_AAD, &plaintext)?;
         let json = serde_json::to_string_pretty(&env)
             .map_err(|e| format!("Failed to serialize encrypted PKI envelope: {}", e))?;
-        let tmp_path = self.store_path.with_extension("json.tmp");
-        fs::write(&tmp_path, json.as_bytes())
-            .map_err(|e| format!("Failed to write '{}': {}", tmp_path.display(), e))?;
-        set_private_file_permissions(&tmp_path);
-        fs::rename(&tmp_path, &self.store_path)
-            .map_err(|e| format!("Failed to commit '{}': {}", self.store_path.display(), e))?;
-        set_private_file_permissions(&self.store_path);
+        write_private_file_atomic(&self.store_path, json.as_bytes())?;
         Ok(())
     }
 
@@ -406,8 +411,9 @@ impl PkiStore {
         ca_params
             .distinguished_name
             .push(DnType::CommonName, format!("Tether CA {}", group_id));
-        ca_params.not_before = date_time_ymd(2025, 1, 1);
-        ca_params.not_after = date_time_ymd(2036, 12, 31);
+        let (ca_not_before, ca_not_after) = cert_validity_window(CA_CERT_LIFETIME_DAYS);
+        ca_params.not_before = ca_not_before;
+        ca_params.not_after = ca_not_after;
         let ca_cert = ca_params
             .self_signed(&ca_key)
             .map_err(|e| format!("Failed to self-sign CA certificate: {}", e))?;
@@ -426,8 +432,9 @@ impl PkiStore {
         srv_params
             .distinguished_name
             .push(DnType::CommonName, format!("Tether Server {}", group_id));
-        srv_params.not_before = date_time_ymd(2025, 1, 1);
-        srv_params.not_after = date_time_ymd(2036, 12, 31);
+        let (srv_not_before, srv_not_after) = cert_validity_window(SERVER_CERT_LIFETIME_DAYS);
+        srv_params.not_before = srv_not_before;
+        srv_params.not_after = srv_not_after;
         let server_cert = srv_params
             .signed_by(&server_key, &ca_issuer)
             .map_err(|e| format!("Failed to sign server leaf certificate: {}", e))?;
@@ -504,7 +511,7 @@ impl PkiStore {
             let max_cap = match max_enrollments {
                 Some(0) => {
                     return Err(
-                        "Max enrollments must be at least 1 (or leave blank for unlimited)"
+                        "Max enrollments must be at least 1 (or omit for default cap)"
                             .to_string(),
                     );
                 }
@@ -514,7 +521,8 @@ impl PkiStore {
                         MAX_ENROLLMENTS_CAP
                     ));
                 }
-                other => other,
+                Some(n) => Some(n),
+                None => Some(DEFAULT_MAX_ENROLLMENTS),
             };
             (exp, max_cap)
         } else {
@@ -577,8 +585,19 @@ impl PkiStore {
         cli_params
             .distinguished_name
             .push(DnType::CommonName, client_key_id.clone());
-        cli_params.not_before = date_time_ymd(2025, 1, 1);
-        cli_params.not_after = date_time_ymd(2036, 12, 31);
+        let (cli_not_before, mut cli_not_after) = cert_validity_window(CLIENT_CERT_LIFETIME_DAYS);
+        if use_hostname {
+            if let Some(exp) = enrollment_expires_at {
+                if let Ok(exp_dt) = time::OffsetDateTime::from_unix_timestamp(exp as i64) {
+                    let capped = exp_dt + time::Duration::minutes(CERT_NOT_BEFORE_SKEW_MINS);
+                    if capped > cli_not_before && capped < cli_not_after {
+                        cli_not_after = capped;
+                    }
+                }
+            }
+        }
+        cli_params.not_before = cli_not_before;
+        cli_params.not_after = cli_not_after;
         let client_cert = cli_params
             .signed_by(&client_key, &ca_issuer)
             .map_err(|e| format!("Failed to sign client certificate: {}", e))?;
@@ -839,8 +858,9 @@ impl PkiStore {
         cli_params
             .distinguished_name
             .push(DnType::CommonName, client_key_id.clone());
-        cli_params.not_before = date_time_ymd(2025, 1, 1);
-        cli_params.not_after = date_time_ymd(2036, 12, 31);
+        let (cli_not_before, cli_not_after) = cert_validity_window(CLIENT_CERT_LIFETIME_DAYS);
+        cli_params.not_before = cli_not_before;
+        cli_params.not_after = cli_not_after;
         let client_cert = cli_params
             .signed_by(&client_key, &ca_issuer)
             .map_err(|e| format!("Failed to sign enrolled client certificate: {}", e))?;
@@ -953,8 +973,9 @@ impl PkiStore {
         cli_params
             .distinguished_name
             .push(DnType::CommonName, existing.id.clone());
-        cli_params.not_before = date_time_ymd(2025, 1, 1);
-        cli_params.not_after = date_time_ymd(2036, 12, 31);
+        let (cli_not_before, cli_not_after) = cert_validity_window(CLIENT_CERT_LIFETIME_DAYS);
+        cli_params.not_before = cli_not_before;
+        cli_params.not_after = cli_not_after;
         let client_cert = cli_params
             .signed_by(&client_key, &ca_issuer)
             .map_err(|e| format!("Failed to sign replacement client certificate: {}", e))?;
@@ -1187,6 +1208,120 @@ mod tests {
         assert!(reloaded
             .authorize_client_cert(&group.id, &rec.cert_sha256)
             .is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn certs_use_dynamic_validity_and_bounded_lifetimes() {
+        use x509_parser::prelude::{FromDer, X509Certificate};
+
+        let dir = unique_temp_dir("validity");
+        let mk = Arc::new(MasterKey::from_raw_bytes(
+            [0x22u8; 32],
+            MasterKeySource::Memory,
+        ));
+        let mut store = PkiStore::load_or_create(&dir, mk).unwrap();
+        let group = store
+            .create_group("Validity".to_string(), "".to_string(), None)
+            .unwrap();
+        let (_rec, profile) = store
+            .mint_signed_profile_ex(
+                &group.id,
+                "Kid-PC".to_string(),
+                "home".to_string(),
+                "127.0.0.1:9443".to_string(),
+                None,
+                DesktopCodec::Auto,
+                false,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+        let stamped = crate::signing::verify_signed_profile(&profile).unwrap();
+        let now = now_epoch_secs() as i64;
+
+        let check_window = |pem: &str, expected_days: i64| {
+            let der = pem_to_single_cert_der(pem).unwrap();
+            let (_, cert) = X509Certificate::from_der(der.as_ref()).unwrap();
+            let nb = cert.validity().not_before.timestamp();
+            let na = cert.validity().not_after.timestamp();
+            assert!(
+                (now - nb).abs() < 3600,
+                "not_before should be near now (now={}, nb={})",
+                now,
+                nb
+            );
+            let span_days = (na - nb) / 86_400;
+            assert!(
+                (span_days - expected_days).abs() <= 1,
+                "expected ~{} day lifetime, got {}",
+                expected_days,
+                span_days
+            );
+        };
+
+        check_window(&group.ca_cert_pem, CA_CERT_LIFETIME_DAYS);
+        check_window(&group.server_cert_pem, SERVER_CERT_LIFETIME_DAYS);
+        check_window(&stamped.client_cert_pem, CLIENT_CERT_LIFETIME_DAYS);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fleet_enrollment_defaults_to_finite_ttl_and_max_enrollments() {
+        let dir = unique_temp_dir("fleet-defaults");
+        let mk = Arc::new(MasterKey::from_raw_bytes(
+            [0x33u8; 32],
+            MasterKeySource::Memory,
+        ));
+        let mut store = PkiStore::load_or_create(&dir, mk).unwrap();
+        let group = store
+            .create_group("Fleet".to_string(), "".to_string(), None)
+            .unwrap();
+        let (rec, _profile) = store
+            .mint_signed_profile_ex(
+                &group.id,
+                "".to_string(),
+                "fleet".to_string(),
+                "127.0.0.1:9443".to_string(),
+                None,
+                DesktopCodec::Auto,
+                true,
+                true,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(rec.is_enrollment_key);
+        assert_eq!(rec.max_enrollments, Some(DEFAULT_MAX_ENROLLMENTS));
+        let exp = rec.enrollment_expires_at.expect("default finite expiry");
+        let ttl = exp.saturating_sub(rec.created_at);
+        assert_eq!(ttl, DEFAULT_ENROLLMENT_TTL_HOURS * 3600);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pem_helpers_parse_and_reject_via_rustls_pki_types() {
+        assert!(pem_to_single_cert_der("not a pem").is_err());
+        assert!(pem_to_private_key_der("not a key").is_err());
+
+        let dir = unique_temp_dir("pem-helpers");
+        let mk = Arc::new(MasterKey::from_raw_bytes(
+            [0x44u8; 32],
+            MasterKeySource::Memory,
+        ));
+        let mut store = PkiStore::load_or_create(&dir, mk).unwrap();
+        let group = store
+            .create_group("PemTest".to_string(), "".to_string(), None)
+            .unwrap();
+        assert!(!pem_to_single_cert_der(&group.ca_cert_pem).unwrap().as_ref().is_empty());
+        assert!(pem_to_private_key_der(&group.server_key_pem).is_ok());
+
+        let doubled = format!("{}\n{}", group.ca_cert_pem, group.server_cert_pem);
+        assert!(pem_to_single_cert_der(&doubled).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -184,7 +184,7 @@ class KidWidgetTest {
             val store = createStore(
                 StoredCredentials(
                     bearerToken = "tok-widget",
-                    primaryServerUrl = server.url("/").toString().trimEnd('/'),
+                    primaryServerUrl = "https://127.0.0.1:${server.port}",
                     pinnedCaCertPem = rootCa.certificatePem(),
                 )
             )
@@ -258,5 +258,37 @@ class KidWidgetTest {
         val reloaded = SecureStore(backing, cipher).loadCredentials()
         assertFalse(reloaded.widgetRequireBiometricConfirm)
         assertEquals(listOf("sam", "maya"), reloaded.widgetSelectedProfileIds)
+    }
+
+    @Test
+    fun widgetConfigSecurityFailsClosedWithoutDeviceLockAndVerifiesOwnership() {
+        val pkg = "com.rustedkeyboard.tetherguard"
+        val receiver = TetherGuardWidgetReceiver::class.java.name
+
+        assertTrue(WidgetConfigSecurity.isOwnedWidgetProvider(pkg, receiver, pkg, receiver))
+        assertFalse(WidgetConfigSecurity.isOwnedWidgetProvider("com.evil.app", receiver, pkg, receiver))
+        assertFalse(WidgetConfigSecurity.isOwnedWidgetProvider(pkg, "com.evil.OtherReceiver", pkg, receiver))
+        assertFalse(WidgetConfigSecurity.isOwnedWidgetProvider(null, receiver, pkg, receiver))
+
+        assertEquals(
+            WidgetConfigSecurity.AuthDecision.DENY_NOT_PAIRED,
+            WidgetConfigSecurity.evaluateAuthDecision(isPaired = false, isAppUnlocked = true, hasDeviceSecurity = true),
+        )
+        assertEquals(
+            WidgetConfigSecurity.AuthDecision.DENY_NO_DEVICE_LOCK,
+            WidgetConfigSecurity.evaluateAuthDecision(isPaired = true, isAppUnlocked = true, hasDeviceSecurity = false),
+        )
+        assertEquals(
+            WidgetConfigSecurity.AuthDecision.DENY_NO_DEVICE_LOCK,
+            WidgetConfigSecurity.evaluateAuthDecision(isPaired = true, isAppUnlocked = false, hasDeviceSecurity = false),
+        )
+        assertEquals(
+            WidgetConfigSecurity.AuthDecision.REQUIRE_BIOMETRIC,
+            WidgetConfigSecurity.evaluateAuthDecision(isPaired = true, isAppUnlocked = false, hasDeviceSecurity = true),
+        )
+        assertEquals(
+            WidgetConfigSecurity.AuthDecision.ALLOW_UNLOCKED,
+            WidgetConfigSecurity.evaluateAuthDecision(isPaired = true, isAppUnlocked = true, hasDeviceSecurity = true),
+        )
     }
 }

@@ -6,7 +6,7 @@
 //! - Domain name certificates (90-day standard profile)
 //! - Persisted Web UI configuration (`data/acme_config.json`) + silent self-signed fallback
 use crate::web_tls::{leaf_cert_validity_epochs_from_pem, ReloadableWebTls};
-use tether_core::set_private_file_permissions;
+use tether_core::write_private_file_atomic;
 use tokio_util::sync::CancellationToken;
 
 /// Audit callback invoked when automatic ACME provisioning succeeds or fails:
@@ -428,9 +428,7 @@ fn load_or_create_account_key(data_dir: &Path) -> Result<EcdsaKeyPair, String> {
             .map_err(|e| format!("Failed creating data dir '{}': {}", data_dir.display(), e))?;
         let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
             .map_err(|_| "Failed generating ACME ES256 account key".to_string())?;
-        fs::write(&key_path, doc.as_ref())
-            .map_err(|e| format!("Failed writing ACME account key '{}': {}", key_path.display(), e))?;
-        set_private_file_permissions(&key_path);
+        write_private_file_atomic(&key_path, doc.as_ref())?;
         doc.as_ref().to_vec()
     };
     EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8_bytes, &rng)

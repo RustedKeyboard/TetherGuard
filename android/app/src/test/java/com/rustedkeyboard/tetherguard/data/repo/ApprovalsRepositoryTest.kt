@@ -281,7 +281,7 @@ class ApprovalsRepositoryTest {
             val store = createTestSecureStore(
                 StoredCredentials(
                     bearerToken = "tok-approvals",
-                    primaryServerUrl = server.url("/").toString().trimEnd('/'),
+                    primaryServerUrl = "https://127.0.0.1:${server.port}",
                     pinnedCaCertPem = rootCa.certificatePem(),
                 )
             )
@@ -340,7 +340,7 @@ class ApprovalsRepositoryTest {
             val store = createTestSecureStore(
                 StoredCredentials(
                     bearerToken = "tok-actions",
-                    primaryServerUrl = server.url("/").toString().trimEnd('/'),
+                    primaryServerUrl = "https://127.0.0.1:${server.port}",
                     pinnedCaCertPem = rootCa.certificatePem(),
                 )
             )

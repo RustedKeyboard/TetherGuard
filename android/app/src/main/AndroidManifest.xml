@@ -52,6 +52,13 @@
             android:name=".push.NotificationActionReceiver"
             android:exported="false" />
 
+        <activity
+            android:name=".push.NotificationActionConfirmActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:theme="@style/Theme.TetherGuard.TranslucentDialog" />
+
         <service
             android:name=".push.PersistentWebSocketService"
             android:exported="false"

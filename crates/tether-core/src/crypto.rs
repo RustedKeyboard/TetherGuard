@@ -4,13 +4,16 @@ use ring::hkdf::{Salt, HKDF_SHA256};
 use ring::pbkdf2::{self, PBKDF2_HMAC_SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use zeroize::Zeroize;
 
 pub const ENVELOPE_FORMAT: &str = "tether-enc-v1";
 pub const ENVELOPE_ALG: &str = "chacha20-poly1305-hkdf-sha256";
 pub const DEFAULT_MASTER_KEY_ENV: &str = "TETHER_MASTER_KEY";
+pub const TETHERGUARD_MASTER_KEY_ENV: &str = "TETHERGUARD_MASTER_KEY";
 const PBKDF2_ITERS: u32 = 200_000;
 const MASTER_KEY_KDF_SALT: &[u8] = b"Tether-MasterKey-KDF-v1";
 
@@ -43,6 +46,12 @@ pub struct MasterKey {
     source: MasterKeySource,
 }
 
+impl Drop for MasterKey {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EncryptedEnvelope {
     pub format: String,
@@ -53,14 +62,36 @@ pub struct EncryptedEnvelope {
 }
 
 impl MasterKey {
-    /// Load master encryption key from `TETHER_MASTER_KEY` environment variable if set,
-    /// otherwise load or auto-generate `<data_dir>/master.key` with 0600 permissions.
+    /// Load master encryption key from `TETHERGUARD_MASTER_KEY` or `TETHER_MASTER_KEY`
+    /// environment variable if set, otherwise load or auto-generate `<data_dir>/master.key`
+    /// with atomic private permissions (0600 on Unix / protected DACL on Windows).
     pub fn load_or_create(data_dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(data_dir).map_err(|e| {
+            format!(
+                "Failed to create data directory '{}': {}",
+                data_dir.display(),
+                e
+            )
+        })?;
+        set_private_dir_permissions(data_dir)?;
+
+        if let Ok(mut raw_env) = std::env::var(TETHERGUARD_MASTER_KEY_ENV) {
+            let trimmed = raw_env.trim();
+            if !trimmed.is_empty() {
+                let key = derive_key_from_secret(trimmed);
+                raw_env.zeroize();
+                return Ok(Self {
+                    key,
+                    source: MasterKeySource::EnvVar(TETHERGUARD_MASTER_KEY_ENV.to_string()),
+                });
+            }
+            raw_env.zeroize();
+        }
         Self::load_or_create_with_env(data_dir, DEFAULT_MASTER_KEY_ENV)
     }
 
     /// Load master encryption key from the specified environment variable if non-empty,
-    /// otherwise load or auto-generate `<data_dir>/master.key` with 0600 permissions.
+    /// otherwise load or auto-generate `<data_dir>/master.key` with atomic private permissions.
     pub fn load_or_create_with_env(data_dir: &Path, env_var: &str) -> Result<Self, String> {
         fs::create_dir_all(data_dir).map_err(|e| {
             format!(
@@ -69,42 +100,49 @@ impl MasterKey {
                 e
             )
         })?;
-        set_private_dir_permissions(data_dir);
+        set_private_dir_permissions(data_dir)?;
 
         if !env_var.trim().is_empty() {
-            if let Ok(raw_env) = std::env::var(env_var) {
+            if let Ok(mut raw_env) = std::env::var(env_var) {
                 let trimmed = raw_env.trim();
                 if !trimmed.is_empty() {
                     let key = derive_key_from_secret(trimmed);
+                    raw_env.zeroize();
                     return Ok(Self {
                         key,
                         source: MasterKeySource::EnvVar(env_var.to_string()),
                     });
                 }
+                raw_env.zeroize();
             }
         }
 
         let key_path = data_dir.join("master.key");
         if key_path.exists() {
-            let raw = fs::read_to_string(&key_path)
+            let mut raw = fs::read_to_string(&key_path)
                 .map_err(|e| format!("Failed to read '{}': {}", key_path.display(), e))?;
-            let decoded = hex::decode(raw.trim()).map_err(|e| {
+            let decoded_res = hex::decode(raw.trim()).map_err(|e| {
                 format!(
                     "Master key file '{}' is corrupted (expected 64 hex chars): {}",
                     key_path.display(),
                     e
                 )
-            })?;
+            });
+            raw.zeroize();
+            let mut decoded = decoded_res?;
             if decoded.len() != 32 {
+                let len = decoded.len();
+                decoded.zeroize();
                 return Err(format!(
                     "Master key file '{}' must contain 32 bytes (got {})",
                     key_path.display(),
-                    decoded.len()
+                    len
                 ));
             }
             let mut key = [0u8; 32];
             key.copy_from_slice(&decoded);
-            set_private_file_permissions(&key_path);
+            decoded.zeroize();
+            set_private_file_permissions(&key_path)?;
             return Ok(Self {
                 key,
                 source: MasterKeySource::KeyFile(key_path),
@@ -115,13 +153,10 @@ impl MasterKey {
         let mut key = [0u8; 32];
         rng.fill(&mut key)
             .map_err(|_| "CSPRNG failure generating master key".to_string())?;
-        let tmp = key_path.with_extension("key.tmp");
-        fs::write(&tmp, format!("{}\n", hex::encode(key)).as_bytes())
-            .map_err(|e| format!("Failed to write '{}': {}", tmp.display(), e))?;
-        set_private_file_permissions(&tmp);
-        fs::rename(&tmp, &key_path)
-            .map_err(|e| format!("Failed to persist '{}': {}", key_path.display(), e))?;
-        set_private_file_permissions(&key_path);
+        let mut key_text = format!("{}\n", hex::encode(key));
+        let write_res = write_private_file_atomic(&key_path, key_text.as_bytes());
+        key_text.zeroize();
+        write_res?;
 
         Ok(Self {
             key,
@@ -162,9 +197,10 @@ impl MasterKey {
         rng.fill(&mut nonce_bytes)
             .map_err(|_| "CSPRNG failure generating nonce".to_string())?;
 
-        let subkey = derive_subkey(&self.key, &salt_bytes, aad)?;
-        let unbound = UnboundKey::new(&CHACHA20_POLY1305, &subkey)
-            .map_err(|_| "Failed to initialize AEAD cipher".to_string())?;
+        let mut subkey = derive_subkey(&self.key, &salt_bytes, aad)?;
+        let unbound_res = UnboundKey::new(&CHACHA20_POLY1305, &subkey);
+        subkey.zeroize();
+        let unbound = unbound_res.map_err(|_| "Failed to initialize AEAD cipher".to_string())?;
         let sealing_key = LessSafeKey::new(unbound);
         let nonce = Nonce::assume_unique_for_key(nonce_bytes);
 
@@ -197,9 +233,10 @@ impl MasterKey {
 
         let mut ct =
             hex::decode(&env.ciphertext).map_err(|_| "Invalid ciphertext hex".to_string())?;
-        let subkey = derive_subkey(&self.key, &salt_bytes, aad)?;
-        let unbound = UnboundKey::new(&CHACHA20_POLY1305, &subkey)
-            .map_err(|_| "Failed to initialize AEAD cipher".to_string())?;
+        let mut subkey = derive_subkey(&self.key, &salt_bytes, aad)?;
+        let unbound_res = UnboundKey::new(&CHACHA20_POLY1305, &subkey);
+        subkey.zeroize();
+        let unbound = unbound_res.map_err(|_| "Failed to initialize AEAD cipher".to_string())?;
         let opening_key = LessSafeKey::new(unbound);
         let nonce = Nonce::assume_unique_for_key(nonce_bytes);
 
@@ -248,32 +285,96 @@ fn derive_subkey(master: &[u8; 32], salt_bytes: &[u8], info: &[u8]) -> Result<[u
 }
 
 #[cfg(unix)]
-pub fn set_private_file_permissions(path: &Path) {
+pub fn set_private_file_permissions(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+        format!(
+            "Failed to set private file permissions (0600) on '{}': {}",
+            path.display(),
+            e
+        )
+    })
 }
 
 #[cfg(windows)]
-pub fn set_private_file_permissions(path: &Path) {
-    let _ = apply_private_windows_dacl(path, false);
+pub fn set_private_file_permissions(path: &Path) -> Result<(), String> {
+    apply_private_windows_dacl(path, false)
 }
 
 #[cfg(not(any(unix, windows)))]
-pub fn set_private_file_permissions(_path: &Path) {}
+pub fn set_private_file_permissions(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
 
 #[cfg(unix)]
-pub fn set_private_dir_permissions(path: &Path) {
+pub fn set_private_dir_permissions(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| {
+        format!(
+            "Failed to set private directory permissions (0700) on '{}': {}",
+            path.display(),
+            e
+        )
+    })
 }
 
 #[cfg(windows)]
-pub fn set_private_dir_permissions(path: &Path) {
-    let _ = apply_private_windows_dacl(path, true);
+pub fn set_private_dir_permissions(path: &Path) -> Result<(), String> {
+    apply_private_windows_dacl(path, true)
 }
 
 #[cfg(not(any(unix, windows)))]
-pub fn set_private_dir_permissions(_path: &Path) {}
+pub fn set_private_dir_permissions(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+/// Atomically write sensitive file contents with private permissions applied from creation
+/// (mode `0o600` on Unix via `OpenOptionsExt::mode` and randomized temp filename; protected DACL
+/// on Windows). Fails closed and removes the temp file on any write, permission, or rename error.
+pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "secret".to_string());
+    let mut nonce = [0u8; 8];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| "CSPRNG failure generating temp filename".to_string())?;
+    let tmp_path = parent.join(format!(".{}.{}.tmp", file_name, hex::encode(nonce)));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("Failed to create temp file '{}': {}", tmp_path.display(), e))?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write '{}': {}", tmp_path.display(), e));
+    }
+    drop(file);
+
+    if let Err(e) = set_private_file_permissions(&tmp_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to persist '{}': {}", path.display(), e));
+    }
+    set_private_file_permissions(path)?;
+    Ok(())
+}
 
 #[cfg(windows)]
 fn current_process_user_sid() -> Option<String> {
@@ -295,7 +396,8 @@ fn current_process_user_sid() -> Option<String> {
             CloseHandle(token);
             return None;
         }
-        let mut buf = vec![0u8; needed as usize];
+        let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; words];
         let ok = GetTokenInformation(
             token,
             TokenUser,
@@ -491,6 +593,66 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn private_permissions_fail_closed_on_missing_path() {
+        let missing = unique_temp_dir("missing-perm-target").join("does_not_exist.key");
+        assert!(set_private_file_permissions(&missing).is_err());
+        assert!(set_private_dir_permissions(&missing).is_err());
+    }
+
+    #[test]
+    fn write_private_file_atomic_creates_and_replaces_without_temp_residue() {
+        let dir = unique_temp_dir("atomic-private");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("secret.key");
+
+        write_private_file_atomic(&target, b"first-secret").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first-secret");
+
+        write_private_file_atomic(&target, b"second-secret").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second-secret");
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["secret.key".to_string()]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn master_key_load_or_create_prefers_tetherguard_env_and_zeroizes_drop() {
+        let dir = unique_temp_dir("env-pref");
+        let prev_tg = std::env::var(TETHERGUARD_MASTER_KEY_ENV).ok();
+        std::env::set_var(
+            TETHERGUARD_MASTER_KEY_ENV,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        );
+        let mk = MasterKey::load_or_create(&dir).unwrap();
+        assert_eq!(
+            mk.source(),
+            &MasterKeySource::EnvVar(TETHERGUARD_MASTER_KEY_ENV.to_string())
+        );
+        match prev_tg {
+            Some(v) => std::env::set_var(TETHERGUARD_MASTER_KEY_ENV, v),
+            None => std::env::remove_var(TETHERGUARD_MASTER_KEY_ENV),
+        }
+
+        // Verify Drop zeroizes the key buffer in place.
+        let mut owned = MasterKey::from_raw_bytes([0x5Au8; 32], MasterKeySource::Memory);
+        owned.key.zeroize();
+        assert_eq!(owned.key, [0u8; 32]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(windows)]

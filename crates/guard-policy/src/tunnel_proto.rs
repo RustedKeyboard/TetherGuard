@@ -5,7 +5,7 @@ use crate::whitelist::SignedAllowInstallsToken;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use tether_core::{verify_ed25519_signature_hex, Ed25519SigningKey};
+use tether_core::{verify_ed25519_signature_hex, ClientMessage, Ed25519SigningKey, ServerMessage};
 
 /// Upstream encrypted DNS protocol supported by the embedded `hickory-server` proxy.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -182,6 +182,8 @@ pub struct AgentUpdateManifest {
     #[serde(default)]
     pub download_path: String,
     pub released_at_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_epoch: Option<u64>,
     #[serde(default)]
     pub release_notes: String,
 }
@@ -410,11 +412,18 @@ pub enum GuardServerCommand {
         #[serde(default)]
         kid_accounts: Vec<String>,
         #[serde(default)]
+        exempt_admin_accounts: Vec<String>,
+        #[serde(default)]
         allow_lan_dns: bool,
         #[serde(default)]
         block_all_downloads: bool,
         #[serde(default)]
         allowed_extension_ids: Vec<String>,
+    },
+    /// Passthrough control message for the on-demand remote assistance session (desktop, clipboard,
+    /// PTY terminal, and file manager), reusing Tether's `tether_core::ServerMessage`.
+    RemoteSession {
+        message: ServerMessage,
     },
 }
 
@@ -497,6 +506,11 @@ pub enum GuardAgentEvent {
     /// Result of executing a remote `GuardServerCommand::RunLockdown` request.
     LockdownResult {
         report: LockdownStatusReport,
+    },
+    /// Passthrough event from the on-demand remote assistance session (desktop, clipboard,
+    /// PTY terminal, and file manager), reusing Tether's `tether_core::ClientMessage`.
+    RemoteSession {
+        message: ClientMessage,
     },
 }
 
@@ -624,6 +638,7 @@ mod tests {
             size_bytes: 123_456,
             download_path: "/api/v1/updates/0.2.0/binary".to_string(),
             released_at_epoch: 1_766_500_000,
+            expires_at_epoch: None,
             release_notes: "Security update".to_string(),
         };
         let signed = SignedAgentUpdate::sign(&manifest, &key).expect("sign");

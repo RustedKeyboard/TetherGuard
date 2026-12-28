@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.rustedkeyboard.tetherguard.data.local.SecureStore
 import com.rustedkeyboard.tetherguard.data.repo.PairingRepository
 import com.rustedkeyboard.tetherguard.data.repo.UnpairResult
+import com.rustedkeyboard.tetherguard.push.UnifiedPushManager
 import com.rustedkeyboard.tetherguard.security.AppLockController
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -44,10 +45,23 @@ class SettingsViewModel(
         secureStore.updatePersistentWebSocketEnabled(enabled)
     }
 
+    fun startUnifiedPushRegistration(distributor: String): String {
+        val token = UnifiedPushManager.generateInstanceToken()
+        secureStore.saveUnifiedPushState(
+            distributor = distributor,
+            endpoint = null,
+            token = token,
+            preserveExistingToken = false,
+        )
+        return token
+    }
+
     fun saveSelectedUnifiedPushDistributor(distributor: String?) {
         secureStore.saveUnifiedPushState(
             distributor = distributor,
             endpoint = if (distributor == null) null else secureStore.credentials.value.unifiedPushEndpoint,
+            token = null,
+            preserveExistingToken = distributor != null,
         )
     }
 

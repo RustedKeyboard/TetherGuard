@@ -70,9 +70,10 @@ class FailoverAndTlsClientTest {
 
     @Test
     fun wifiPrefersHealthyLanAndInjectsBearerToken() = runTest {
-        val (rootCa, serverHandshake) = createLocalTlsBundle()
-        val lanServer = MockWebServer().apply { useHttps(serverHandshake.sslSocketFactory(), false) }
-        val wanServer = MockWebServer().apply { useHttps(serverHandshake.sslSocketFactory(), false) }
+        val (lanCa, lanHandshake) = createLocalTlsBundle()
+        val (wanCa, wanHandshake) = createLocalTlsBundle()
+        val lanServer = MockWebServer().apply { useHttps(lanHandshake.sslSocketFactory(), false) }
+        val wanServer = MockWebServer().apply { useHttps(wanHandshake.sslSocketFactory(), false) }
         lanServer.start(InetAddress.getByName("127.0.0.1"), 0)
         wanServer.start(InetAddress.getByName("127.0.0.1"), 0)
         try {
@@ -84,15 +85,18 @@ class FailoverAndTlsClientTest {
             val store = createTestSecureStore(
                 StoredCredentials(
                     bearerToken = "super-secret-bearer",
-                    primaryServerUrl = wanServer.url("/").toString(),
-                    lanServerUrl = lanServer.url("/").toString(),
-                    pinnedCaCertPem = rootCa.certificatePem(),
-                    pinnedCaSha256 = CustomCaTrustHelper.sha256FingerprintHex(rootCa.certificate),
+                    primaryServerUrl = "https://127.0.0.1:${wanServer.port}",
+                    lanServerUrl = "https://127.0.0.1:${lanServer.port}",
+                    pinnedCaCertPem = lanCa.certificatePem(),
+                    pinnedCaSha256 = CustomCaTrustHelper.sha256FingerprintHex(lanCa.certificate),
                 )
             )
             val factory = GuardApiClientFactory(
                 secureStore = store,
                 networkStateProvider = { true }, // On Wi-Fi
+                wanTrustManagerOverride = CustomCaTrustHelper.buildTlsMaterials(
+                    pinnedCaCertPem = wanCa.certificatePem(),
+                ).trustManager,
             )
 
             val me = factory.apiService().authMe()
@@ -112,8 +116,9 @@ class FailoverAndTlsClientTest {
 
     @Test
     fun wifiFailsOverToWanOnUnreachableLanAndRespectsCooldown() = runTest {
-        val (rootCa, serverHandshake) = createLocalTlsBundle()
-        val wanServer = MockWebServer().apply { useHttps(serverHandshake.sslSocketFactory(), false) }
+        val (lanCa, lanHandshake) = createLocalTlsBundle()
+        val (wanCa, wanHandshake) = createLocalTlsBundle()
+        val wanServer = MockWebServer().apply { useHttps(wanHandshake.sslSocketFactory(), false) }
         wanServer.start(InetAddress.getByName("127.0.0.1"), 0)
         val deadLanPort = allocateUnusedLocalPort()
         try {
@@ -125,9 +130,9 @@ class FailoverAndTlsClientTest {
             val store = createTestSecureStore(
                 StoredCredentials(
                     bearerToken = "dad-token-123",
-                    primaryServerUrl = wanServer.url("/prefix").toString(),
+                    primaryServerUrl = "https://127.0.0.1:${wanServer.port}/prefix",
                     lanServerUrl = "https://127.0.0.1:$deadLanPort",
-                    pinnedCaCertPem = rootCa.certificatePem(),
+                    pinnedCaCertPem = lanCa.certificatePem(),
                 )
             )
             val factory = GuardApiClientFactory(
@@ -136,6 +141,9 @@ class FailoverAndTlsClientTest {
                 clock = { fakeNowMs },
                 lanConnectTimeoutMs = 500,
                 lanCooldownMs = 30_000L,
+                wanTrustManagerOverride = CustomCaTrustHelper.buildTlsMaterials(
+                    pinnedCaCertPem = wanCa.certificatePem(),
+                ).trustManager,
             )
 
             // 1st request: tries unreachable LAN -> fails over transparently to WAN.
@@ -153,13 +161,13 @@ class FailoverAndTlsClientTest {
             assertEquals(2, wanServer.requestCount)
 
             // Bring a real LAN server up on a new port, advance past cooldown, and verify LAN recovery.
-            val liveLan = MockWebServer().apply { useHttps(serverHandshake.sslSocketFactory(), false) }
+            val liveLan = MockWebServer().apply { useHttps(lanHandshake.sslSocketFactory(), false) }
             liveLan.start(InetAddress.getByName("127.0.0.1"), 0)
             try {
                 liveLan.enqueue(MockResponse().setResponseCode(200).setBody(meJson))
                 store.updateServerUrls(
-                    primaryServerUrl = wanServer.url("/prefix").toString(),
-                    lanServerUrl = liveLan.url("/").toString(),
+                    primaryServerUrl = "https://127.0.0.1:${wanServer.port}/prefix",
+                    lanServerUrl = "https://127.0.0.1:${liveLan.port}",
                 )
                 fakeNowMs += 31_000L
 
@@ -178,9 +186,10 @@ class FailoverAndTlsClientTest {
 
     @Test
     fun cellularSkipsLanAndPublicEndpointsDoNotSendBearerToken() = runTest {
-        val (rootCa, serverHandshake) = createLocalTlsBundle()
-        val lanServer = MockWebServer().apply { useHttps(serverHandshake.sslSocketFactory(), false) }
-        val wanServer = MockWebServer().apply { useHttps(serverHandshake.sslSocketFactory(), false) }
+        val (lanCa, lanHandshake) = createLocalTlsBundle()
+        val (wanCa, wanHandshake) = createLocalTlsBundle()
+        val lanServer = MockWebServer().apply { useHttps(lanHandshake.sslSocketFactory(), false) }
+        val wanServer = MockWebServer().apply { useHttps(wanHandshake.sslSocketFactory(), false) }
         lanServer.start(InetAddress.getByName("127.0.0.1"), 0)
         wanServer.start(InetAddress.getByName("127.0.0.1"), 0)
         try {
@@ -199,14 +208,17 @@ class FailoverAndTlsClientTest {
             val store = createTestSecureStore(
                 StoredCredentials(
                     bearerToken = "existing-secret-token",
-                    primaryServerUrl = wanServer.url("/").toString(),
-                    lanServerUrl = lanServer.url("/").toString(),
-                    pinnedCaCertPem = rootCa.certificatePem(),
+                    primaryServerUrl = "https://127.0.0.1:${wanServer.port}",
+                    lanServerUrl = "https://127.0.0.1:${lanServer.port}",
+                    pinnedCaCertPem = lanCa.certificatePem(),
                 )
             )
             val factory = GuardApiClientFactory(
                 secureStore = store,
                 networkStateProvider = { false }, // Cellular (not Wi-Fi)
+                wanTrustManagerOverride = CustomCaTrustHelper.buildTlsMaterials(
+                    pinnedCaCertPem = wanCa.certificatePem(),
+                ).trustManager,
             )
 
             val health = factory.apiService().health()
@@ -225,6 +237,56 @@ class FailoverAndTlsClientTest {
     }
 
     @Test
+    fun separatesLanPinnedTrustFromWanSystemTrustWithZeroFallback() = runTest {
+        val (lanCa, lanHandshake) = createLocalTlsBundle()
+        val (wanCa, wanHandshake) = createLocalTlsBundle()
+        val lanWithWrongWanCert = MockWebServer().apply { useHttps(wanHandshake.sslSocketFactory(), false) }
+        val wanWithPrivateLanCert = MockWebServer().apply { useHttps(lanHandshake.sslSocketFactory(), false) }
+        lanWithWrongWanCert.start(InetAddress.getByName("127.0.0.1"), 0)
+        wanWithPrivateLanCert.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val wanTrustManager = CustomCaTrustHelper.buildTlsMaterials(
+                pinnedCaCertPem = wanCa.certificatePem(),
+            ).trustManager
+
+            // 1. Pinned LAN endpoint MUST reject a cert signed only by the WAN CA (no fallback!).
+            val lanStore = createTestSecureStore(
+                StoredCredentials(
+                    primaryServerUrl = "https://127.0.0.1:${wanWithPrivateLanCert.port}",
+                    lanServerUrl = "https://127.0.0.1:${lanWithWrongWanCert.port}",
+                    pinnedCaCertPem = lanCa.certificatePem(),
+                )
+            )
+            val factory = GuardApiClientFactory(
+                secureStore = lanStore,
+                networkStateProvider = { true }, // Wi-Fi tries LAN first, then falls over to WAN
+                wanTrustManagerOverride = wanTrustManager,
+            )
+            // Both LAN (presented WAN cert) and WAN (presented LAN cert) MUST fail TLS verification.
+            val bothRejectedErr = runCatching { factory.apiService().health() }.exceptionOrNull()
+            assertTrue(
+                "Expected SSLHandshakeException when LAN gets WAN cert and WAN gets LAN cert, got $bothRejectedErr",
+                bothRejectedErr is SSLHandshakeException,
+            )
+
+            // 2. Cellular routes directly to WAN; WAN MUST reject a private LAN CA cert.
+            val wanOnlyFactory = GuardApiClientFactory(
+                secureStore = lanStore,
+                networkStateProvider = { false }, // Cellular -> WAN directly
+                wanTrustManagerOverride = wanTrustManager,
+            )
+            val wanErr = runCatching { wanOnlyFactory.apiService().health() }.exceptionOrNull()
+            assertTrue(
+                "Expected SSLHandshakeException when WAN presents private LAN CA, got $wanErr",
+                wanErr is SSLHandshakeException,
+            )
+        } finally {
+            lanWithWrongWanCert.shutdown()
+            wanWithPrivateLanCert.shutdown()
+        }
+    }
+
+    @Test
     fun rejectsUntrustedCaAndCleartextHttpUrls() = runTest {
         val (trustedCa, _) = createLocalTlsBundle()
         val (_, untrustedServerHandshake) = createLocalTlsBundle()
@@ -234,7 +296,7 @@ class FailoverAndTlsClientTest {
         try {
             val storeWithDifferentCa = createTestSecureStore(
                 StoredCredentials(
-                    primaryServerUrl = untrustedServer.url("/").toString(),
+                    primaryServerUrl = "https://127.0.0.1:${untrustedServer.port}",
                     pinnedCaCertPem = trustedCa.certificatePem(),
                 )
             )
@@ -271,7 +333,7 @@ class FailoverAndTlsClientTest {
         try {
             val store = createTestSecureStore(
                 StoredCredentials(
-                    primaryServerUrl = server.url("/").toString(),
+                    primaryServerUrl = "https://127.0.0.1:${server.port}",
                     pinnedCaCertPem = rootCa.certificatePem(),
                     pinnedCaSha256 = "0".repeat(64), // Wrong SHA-256 fingerprint
                 )

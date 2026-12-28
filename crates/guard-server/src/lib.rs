@@ -298,9 +298,16 @@ pub async fn start_server_with_options(
     // 5. Registered Mobile Device Push Loop (zero outbound calls unless a device registered a token)
     let dev_store = state.store.clone();
     let dev_bus = state.event_bus.clone();
+    let dev_allowed_hosts = state.config.adapters.push.allowed_push_hosts.clone();
     let dev_sd = shutdown.child_token();
     tasks.push(tokio::spawn(async move {
-        crate::adapters::push::run_registered_device_push_loop(dev_store, dev_bus, dev_sd).await;
+        crate::adapters::push::run_registered_device_push_loop(
+            dev_store,
+            dev_bus,
+            dev_allowed_hosts,
+            dev_sd,
+        )
+        .await;
     }));
 
     // 6. Weekly Family Digest Scheduler (100% self-contained; checks hourly, dispatches every 7 days)

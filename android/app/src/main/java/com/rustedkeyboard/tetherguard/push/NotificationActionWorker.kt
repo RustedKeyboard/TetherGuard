@@ -56,7 +56,7 @@ class NotificationActionExecutor(
                         id = eventId,
                         request = ResolveApprovalRequest(
                             decision = "approve",
-                            permanentWhitelist = true,
+                            permanentWhitelist = false,
                         ),
                     )
                     ExecutionResult(

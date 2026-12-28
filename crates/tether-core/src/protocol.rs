@@ -236,6 +236,21 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<W
     }))
 }
 
+/// Read the next multiplexed wire frame, returning an error if no complete frame arrives
+/// within `idle_timeout` so silent or half-open peers cannot hold tunnel resources forever.
+pub async fn read_frame_with_timeout<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    idle_timeout: std::time::Duration,
+) -> Result<Option<WireFrame>, String> {
+    match tokio::time::timeout(idle_timeout, read_frame(reader)).await {
+        Ok(res) => res,
+        Err(_) => Err(format!(
+            "Tunnel read timed out after {}s of inactivity",
+            idle_timeout.as_secs()
+        )),
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MonitorInfo {
     pub index: usize,
@@ -754,5 +769,18 @@ mod tests {
 
         // Clean EOF returns Ok(None).
         assert!(read_frame(&mut server).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn read_frame_with_timeout_errors_on_idle_stream() {
+        let (_client, mut server) = tokio::io::duplex(1024);
+        let err = read_frame_with_timeout(&mut server, std::time::Duration::from_millis(80))
+            .await
+            .expect_err("idle stream should time out");
+        assert!(
+            err.contains("timed out"),
+            "unexpected timeout error message: {}",
+            err
+        );
     }
 }

@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tether_core::{Ed25519SigningKey, MasterKey, PkiStore};
+use ring::rand::{SecureRandom, SystemRandom};
+use tether_core::{write_private_file_atomic, Ed25519SigningKey, MasterKey, PkiStore};
 use tokio::sync::Notify;
 
 pub use crate::bundled_assets::{DEFAULT_POLICY_JSON, DEFAULT_RULES_TOML};
@@ -43,6 +44,9 @@ pub struct AppState {
     pub persistence: Arc<dyn ServerPersistenceBackend>,
     pub offline_totp_config: OfflineTotpConfig,
     pub login_limiter: Arc<Mutex<LoginRateLimiter>>,
+    pub revoked_sessions_tx: tokio::sync::broadcast::Sender<String>,
+    pub setup_token: Arc<Mutex<Option<String>>>,
+    pub discord_replay_cache: Arc<Mutex<HashMap<String, u64>>>,
     pub web_tls: Option<Arc<ReloadableWebTls>>,
     pub acme: Option<Arc<AcmeManager>>,
     pub restart_requested: Arc<AtomicBool>,
@@ -175,6 +179,36 @@ impl AppState {
         )));
 
         let lockdown_statuses = store.load_lockdown_statuses().unwrap_or_default();
+        let (revoked_sessions_tx, _) = tokio::sync::broadcast::channel(64);
+        let setup_token_path = data_dir.join("setup.token");
+        let setup_token_val = if store.count_parents()? == 0 {
+            let env_tok = std::env::var("TETHERGUARD_SETUP_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let token = match env_tok {
+                Some(t) => t,
+                None => {
+                    let rng = SystemRandom::new();
+                    let mut buf = [0u8; 16];
+                    rng.fill(&mut buf).map_err(|_| {
+                        ServerError::Crypto("CSPRNG failure generating setup token".to_string())
+                    })?;
+                    hex::encode(buf)
+                }
+            };
+            write_private_file_atomic(&setup_token_path, format!("{}\n", token).as_bytes())
+                .map_err(ServerError::Crypto)?;
+            tracing::warn!(
+                token_file = %setup_token_path.display(),
+                setup_token = %token,
+                "First-run setup required; use this one-time token for non-loopback setup"
+            );
+            Some(token)
+        } else {
+            let _ = std::fs::remove_file(&setup_token_path);
+            None
+        };
 
         Ok(Self {
             config: Arc::new(config),
@@ -193,6 +227,9 @@ impl AppState {
             persistence,
             offline_totp_config,
             login_limiter,
+            revoked_sessions_tx,
+            setup_token: Arc::new(Mutex::new(setup_token_val)),
+            discord_replay_cache: Arc::new(Mutex::new(HashMap::new())),
             web_tls: None,
             acme: None,
             restart_requested: Arc::new(AtomicBool::new(false)),

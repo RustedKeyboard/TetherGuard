@@ -65,13 +65,18 @@ pub fn parse_discord_custom_id(custom_id: &str) -> Option<DiscordButtonAction> {
     }
 }
 
+const DISCORD_MAX_TIMESTAMP_SKEW_SECS: i64 = 300;
+const DISCORD_REPLAY_RETENTION_SECS: u64 = 600;
+const DISCORD_REPLAY_CACHE_MAX: usize = 4096;
+
 /// Verify Discord's Ed25519 Interaction signature headers (`X-Signature-Ed25519` + `X-Signature-Timestamp`)
-/// over `timestamp_bytes || raw_body_bytes`.
-pub fn verify_discord_signature(
+/// over `timestamp_bytes || raw_body_bytes` and enforce timestamp freshness (±5 minutes).
+pub fn verify_discord_signature_at(
     public_key_hex: &str,
     signature_hex: &str,
     timestamp: &str,
     raw_body: &[u8],
+    now_unix_secs: i64,
 ) -> Result<(), ServerError> {
     let pubkey = public_key_hex.trim();
     let sig = signature_hex.trim();
@@ -79,6 +84,15 @@ pub fn verify_discord_signature(
     if pubkey.is_empty() || sig.is_empty() || ts.is_empty() {
         return Err(ServerError::Unauthorized(
             "Missing Discord Ed25519 signature headers or public key".to_string(),
+        ));
+    }
+
+    let ts_secs = ts.parse::<i64>().map_err(|_| {
+        ServerError::Unauthorized("Discord interaction timestamp is stale or invalid".to_string())
+    })?;
+    if (now_unix_secs - ts_secs).abs() > DISCORD_MAX_TIMESTAMP_SKEW_SECS {
+        return Err(ServerError::Unauthorized(
+            "Discord interaction timestamp is stale or invalid".to_string(),
         ));
     }
 
@@ -93,6 +107,22 @@ pub fn verify_discord_signature(
     verify_ed25519_signature_hex(&pubkey_bytes, &message, sig).map_err(|_| {
         ServerError::Unauthorized("Invalid Discord Ed25519 interaction signature".to_string())
     })
+}
+
+/// Verify Discord's Ed25519 Interaction signature headers against the current wall-clock time.
+pub fn verify_discord_signature(
+    public_key_hex: &str,
+    signature_hex: &str,
+    timestamp: &str,
+    raw_body: &[u8],
+) -> Result<(), ServerError> {
+    verify_discord_signature_at(
+        public_key_hex,
+        signature_hex,
+        timestamp,
+        raw_body,
+        crate::auth::now_unix_epoch() as i64,
+    )
 }
 
 fn is_approval_event_kind(kind: &str) -> bool {
@@ -505,6 +535,36 @@ pub async fn handle_discord_interaction(
     verify_discord_signature(&pubkey_hex, sig_hex, ts, raw_body)?;
 
     let payload: Value = serde_json::from_slice(raw_body)?;
+    if let Some(interaction_id) = payload
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let now = crate::auth::now_unix_epoch();
+        let cutoff = now.saturating_sub(DISCORD_REPLAY_RETENTION_SECS);
+        let mut cache = state
+            .discord_replay_cache
+            .lock()
+            .map_err(|_| ServerError::Internal("Discord replay cache mutex poisoned".to_string()))?;
+        cache.retain(|_, &mut seen_at| seen_at >= cutoff);
+        if cache.contains_key(interaction_id) {
+            return Err(ServerError::Unauthorized(
+                "Duplicate Discord interaction replay detected".to_string(),
+            ));
+        }
+        if cache.len() >= DISCORD_REPLAY_CACHE_MAX {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, &seen_at)| seen_at)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+        }
+        cache.insert(interaction_id.to_string(), now);
+    }
+
     let interaction_type = payload.get("type").and_then(|v| v.as_u64()).unwrap_or(0);
 
     match interaction_type {
@@ -534,6 +594,27 @@ pub async fn handle_discord_interaction(
                 .and_then(|u| u.get("username"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("DiscordParent");
+
+            let allowed = !cfg.allowed_user_ids.is_empty()
+                && cfg
+                    .allowed_user_ids
+                    .iter()
+                    .any(|u| u.trim() == discord_user_id);
+            if !allowed {
+                let _ = state.record_audit(
+                    "adapter:discord",
+                    "Discord",
+                    "discord_interaction_denied",
+                    discord_user_id,
+                    json!({
+                        "discord_user_id": discord_user_id,
+                        "custom_id": custom_id,
+                    }),
+                );
+                return Err(ServerError::Forbidden(
+                    "Discord user is not in adapters.discord.allowed_user_ids".to_string(),
+                ));
+            }
 
             let actor = ActionActor::new(
                 format!("adapter:discord:{}", discord_user_id),
@@ -797,14 +878,30 @@ mod tests {
         assert_eq!(parse_discord_custom_id("invalid:foo"), None);
 
         let key = Ed25519SigningKey::generate().expect("ed25519 key");
-        let ts = "1700000123";
+        let now_ts = 1_700_000_123i64;
+        let ts = now_ts.to_string();
         let body = br#"{"type":1}"#;
         let mut msg = ts.as_bytes().to_vec();
         msg.extend_from_slice(body);
         let sig = key.sign_hex(&msg);
 
-        verify_discord_signature(&key.public_key_hex(), &sig, ts, body)
+        verify_discord_signature_at(&key.public_key_hex(), &sig, &ts, body, now_ts)
             .expect("valid Discord Ed25519 signature");
-        assert!(verify_discord_signature(&key.public_key_hex(), &sig, ts, br#"{"type":2}"#).is_err());
+        assert!(verify_discord_signature_at(
+            &key.public_key_hex(),
+            &sig,
+            &ts,
+            br#"{"type":2}"#,
+            now_ts
+        )
+        .is_err());
+        assert!(verify_discord_signature_at(
+            &key.public_key_hex(),
+            &sig,
+            &ts,
+            body,
+            now_ts + 301
+        )
+        .is_err());
     }
 }

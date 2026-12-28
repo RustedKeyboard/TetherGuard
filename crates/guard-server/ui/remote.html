@@ -1,0 +1,437 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TetherGuard Remote Control</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+  <link rel="stylesheet" href="/assets/vendor/xterm.css" />
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      overflow: hidden;
+      background: #0d1117;
+      color: #e6edf3;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    .rc-shell {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      width: 100vw;
+    }
+    .rc-topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding: 0.5rem 0.9rem;
+      background: #161b22;
+      border-bottom: 1px solid #30363d;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+    }
+    .rc-left, .rc-tabs, .rc-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }
+    .rc-title {
+      font-weight: 700;
+      font-size: 0.98rem;
+    }
+    .rc-tab {
+      background: transparent;
+      color: #c9d1d9;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 0.35rem 0.75rem;
+      cursor: pointer;
+      font-size: 0.85rem;
+      font-weight: 600;
+    }
+    .rc-tab.active {
+      background: #1f6feb;
+      border-color: #1f6feb;
+      color: #ffffff;
+    }
+    .rc-banner {
+      display: none;
+      padding: 0.45rem 0.9rem;
+      font-size: 0.85rem;
+      background: #3d2200;
+      color: #f8d28b;
+      border-bottom: 1px solid #6b3f00;
+      flex-shrink: 0;
+    }
+    .rc-banner.error {
+      background: #44161a;
+      color: #ffb3ba;
+      border-bottom-color: #7d262e;
+    }
+    .rc-banner.visible {
+      display: block;
+    }
+    .rc-workspace {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+    }
+    .rc-pane {
+      display: none;
+      flex: 1;
+      min-height: 0;
+      flex-direction: column;
+    }
+    .rc-pane.active {
+      display: flex;
+    }
+    .rc-toolbar {
+      padding: 0.45rem 0.9rem;
+      background: #11161d;
+      border-bottom: 1px solid #30363d;
+      font-size: 0.8rem;
+      flex-shrink: 0;
+    }
+    .rc-toolbar label {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+      color: #c9d1d9;
+    }
+    .rc-toolbar select, .rc-toolbar input[type="text"], .rc-toolbar textarea {
+      background: #0d1117;
+      color: #e6edf3;
+      border: 1px solid #30363d;
+      border-radius: 5px;
+      padding: 0.25rem 0.45rem;
+      font-size: 0.8rem;
+    }
+    .rc-hud {
+      margin-left: auto;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      color: #8b949e;
+      font-size: 0.78rem;
+    }
+    .rc-clipbar {
+      display: none;
+      padding: 0.45rem 0.9rem;
+      background: #161b22;
+      border-bottom: 1px solid #30363d;
+      gap: 0.5rem;
+      align-items: center;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+    }
+    .rc-clipbar.open {
+      display: flex;
+    }
+    .rc-clipbar textarea {
+      flex: 1;
+      min-width: 220px;
+      height: 2.2rem;
+      background: #0d1117;
+      color: #e6edf3;
+      border: 1px solid #30363d;
+      border-radius: 5px;
+      padding: 0.35rem 0.5rem;
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 0.8rem;
+    }
+    .rc-stage {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: auto;
+      position: relative;
+      background: #05070a;
+    }
+    #desktop-canvas {
+      background: #000000;
+      outline: none;
+      display: block;
+    }
+    #desktop-canvas.fit {
+      max-width: 100%;
+      max-height: 100%;
+      width: auto;
+      height: auto;
+      object-fit: contain;
+    }
+    .rc-overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 0.65rem;
+      background: rgba(5, 7, 10, 0.76);
+      z-index: 4;
+    }
+    .rc-overlay.hidden {
+      display: none;
+    }
+    #term-container {
+      flex: 1;
+      min-height: 0;
+      background: #0a0d12;
+      padding: 0.4rem;
+    }
+    .fm-layout {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      overflow: hidden;
+    }
+    .fm-sidebar {
+      width: 190px;
+      background: #11161d;
+      border-right: 1px solid #30363d;
+      padding: 0.7rem;
+      overflow-y: auto;
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 0.4rem;
+    }
+    .fm-sidebar h4 {
+      margin: 0.35rem 0 0.2rem;
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #8b949e;
+    }
+    .fm-side-btn {
+      width: 100%;
+      text-align: left;
+      background: #161b22;
+      color: #e6edf3;
+      border: 1px solid #30363d;
+      border-radius: 5px;
+      padding: 0.35rem 0.55rem;
+      cursor: pointer;
+      font-size: 0.8rem;
+      margin-bottom: 0.25rem;
+    }
+    .fm-side-btn:hover {
+      background: #21262d;
+    }
+    .fm-main {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .fm-table-wrap {
+      flex: 1;
+      overflow: auto;
+      padding: 0.5rem 0.75rem;
+    }
+    .fm-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.84rem;
+    }
+    .fm-table th, .fm-table td {
+      padding: 0.45rem 0.55rem;
+      border-bottom: 1px solid #21262d;
+      text-align: left;
+    }
+    .fm-table tbody tr:hover {
+      background: #161b22;
+    }
+    .fm-name-btn {
+      background: none;
+      border: none;
+      color: #58a6ff;
+      cursor: pointer;
+      padding: 0;
+      font: inherit;
+      text-align: left;
+    }
+    .fm-name-btn.file {
+      color: #e6edf3;
+      cursor: default;
+    }
+    .fm-status {
+      padding: 0.35rem 0.8rem;
+      background: #161b22;
+      border-top: 1px solid #30363d;
+      font-size: 0.78rem;
+      color: #8b949e;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-shrink: 0;
+    }
+    .rc-hidden {
+      display: none !important;
+    }
+  </style>
+</head>
+<body>
+  <div class="rc-shell">
+    <header class="rc-topbar">
+      <div class="rc-left">
+        <a href="/" class="btn btn-secondary btn-sm">&larr; Dashboard</a>
+        <span class="rc-title" id="hdr-machine">Remote Control</span>
+        <span class="badge" id="hdr-os" style="display:none;"></span>
+        <span class="status-pill offline" id="hdr-status">Connecting...</span>
+      </div>
+      <nav class="rc-tabs" aria-label="Remote control modes">
+        <button id="tab-desktop" type="button" class="rc-tab active">Remote Desktop</button>
+        <button id="tab-terminal" type="button" class="rc-tab">Terminal</button>
+        <button id="tab-files" type="button" class="rc-tab">Files</button>
+      </nav>
+    </header>
+
+    <div id="rc-banner" class="rc-banner" role="alert"></div>
+
+    <main class="rc-workspace">
+      <!-- Remote Desktop Pane -->
+      <section id="pane-desktop" class="rc-pane active">
+        <div class="rc-toolbar">
+          <label>Monitor:
+            <select id="rd-monitor"></select>
+          </label>
+          <button id="rd-refresh-monitors" type="button" class="btn btn-secondary btn-sm" title="Refresh monitor list">Refresh</button>
+          <label>Codec:
+            <select id="rd-codec">
+              <option value="jpeg_tiles">Dirty-Tile JPEG</option>
+              <option value="h264">H.264 (WebCodecs)</option>
+            </select>
+          </label>
+          <label>Quality:
+            <input id="rd-quality" type="range" min="35" max="90" value="70" />
+            <span id="rd-quality-val">70</span>
+          </label>
+          <label>FPS:
+            <select id="rd-fps">
+              <option value="15">15</option>
+              <option value="24">24</option>
+              <option value="30" selected>30</option>
+              <option value="60">60</option>
+            </select>
+          </label>
+          <label>Max Width:
+            <select id="rd-scale">
+              <option value="1280">720p</option>
+              <option value="1920" selected>1080p</option>
+              <option value="0">Native</option>
+            </select>
+          </label>
+          <label><input id="rd-input-enabled" type="checkbox" checked /> Control Input</label>
+          <select id="rd-shortcut-select" aria-label="Send shortcut">
+            <option value="">Keys...</option>
+            <option value="win">Win / Super</option>
+            <option value="alt_tab">Alt+Tab</option>
+            <option value="ctrl_shift_esc">Ctrl+Shift+Esc</option>
+            <option value="alt_f4">Alt+F4</option>
+            <option value="win_d">Win+D</option>
+            <option value="win_r">Win+R</option>
+            <option value="print_screen">PrintScreen</option>
+            <option value="esc">Esc</option>
+          </select>
+          <button id="rd-clip-btn" type="button" class="btn btn-secondary btn-sm">Clipboard</button>
+          <button id="rd-fit-btn" type="button" class="btn btn-secondary btn-sm">1:1 Scale</button>
+          <button id="rd-fs-btn" type="button" class="btn btn-secondary btn-sm">Fullscreen</button>
+          <button id="rd-start-btn" type="button" class="btn btn-primary btn-sm">Start</button>
+          <button id="rd-stop-btn" type="button" class="btn btn-danger btn-sm" disabled>Stop</button>
+          <span class="rc-hud" id="rd-hud">Idle</span>
+        </div>
+
+        <div id="rd-clipboard-bar" class="rc-clipbar">
+          <textarea id="rd-clip-text" placeholder="Text to sync with remote clipboard..."></textarea>
+          <button id="rd-clip-pull" type="button" class="btn btn-secondary btn-sm">Pull Remote</button>
+          <button id="rd-clip-send" type="button" class="btn btn-secondary btn-sm">Send to Remote</button>
+          <button id="rd-clip-paste" type="button" class="btn btn-primary btn-sm">Send &amp; Paste</button>
+          <button id="rd-clip-type" type="button" class="btn btn-secondary btn-sm">Type Text</button>
+        </div>
+
+        <div id="canvas-stage" class="rc-stage">
+          <div id="desktop-overlay" class="rc-overlay">
+            <button id="desktop-overlay-btn" type="button" class="btn btn-primary">Start Remote Control</button>
+            <div class="muted" id="desktop-overlay-sub">Live desktop streaming is on-demand (0% idle overhead).</div>
+          </div>
+          <canvas id="desktop-canvas" class="fit" tabindex="0" width="1280" height="720"></canvas>
+        </div>
+      </section>
+
+      <!-- Terminal Pane -->
+      <section id="pane-terminal" class="rc-pane">
+        <div class="rc-toolbar">
+          <label>Shell:
+            <select id="term-shell">
+              <option value="">Default</option>
+              <option value="powershell">PowerShell</option>
+              <option value="cmd">cmd.exe</option>
+              <option value="pwsh">pwsh</option>
+              <option value="bash">bash</option>
+              <option value="sh">sh</option>
+              <option value="zsh">zsh</option>
+            </select>
+          </label>
+          <button id="term-open-btn" type="button" class="btn btn-primary btn-sm">Connect</button>
+          <button id="term-reconnect-btn" type="button" class="btn btn-secondary btn-sm">Reconnect</button>
+          <button id="term-close-btn" type="button" class="btn btn-danger btn-sm" disabled>Close</button>
+          <span class="rc-hud" id="term-hud">Disconnected</span>
+        </div>
+        <div id="term-container"></div>
+      </section>
+
+      <!-- Files Pane -->
+      <section id="pane-files" class="rc-pane">
+        <div class="rc-toolbar">
+          <button id="fm-up-btn" type="button" class="btn btn-secondary btn-sm">Up</button>
+          <button id="fm-refresh-btn" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+          <input id="fm-path-input" type="text" style="flex:1;min-width:220px;" placeholder="Enter path..." />
+          <button id="fm-go-btn" type="button" class="btn btn-secondary btn-sm">Go</button>
+          <button id="fm-mkdir-btn" type="button" class="btn btn-secondary btn-sm">New Folder</button>
+          <button id="fm-upload-btn" type="button" class="btn btn-primary btn-sm">Upload</button>
+          <input id="fm-upload-input" type="file" class="rc-hidden" />
+        </div>
+        <div class="fm-layout">
+          <aside class="fm-sidebar">
+            <h4>Shortcuts</h4>
+            <div id="fm-shortcuts"></div>
+            <h4>Drives</h4>
+            <div id="fm-drives"></div>
+          </aside>
+          <div class="fm-main">
+            <div class="fm-table-wrap">
+              <table class="fm-table">
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Size</th>
+                    <th>Modified</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="fm-tbody"></tbody>
+              </table>
+            </div>
+            <div class="fm-status">
+              <span id="fm-status-text">Ready</span>
+              <span id="fm-transfer-text"></span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/assets/vendor/xterm.js"></script>
+  <script src="/assets/vendor/xterm-addon-fit.js"></script>
+  <script src="/assets/remote.js"></script>
+</body>
+</html>

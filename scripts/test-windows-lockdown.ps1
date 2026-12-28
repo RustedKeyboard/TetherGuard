@@ -125,6 +125,76 @@ Assert-True ($roleOk.Valid -and $roleOk.Violations.Count -eq 0) 'Test-KidAccount
 $roleBad = Test-KidAccountRoles -KidAccountNames @('Leo', 'ParentDad') -AdminAccountNames @('DESKTOP\Administrator', 'DESKTOP\ParentDad')
 Assert-True ((-not $roleBad.Valid) -and ($roleBad.Violations -contains 'ParentDad')) 'Test-KidAccountRoles flags any kid account found in Administrators (S-1-5-32-544)'
 
+# Verify Test-AdminMembersSatisfyLockdown supports Microsoft Account, AzureAD, AD, and -ExemptAdminAccounts
+$msaOnlyMembers = @(
+    [PSCustomObject]@{ ObjectClass = 'User'; PrincipalSource = 'Local'; Name = 'PC\Administrator'; SID = 'S-1-5-21-1-2-3-500'; Enabled = $false },
+    [PSCustomObject]@{ ObjectClass = 'User'; PrincipalSource = 'MicrosoftAccount'; Name = 'MicrosoftAccount\parent@example.com'; SID = 'S-1-5-21-1-2-3-1001'; Enabled = $null }
+)
+Assert-True (Test-AdminMembersSatisfyLockdown -Members $msaOnlyMembers) 'MicrosoftAccount admin satisfies lockdown when local Administrator (-500) is disabled'
+
+$azureAdMembers = @(
+    [PSCustomObject]@{ ObjectClass = 'User'; PrincipalSource = 'Local'; Name = 'PC\Administrator'; SID = 'S-1-5-21-1-2-3-500'; Enabled = $false },
+    [PSCustomObject]@{ ObjectClass = 'User'; PrincipalSource = 'AzureAD'; Name = 'AzureAD\parent@contoso.com'; SID = 'S-1-12-1-99-88'; Enabled = $null }
+)
+Assert-True (Test-AdminMembersSatisfyLockdown -Members $azureAdMembers) 'AzureAD/Entra ID admin satisfies lockdown when local Administrator (-500) is disabled'
+
+$disabledLocalOnly = @(
+    [PSCustomObject]@{ ObjectClass = 'User'; PrincipalSource = 'Local'; Name = 'PC\Administrator'; SID = 'S-1-5-21-1-2-3-500'; Enabled = $false }
+)
+Assert-True (-not (Test-AdminMembersSatisfyLockdown -Members $disabledLocalOnly)) 'Lockdown rejects when only a disabled local Administrator (-500) exists'
+
+$groupOnlyMembers = @(
+    [PSCustomObject]@{ ObjectClass = 'Group'; PrincipalSource = 'ActiveDirectory'; Name = 'CONTOSO\Domain Admins'; SID = 'S-1-5-21-1-2-3-512'; Enabled = $null }
+)
+Assert-True (-not (Test-AdminMembersSatisfyLockdown -Members $groupOnlyMembers)) 'Group entry alone does not satisfy user-level admin check'
+
+$exemptMatchMembers = @(
+    [PSCustomObject]@{ ObjectClass = 'User'; PrincipalSource = 'CustomProvider'; Name = 'PC\ParentBackup'; SID = 'S-1-5-21-1-2-3-1099'; Enabled = $true }
+)
+Assert-True (Test-AdminMembersSatisfyLockdown -Members $exemptMatchMembers -ExemptAdminAccounts @('ParentBackup')) '-ExemptAdminAccounts satisfies lockdown for manually exempted admin'
+
+# Verify K1: New-KidPolicyRegistryAcl protects key (SYSTEM/Admins Full, Kid ReadKey only)
+$kidAcl = New-KidPolicyRegistryAcl -KidSid 'S-1-5-21-1000-2000-3000-1055'
+Assert-True ($kidAcl.AreAccessRulesProtected -eq $true) 'K1: Kid policy registry ACL blocks inheritance'
+$aclRules = @($kidAcl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))
+$sysRule = $aclRules | Where-Object { $_.IdentityReference.Value -eq 'S-1-5-18' } | Select-Object -First 1
+$admRule = $aclRules | Where-Object { $_.IdentityReference.Value -eq 'S-1-5-32-544' } | Select-Object -First 1
+$kidRule = $aclRules | Where-Object { $_.IdentityReference.Value -eq 'S-1-5-21-1000-2000-3000-1055' } | Select-Object -First 1
+Assert-True ($null -ne $sysRule -and $sysRule.RegistryRights -eq [System.Security.AccessControl.RegistryRights]::FullControl) 'K1: SYSTEM has FullControl on kid policy registry ACL'
+Assert-True ($null -ne $admRule -and $admRule.RegistryRights -eq [System.Security.AccessControl.RegistryRights]::FullControl) 'K1: Administrators has FullControl on kid policy registry ACL'
+Assert-True ($null -ne $kidRule -and $kidRule.RegistryRights -eq [System.Security.AccessControl.RegistryRights]::ReadKey) 'K1: Kid SID is ReadKey-only on policy registry ACL'
+
+# Verify K2: IPv6 excluded range subtraction blocks public DNS/DoT/DoQ while exempting loopback/link-local/upstream
+function Test-Ipv6InRangeList {
+    param([string]$Ip, [string[]]$Ranges)
+    $val = ConvertTo-Ipv6BigInt -IpAddress $Ip
+    foreach ($r in $Ranges) {
+        if ($r.Contains('-')) {
+            $parts = $r.Split('-')
+            $s = ConvertTo-Ipv6BigInt -IpAddress $parts[0]
+            $e = ConvertTo-Ipv6BigInt -IpAddress $parts[1]
+            if ($val -ge $s -and $val -le $e) { return $true }
+        } else {
+            $s = ConvertTo-Ipv6BigInt -IpAddress $r
+            if ($val -eq $s) { return $true }
+        }
+    }
+    return $false
+}
+$v6RangesDefault = Get-ExcludedIpv6Ranges -ExcludeIpsOrCidrs @('2606:4700:4700::1113')
+Assert-True (-not (Test-Ipv6InRangeList -Ip '::1' -Ranges $v6RangesDefault)) 'K2: IPv6 loopback ::1 is excluded'
+Assert-True (-not (Test-Ipv6InRangeList -Ip 'fe80::1' -Ranges $v6RangesDefault)) 'K2: IPv6 link-local fe80::1 is excluded'
+Assert-True (-not (Test-Ipv6InRangeList -Ip '2606:4700:4700::1113' -Ranges $v6RangesDefault)) 'K2: Custom IPv6 upstream DNS is excluded'
+Assert-True (Test-Ipv6InRangeList -Ip '2001:4860:4860::8888' -Ranges $v6RangesDefault) 'K2: Google IPv6 DNS IS blocked'
+Assert-True (Test-Ipv6InRangeList -Ip '2606:4700:4700::1111' -Ranges $v6RangesDefault) 'K2: Unfiltered Cloudflare IPv6 DNS IS blocked'
+Assert-True (Test-Ipv6InRangeList -Ip 'fd00::1' -Ranges $v6RangesDefault) 'K2: IPv6 ULA fd00::1 blocked without -IncludeLanExclusions'
+$v6RangesLan = Get-ExcludedIpv6Ranges -ExcludeIpsOrCidrs @('2606:4700:4700::1113') -IncludeLanExclusions
+Assert-True (-not (Test-Ipv6InRangeList -Ip 'fd00::1' -Ranges $v6RangesLan)) 'K2: IPv6 ULA fd00::1 excluded with -IncludeLanExclusions'
+
+# Verify K8: bogus unresolvable non-local account fails Test-ResolvableNonLocalAccount
+Assert-True (-not (Test-ResolvableNonLocalAccount -AccountName 'NonExistentTypoAccount_99999')) 'K8: Bogus unresolvable -ExemptAdminAccounts entry is rejected'
+Assert-True (-not (Test-ResolvableNonLocalAccount -AccountName 'MicrosoftAccount\definitely-does-not-exist-99999@example.invalid')) 'K8: Unresolvable MicrosoftAccount fallback is rejected'
+
 # Verify idempotent first-run baseline backup preservation in isolated temp folder
 $tmpDir = Join-Path $env:TEMP ('tg-lockdown-test-' + [guid]::NewGuid().ToString('N'))
 try {
@@ -144,6 +214,11 @@ try {
 Write-Output '=== 3. Non-Destructive -WhatIf, -Revert & -Mode Verify Smoke Checks ==='
 $applyWhatIf = (& $lockdownScript -Mode Apply -ServerHost '192.168.1.10' -KidAccounts 'Leo','Maya' -WhatIf 2>&1) -join "`n"
 Assert-True ($applyWhatIf -match 'TetherGuard Windows hardening \(Apply\) completed\.') 'windows-lockdown.ps1 -Mode Apply -WhatIf completed cleanly'
+
+# Verify K4: -SkipServiceSetup still emits NTFS ACL hardening actions (capture child stdout since PS 5.1 -WhatIf writes to host)
+$skipSvcWhatIf = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $lockdownScript -Mode Apply -ServerHost '192.168.1.10' -SkipServiceSetup -WhatIf 2>&1) -join "`n"
+Assert-True ($skipSvcWhatIf -match 'lock NTFS ACL to SYSTEM and Administrators') 'K4: -Apply -SkipServiceSetup still hardens DataDir NTFS ACL'
+Assert-True ($skipSvcWhatIf -match 'set NTFS ACL \(Admins Full, Users Read/Execute\)') 'K4: -Apply -SkipServiceSetup still hardens BinDir NTFS ACL'
 
 $revertWhatIf = (& $lockdownScript -Mode Revert -WhatIf 2>&1) -join "`n"
 Assert-True ($revertWhatIf -match 'TetherGuard Windows hardening \(Revert\) completed\.') 'windows-lockdown.ps1 -Mode Revert -WhatIf completed cleanly'

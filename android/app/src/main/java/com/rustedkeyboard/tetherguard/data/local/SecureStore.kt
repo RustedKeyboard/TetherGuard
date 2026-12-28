@@ -44,6 +44,7 @@ data class StoredCredentials(
     @SerialName("confirm_before_lock") val confirmBeforeLock: Boolean = true,
     @SerialName("unified_push_distributor") val unifiedPushDistributor: String? = null,
     @SerialName("unified_push_endpoint") val unifiedPushEndpoint: String? = null,
+    @SerialName("unified_push_token") val unifiedPushToken: String? = null,
     @SerialName("persistent_ws_enabled") val persistentWebSocketEnabled: Boolean = false,
     @SerialName("widget_require_biometric_confirm") val widgetRequireBiometricConfirm: Boolean = true,
     @SerialName("widget_selected_profile_ids") val widgetSelectedProfileIds: List<String> = emptyList(),
@@ -72,6 +73,7 @@ data class StoredCredentials(
         append("confirmBeforeLock=$confirmBeforeLock, ")
         append("unifiedPushDistributor=$unifiedPushDistributor, ")
         append("unifiedPushEndpoint=${if (unifiedPushEndpoint != null) "[REDACTED]" else "null"}, ")
+        append("unifiedPushToken=${if (unifiedPushToken != null) "[REDACTED]" else "null"}, ")
         append("persistentWebSocketEnabled=$persistentWebSocketEnabled, ")
         append("widgetRequireBiometricConfirm=$widgetRequireBiometricConfirm, ")
         append("widgetSelectedProfileIds=$widgetSelectedProfileIds")
@@ -150,6 +152,54 @@ class InMemoryKeyValueBacking : KeyValueBacking {
 }
 
 class SecureStoreException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
+
+/**
+ * Tink AEAD wrapper encrypting cached JSON columns inside `GuardDatabase` with per-column
+ * domain-separated AADs so SQLite cache files contain zero plaintext parental-control data.
+ */
+class RoomPayloadCipher(private val cipher: AeadCipher) {
+    fun encrypt(domain: String, plaintext: String): String {
+        val aad = aadFor(domain)
+        val raw = plaintext.toByteArray(Charsets.UTF_8)
+        val ciphertext = try {
+            cipher.encrypt(raw, aad)
+        } catch (e: Exception) {
+            throw SecureStoreException("Failed to encrypt Room cache payload ($domain)", e)
+        } finally {
+            raw.fill(0)
+        }
+        return ENCRYPTED_PREFIX + Base64.getEncoder().encodeToString(ciphertext)
+    }
+
+    fun decrypt(domain: String, stored: String): String {
+        if (!stored.startsWith(ENCRYPTED_PREFIX)) {
+            throw SecureStoreException("Unencrypted or invalid Room cache payload ($domain)")
+        }
+        val encoded = stored.substring(ENCRYPTED_PREFIX.length)
+        val ciphertext = try {
+            Base64.getDecoder().decode(encoded)
+        } catch (e: IllegalArgumentException) {
+            throw SecureStoreException("Corrupt Base64 Room cache payload ($domain)", e)
+        }
+        val plaintext = try {
+            cipher.decrypt(ciphertext, aadFor(domain))
+        } catch (e: Exception) {
+            throw SecureStoreException("Failed to decrypt Room cache payload ($domain)", e)
+        }
+        return try {
+            plaintext.toString(Charsets.UTF_8)
+        } finally {
+            plaintext.fill(0)
+        }
+    }
+
+    companion object {
+        const val ENCRYPTED_PREFIX = "enc:v1:"
+
+        private fun aadFor(domain: String): ByteArray =
+            "tetherguard:room_cache:v1:$domain".toByteArray(Charsets.UTF_8)
+    }
+}
 
 /**
  * Android Keystore-backed encrypted credential store for TetherGuard.
@@ -277,11 +327,25 @@ class SecureStore(
     fun saveUnifiedPushState(
         distributor: String?,
         endpoint: String?,
+        token: String? = null,
+        preserveExistingToken: Boolean = true,
     ): StoredCredentials = updateCredentials { existing ->
-        existing.copy(
-            unifiedPushDistributor = distributor?.trim()?.ifEmpty { null },
-            unifiedPushEndpoint = endpoint?.trim()?.ifEmpty { null },
-        )
+        val cleanDist = distributor?.trim()?.ifEmpty { null }
+        if (cleanDist == null) {
+            existing.copy(
+                unifiedPushDistributor = null,
+                unifiedPushEndpoint = null,
+                unifiedPushToken = null,
+            )
+        } else {
+            val resolvedToken = token?.trim()?.ifEmpty { null }
+                ?: if (preserveExistingToken) existing.unifiedPushToken else null
+            existing.copy(
+                unifiedPushDistributor = cleanDist,
+                unifiedPushEndpoint = endpoint?.trim()?.ifEmpty { null },
+                unifiedPushToken = resolvedToken,
+            )
+        }
     }
 
     fun updatePersistentWebSocketEnabled(enabled: Boolean): StoredCredentials =
@@ -299,6 +363,8 @@ class SecureStore(
             val cleaned = profileIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
             existing.copy(widgetSelectedProfileIds = cleaned)
         }
+
+    fun createRoomPayloadCipher(): RoomPayloadCipher = RoomPayloadCipher(cipher)
 
     fun bearerToken(): String? = synchronized(lock) { _credentials.value.bearerToken }
 

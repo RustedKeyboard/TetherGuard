@@ -14,6 +14,7 @@ pub mod helper_supervisor;
 pub mod lockdown;
 pub mod persistence;
 pub mod platform;
+pub mod remote_session;
 pub mod storage;
 pub mod tunnel_client;
 pub mod updater;

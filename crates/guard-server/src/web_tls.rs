@@ -1,17 +1,17 @@
 use rcgen::{
-    date_time_ymd, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-    KeyUsagePurpose, SanType,
+    CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType,
 };
 use tether_core::{
     pem_to_private_key_der, set_private_dir_permissions, set_private_file_permissions, sha256_hex,
+    write_private_file_atomic,
 };
 #[allow(deprecated)]
 use rustls::crypto::ring::default_provider;
 use rustls::ServerConfig;
+use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::CertificateDer;
 use serde::Serialize;
 use std::fs;
-use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -208,7 +208,7 @@ impl ReloadableWebTls {
                 e
             )
         })?;
-        set_private_dir_permissions(data_dir);
+        set_private_dir_permissions(data_dir)?;
 
         let acme_cert_path = data_dir.join("acme_cert.pem");
         let acme_key_path = data_dir.join("acme_key.pem");
@@ -241,7 +241,7 @@ impl ReloadableWebTls {
                                 .map(|(_, na)| na > now_epoch_secs().saturating_add(60))
                                 .unwrap_or(true);
                             if not_expired && build_web_server_config_from_pem(&cert, &key).is_ok() {
-                                set_private_file_permissions(&acme_key_path);
+                                set_private_file_permissions(&acme_key_path)?;
                                 Some((cert, key))
                             } else {
                                 None
@@ -275,7 +275,7 @@ impl ReloadableWebTls {
                         let key = fs::read_to_string(&key_path).map_err(|e| {
                             format!("Failed to read '{}': {}", key_path.display(), e)
                         })?;
-                        set_private_file_permissions(&key_path);
+                        set_private_file_permissions(&key_path)?;
                         (
                             cert,
                             key,
@@ -287,10 +287,7 @@ impl ReloadableWebTls {
                         fs::write(&cert_path, cert.as_bytes()).map_err(|e| {
                             format!("Failed to write '{}': {}", cert_path.display(), e)
                         })?;
-                        fs::write(&key_path, key.as_bytes()).map_err(|e| {
-                            format!("Failed to write '{}': {}", key_path.display(), e)
-                        })?;
-                        set_private_file_permissions(&key_path);
+                        write_private_file_atomic(&key_path, key.as_bytes())?;
                         (
                             cert,
                             key,
@@ -345,18 +342,12 @@ impl ReloadableWebTls {
         let cert_path = self.data_dir.join(cert_filename);
         let key_path = self.data_dir.join(key_filename);
         let cert_tmp = cert_path.with_extension("pem.tmp");
-        let key_tmp = key_path.with_extension("pem.tmp");
 
         fs::write(&cert_tmp, cert_pem.as_bytes())
             .map_err(|e| format!("Failed writing '{}': {}", cert_tmp.display(), e))?;
-        fs::write(&key_tmp, key_pem.as_bytes())
-            .map_err(|e| format!("Failed writing '{}': {}", key_tmp.display(), e))?;
-        set_private_file_permissions(&key_tmp);
+        write_private_file_atomic(&key_path, key_pem.as_bytes())?;
         fs::rename(&cert_tmp, &cert_path)
             .map_err(|e| format!("Failed committing '{}': {}", cert_path.display(), e))?;
-        fs::rename(&key_tmp, &key_path)
-            .map_err(|e| format!("Failed committing '{}': {}", key_path.display(), e))?;
-        set_private_file_permissions(&key_path);
 
         let next_status = TlsStatusView {
             enabled: true,
@@ -379,9 +370,8 @@ impl ReloadableWebTls {
 }
 
 fn parse_cert_chain_pem(pem: &str) -> Result<Vec<CertificateDer<'static>>, String> {
-    let mut cursor = Cursor::new(pem.as_bytes());
     let mut certs = Vec::new();
-    for item in rustls_pemfile::certs(&mut cursor) {
+    for item in CertificateDer::pem_slice_iter(pem.as_bytes()) {
         let cert = item.map_err(|e| format!("Invalid PEM certificate: {}", e))?;
         certs.push(cert);
     }
@@ -416,8 +406,9 @@ pub fn generate_self_signed_web_cert(bind_ip: IpAddr) -> Result<(String, String)
     params
         .distinguished_name
         .push(DnType::CommonName, "TetherGuard Web Dashboard");
-    params.not_before = date_time_ymd(2025, 1, 1);
-    params.not_after = date_time_ymd(2036, 12, 31);
+    let now = time::OffsetDateTime::now_utc();
+    params.not_before = now - time::Duration::minutes(5);
+    params.not_after = now + time::Duration::days(365);
 
     let cert = params
         .self_signed(&key)
@@ -488,9 +479,11 @@ mod tests {
 
         let (cert_pem, key_pem) = generate_self_signed_web_cert(addr.ip()).unwrap();
         let (nb, na) = leaf_cert_validity_epochs_from_pem(&cert_pem).expect("parse validity");
-        // Generated cert uses 2025-01-01 to 2036-12-31
-        assert!(nb >= 1_735_689_600 && nb <= 1_735_776_000, "nb={}", nb);
-        assert!(na >= 2_114_294_400 && na <= 2_114_467_200, "na={}", na);
+        // Generated cert uses dynamic validity: ~now - 5m to ~now + 365d
+        let now = now_epoch_secs();
+        assert!(now.abs_diff(nb) < 3600, "nb={} now={}", nb, now);
+        let span_days = na.saturating_sub(nb) / 86_400;
+        assert!((364..=366).contains(&span_days), "span_days={} nb={} na={}", span_days, nb, na);
 
         // Save valid ACME cert on disk and confirm load_or_generate_with_acme loads it directly
         fs::create_dir_all(&dir).unwrap();

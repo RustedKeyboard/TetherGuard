@@ -281,7 +281,7 @@ fn copy_stripped_self_to(target: &Path) -> Result<(), AgentError> {
 #[cfg(windows)]
 pub fn cleanup_legacy_helper_task() {
     use std::os::windows::process::CommandExt;
-    let _ = Command::new("schtasks.exe")
+    let _ = Command::new(crate::platform::windows::windows_system32_exe("schtasks.exe"))
         .args(["/Delete", "/F", "/TN", WIN_LEGACY_HELPER_TASK])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
@@ -293,7 +293,7 @@ pub fn cleanup_legacy_helper_task() {}
 #[cfg(windows)]
 fn current_windows_user_id() -> Option<String> {
     use std::os::windows::process::CommandExt;
-    if let Ok(out) = Command::new("whoami.exe")
+    if let Ok(out) = Command::new(crate::platform::windows::windows_system32_exe("whoami.exe"))
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     {
@@ -317,7 +317,7 @@ fn install_windows_user_fallback(cfg: &AgentConfig) -> Result<AgentInstallOutcom
     let mut user_cfg = cfg.clone();
     user_cfg.data_dir = cfg.user_fallback_data_dir();
     std::fs::create_dir_all(&user_cfg.data_dir)?;
-    tether_core::set_private_dir_permissions(&user_cfg.data_dir);
+    tether_core::set_private_dir_permissions(&user_cfg.data_dir).map_err(AgentError::Platform)?;
 
     if let Ok(exe) = std::env::current_exe() {
         let _ = persist_stamped_trailer_to_data_dir(&exe, &user_cfg)?;
@@ -336,7 +336,7 @@ fn install_windows_user_fallback(cfg: &AgentConfig) -> Result<AgentInstallOutcom
     }
     std::fs::write(&xml_path, utf16_bytes)?;
 
-    let sch_ok = Command::new("schtasks.exe")
+    let sch_ok = Command::new(crate::platform::windows::windows_system32_exe("schtasks.exe"))
         .args([
             "/Create",
             "/F",
@@ -356,7 +356,7 @@ fn install_windows_user_fallback(cfg: &AgentConfig) -> Result<AgentInstallOutcom
         target_exe.display(),
         abs_path(&user_cfg.data_dir).display()
     );
-    let reg_ok = Command::new("reg.exe")
+    let reg_ok = Command::new(crate::platform::windows::windows_system32_exe("reg.exe"))
         .args([
             "add",
             WIN_HKCU_RUN_KEY,
@@ -398,7 +398,7 @@ fn install_windows_user_fallback(cfg: &AgentConfig) -> Result<AgentInstallOutcom
 #[cfg(windows)]
 fn is_windows_user_fallback_installed() -> bool {
     use std::os::windows::process::CommandExt;
-    let task_ok = Command::new("schtasks.exe")
+    let task_ok = Command::new(crate::platform::windows::windows_system32_exe("schtasks.exe"))
         .args(["/Query", "/TN", WIN_USER_AGENT_TASK])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -407,7 +407,7 @@ fn is_windows_user_fallback_installed() -> bool {
     if task_ok {
         return true;
     }
-    Command::new("reg.exe")
+    Command::new(crate::platform::windows::windows_system32_exe("reg.exe"))
         .args(["query", WIN_HKCU_RUN_KEY, "/v", WIN_HKCU_RUN_VALUE])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -418,11 +418,11 @@ fn is_windows_user_fallback_installed() -> bool {
 #[cfg(windows)]
 fn uninstall_windows_user_fallback(cfg: &AgentConfig) {
     use std::os::windows::process::CommandExt;
-    let _ = Command::new("schtasks.exe")
+    let _ = Command::new(crate::platform::windows::windows_system32_exe("schtasks.exe"))
         .args(["/Delete", "/F", "/TN", WIN_USER_AGENT_TASK])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
-    let _ = Command::new("reg.exe")
+    let _ = Command::new(crate::platform::windows::windows_system32_exe("reg.exe"))
         .args(["delete", WIN_HKCU_RUN_KEY, "/v", WIN_HKCU_RUN_VALUE, "/f"])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
@@ -478,7 +478,7 @@ pub fn install_agent_persistence(cfg: &AgentConfig) -> Result<AgentInstallOutcom
     {
         let is_root = crate::config::is_unix_root();
         std::fs::create_dir_all(&cfg.data_dir)?;
-        tether_core::set_private_dir_permissions(&cfg.data_dir);
+        tether_core::set_private_dir_permissions(&cfg.data_dir).map_err(AgentError::Platform)?;
         if let Ok(exe) = std::env::current_exe() {
             let _ = persist_stamped_trailer_to_data_dir(&exe, cfg)?;
         }
@@ -551,7 +551,7 @@ pub fn install_agent_persistence(cfg: &AgentConfig) -> Result<AgentInstallOutcom
     {
         let is_root = crate::config::is_unix_root();
         std::fs::create_dir_all(&cfg.data_dir)?;
-        tether_core::set_private_dir_permissions(&cfg.data_dir);
+        tether_core::set_private_dir_permissions(&cfg.data_dir).map_err(AgentError::Platform)?;
         if let Ok(exe) = std::env::current_exe() {
             let _ = persist_stamped_trailer_to_data_dir(&exe, cfg)?;
         }

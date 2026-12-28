@@ -72,7 +72,7 @@ jobs:
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-windows-lockdown.ps1
           node --check crates/guard-server/ui/app.js
-          node --check assets/theme.js
+          node --check crates/guard-server/ui/remote.js
 
       - name: Verify Linux lockdown script syntax
         if: runner.os == 'Linux'

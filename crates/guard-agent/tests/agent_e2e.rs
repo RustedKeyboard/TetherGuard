@@ -800,7 +800,8 @@ async fn helper_ipc_duplex_uia_alerts_offline_totp_antireplay_and_chores() {
         AgentToHelper::UnlockResult { granted: false, .. }
     ));
 
-    // 4. Chore completion grants +20m once and rejects duplicate beyond max_per_day=1.
+    // 4. Chore claim submits for parent approval by default (K5) without self-awarding local minutes,
+    //    and rejects duplicate claims beyond max_per_day=1.
     write_ipc_message(
         &mut client_w,
         &HelperToAgent::ChoreCompletedRequest {
@@ -812,12 +813,12 @@ async fn helper_ipc_duplex_uia_alerts_offline_totp_antireplay_and_chores() {
     let reply5: AgentToHelper = read_ipc_message(&mut client_reader)
         .await
         .unwrap()
-        .expect("chore granted");
+        .expect("chore submitted");
     assert!(matches!(
         reply5,
         AgentToHelper::ChoreResult {
-            granted: true,
-            reward_minutes: 20,
+            granted: false,
+            reward_minutes: 0,
             ..
         }
     ));
@@ -843,7 +844,7 @@ async fn helper_ipc_duplex_uia_alerts_offline_totp_antireplay_and_chores() {
     drop(client_reader);
     server_task.await.unwrap();
 
-    // Confirm Critical Alert, OfflineTotpUnlock, OfflineTotpFailed, and ChoreCompleted landed in SQLite outbox.
+    // Confirm Critical Alert, OfflineTotpUnlock, OfflineTotpFailed, and ChoreSubmitted landed in SQLite outbox.
     let guard = shared_engine.lock().await;
     let outbox = guard.store().peek_outbox(50).unwrap();
     assert!(outbox.iter().any(|e| e.event_kind == "Alert"
@@ -851,7 +852,8 @@ async fn helper_ipc_duplex_uia_alerts_offline_totp_antireplay_and_chores() {
         && e.payload_json["effective_severity"] == json!(Severity::Critical)));
     assert!(outbox.iter().any(|e| e.event_kind == "OfflineTotpUnlock"));
     assert!(outbox.iter().any(|e| e.event_kind == "OfflineTotpFailed"));
-    assert!(outbox.iter().any(|e| e.event_kind == "ChoreCompleted"));
+    assert!(outbox.iter().any(|e| e.event_kind == "ChoreSubmitted"));
+    assert!(!outbox.iter().any(|e| e.event_kind == "ChoreCompleted"));
 }
 
 #[test]
@@ -1700,6 +1702,293 @@ async fn machine_overrides_tailor_apps_and_dns_per_client() {
         ),
         guard_policy::DnsDecision::Allow { .. }
     ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn default_windows_filtered_homework_alert_names_app_and_remote_toast() {
+    let dir = std::env::temp_dir().join(format!(
+        "tetherguard_parts1234_test_{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = AgentConfig::default();
+    cfg.machine_id = "KIDS-PC-01".to_string();
+    cfg.data_dir = dir.clone();
+    cfg.dns_proxy.enabled = false;
+
+    let store = AgentStore::open(&cfg.sqlite_path(), test_master_key()).expect("store");
+    let platform = Arc::new(MockHostPlatform::new());
+    let mut policy = load_example_policy();
+    let kid_acct = make_account("S-1-5-21-1-2-3-1055", "kid1", false);
+    {
+        let prof = policy.profile_mut("kid_younger").unwrap();
+        prof.homework_mode.enabled_manual = true;
+        prof.homework_mode.allowed_apps.clear();
+        prof.app_rules.blocked.clear();
+        prof.bound_accounts.push(guard_policy::BoundAccount {
+            sid: kid_acct.sid.clone(),
+            username: kid_acct.username.clone(),
+            machine_id: kid_acct.machine_id.clone(),
+            bound_at: "2026-12-27T00:00:00Z".to_string(),
+            source: guard_policy::BindingSource::Manual,
+        });
+    }
+    policy.defaults.soft_landing.graceful_close_secs = 0;
+    policy.defaults.soft_landing.notify_on_parent_snapshot = true;
+
+    {
+        let mut st = platform.state.lock().unwrap();
+        st.local_accounts = vec![
+            kid_acct.clone(),
+            make_account("S-1-5-21-1-2-3-501", "Guest", false),
+            make_account("S-1-5-21-1-2-3-503", "DefaultAccount", false),
+            make_account("S-1-5-21-1-2-3-504", "WDAGUtilityAccount", false),
+            make_account("S-1-5-90-0-1", "DWM-1", false),
+        ];
+        st.active_sessions = vec![ActiveSession {
+            session_id: 2,
+            account: kid_acct.clone(),
+            is_console_active: true,
+            is_locked: false,
+        }];
+        st.processes = vec![RunningProcess {
+            pid: 8888,
+            session_id: 2,
+            owner_sid: Some(kid_acct.sid.clone()),
+            exe_path: r"C:\Games\RobloxPlayerBeta.exe".to_string(),
+            is_removable_drive: false,
+            ..Default::default()
+        }];
+    }
+
+    let dns_state = Arc::new(RwLock::new(
+        DnsRuntimeState::new(
+            policy.clone(),
+            None,
+            cfg.self_protection_scope(),
+            DnsSinkholeMode::ZeroIp,
+        )
+        .unwrap(),
+    ));
+    let mut engine = EnforcementEngine::new(cfg, store, platform, policy, None, dns_state)
+        .expect("engine");
+
+    // 1. Default Windows accounts are filtered from reported inventory.
+    let inv = engine.collect_account_inventory().expect("inventory");
+    assert_eq!(inv.len(), 1);
+    assert_eq!(inv[0].username, "kid1");
+
+    // 2. Homework Mode AppBlocked outbox event includes exact app_name and summary.
+    let dt = LocalDateTime::new(
+        LocalDate::new(2026, 12, 27).unwrap(),
+        LocalTime::new(16, 0).unwrap(),
+    );
+    let report = engine
+        .run_enforcement_tick(dt, 1_766_851_200, 5)
+        .expect("tick");
+    assert!(report.terminated_pids.contains(&8888));
+    let outbox = engine.store().peek_outbox(50).expect("outbox");
+    let app_blocked = outbox
+        .iter()
+        .find(|e| e.event_kind == "AppBlocked")
+        .expect("AppBlocked event");
+    assert_eq!(app_blocked.payload_json["app_name"], "RobloxPlayerBeta.exe");
+    let summary = app_blocked.payload_json["summary"].as_str().unwrap_or("");
+    assert!(
+        summary.contains("RobloxPlayerBeta.exe"),
+        "expected RobloxPlayerBeta.exe in AppBlocked summary, got: {}",
+        summary
+    );
+
+    // 3. Remote assistance transparency toast queues cleanly on bound kid session.
+    assert_eq!(engine.notify_remote_assistance_toast(true).unwrap(), 1);
+    assert_eq!(engine.notify_remote_assistance_toast(false).unwrap(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase2_totp_lockout_idle_antispoof_and_chore_auto_approve() {
+    let dir = std::env::temp_dir().join(format!("tetherguard_p2_sec_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let platform = Arc::new(MockHostPlatform::new());
+    let kid = make_account("S-1-5-21-999-1001", "kid1", false);
+    {
+        let mut st = platform.state.lock().unwrap();
+        st.local_accounts = vec![kid.clone()];
+        st.active_sessions = vec![ActiveSession {
+            session_id: 2,
+            account: kid.clone(),
+            is_locked: false,
+            is_console_active: true,
+        }];
+    }
+
+    let mut policy = load_example_policy();
+    policy.profiles[0].auto_match_usernames = vec!["kid1".to_string()];
+    policy.profiles[0].chores.push(guard_policy::ChoreDefinition {
+        id: "auto_chore".to_string(),
+        label: "Auto Approved Chore".to_string(),
+        reward_minutes: 10,
+        max_per_day: 1,
+        auto_approve: true,
+    });
+    let mut cfg = AgentConfig::default();
+    cfg.machine_id = "WIN-P2".to_string();
+    cfg.data_dir = dir.clone();
+    cfg.dns_proxy.enabled = false;
+    let store = AgentStore::open(&cfg.sqlite_path(), test_master_key()).expect("store");
+    let secret = OfflineTotpVerifier::generate_secret_base32().unwrap();
+    store
+        .save_offline_totp_secret(&secret, 1_766_851_200)
+        .unwrap();
+    let verifier =
+        OfflineTotpVerifier::from_base32_secret(&secret, OfflineTotpConfig::default()).unwrap();
+
+    let dns_state = Arc::new(RwLock::new(
+        DnsRuntimeState::new(
+            policy.clone(),
+            None,
+            cfg.self_protection_scope(),
+            DnsSinkholeMode::ZeroIp,
+        )
+        .unwrap(),
+    ));
+    let mut engine = EnforcementEngine::new(
+        cfg,
+        store,
+        platform,
+        policy,
+        None,
+        dns_state,
+    )
+    .expect("engine");
+
+    let peer = VerifiedIpcPeer {
+        pid: 4242,
+        session_id: 2,
+        user_sid: kid.sid.clone(),
+        group_sids: vec![],
+    };
+    let dt = LocalDateTime::new(
+        LocalDate::new(2026, 12, 27).unwrap(),
+        LocalTime::new(16, 0).unwrap(),
+    );
+    let t0 = 1_766_851_200u64;
+
+    // 1. I1: 5 consecutive failed TOTP attempts trigger 15-minute lockout and block even valid code.
+    let valid_code = verifier.generate_at(t0).unwrap();
+    for i in 0..5 {
+        let replies = engine
+            .handle_helper_message(
+                peer.clone(),
+                HelperToAgent::OfflineTotpUnlockRequest {
+                    code: "000000".to_string(),
+                    duration_minutes: 30,
+                },
+                dt,
+                t0 + i,
+            )
+            .unwrap();
+        assert!(matches!(
+            replies.as_slice(),
+            [AgentToHelper::UnlockResult { granted: false, .. }]
+        ));
+    }
+    let outbox_before = engine.store().peek_outbox(100).unwrap().len();
+    let locked_reply = engine
+        .handle_helper_message(
+            peer.clone(),
+            HelperToAgent::OfflineTotpUnlockRequest {
+                code: valid_code.clone(),
+                duration_minutes: 30,
+            },
+            dt,
+            t0 + 10,
+        )
+        .unwrap();
+    assert!(matches!(
+        locked_reply.as_slice(),
+        [AgentToHelper::UnlockResult { granted: false, message, .. }] if message.contains("Too many failed")
+    ));
+    // Must not enqueue extra outbox rows while locked out.
+    assert_eq!(engine.store().peek_outbox(100).unwrap().len(), outbox_before);
+
+    // After 15m (900s), a fresh valid code succeeds and clears lockout.
+    let fresh_code = verifier.generate_at(t0 + 905).unwrap();
+    let post_lockout = engine
+        .handle_helper_message(
+            peer.clone(),
+            HelperToAgent::OfflineTotpUnlockRequest {
+                code: fresh_code,
+                duration_minutes: 30,
+            },
+            dt,
+            t0 + 905,
+        )
+        .unwrap();
+    assert!(matches!(
+        post_lockout.as_slice(),
+        [AgentToHelper::UnlockResult { granted: true, .. }]
+    ));
+
+    // 2. K3: First report spoofing idle_secs=999999 must not freeze budget,
+    //    and stale report (>60s) falls back to is_console_active.
+    engine
+        .handle_helper_message(
+            peer.clone(),
+            HelperToAgent::ActivityReport {
+                active_window_title: "Roblox".to_string(),
+                active_process_name: "RobloxPlayerBeta.exe".to_string(),
+                idle_secs: 999_999,
+                audio_playing: false,
+            },
+            dt,
+            t0,
+        )
+        .unwrap();
+    engine.run_enforcement_tick(dt, t0 + 5, 10).unwrap();
+    let date_str = dt.date.to_string();
+    let (_, used_secs_1) = engine.store().load_budget_state(&kid.sid, &date_str).unwrap();
+    assert_eq!(used_secs_1, 10, "spoofed idle_secs=999999 must not freeze usage tracking");
+    // Tick at t0+120 (stale >60s) MUST still count time (falls back to console_active=true).
+    engine.run_enforcement_tick(dt, t0 + 120, 60).unwrap();
+    let (b2, used_secs_2) = engine.store().load_budget_state(&kid.sid, &date_str).unwrap();
+    assert_eq!(used_secs_2, 70);
+    assert_eq!(b2.used_minutes, 1);
+
+    // 3. K5: Default chore submits for approval; auto_approve=true chore grants immediately.
+    let auto_reply = engine
+        .handle_helper_message(
+            peer,
+            HelperToAgent::ChoreCompletedRequest {
+                chore_id: "auto_chore".to_string(),
+            },
+            dt,
+            t0 + 125,
+        )
+        .unwrap();
+    assert!(matches!(
+        auto_reply.as_slice(),
+        [AgentToHelper::ChoreResult {
+            granted: true,
+            reward_minutes: 10,
+            ..
+        }]
+    ));
+
+    // 4. I2: Windows System32 helper produces absolute path.
+    #[cfg(windows)]
+    {
+        let p = guard_agent::platform::windows::windows_system32_exe("netsh.exe");
+        assert!(p.is_absolute());
+        assert!(p
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains(r"\system32\netsh.exe"));
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

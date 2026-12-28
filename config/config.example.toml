@@ -41,7 +41,9 @@ signing_key_path = "./certs/ed25519_signing.key"
 sqlite_path = "./data/tetherguard.db"
 snapshots_dir = "./data/snapshots"
 # Environment variable holding the 32-byte hex/base64 master key for encrypting
-# sensitive tables and triggered snapshot files at rest
+# sensitive tables and triggered snapshot files at rest.
+# Recommended: set this environment variable in your service manager rather than
+# relying on the auto-generated <data_dir>/master.key stored beside backups.
 encryption_key_env = "TETHERGUARD_MASTER_KEY"
 
 [storage.retention]
@@ -122,6 +124,8 @@ send_approval_requests = true
 interactive_bot_token_env = "TETHERGUARD_DISCORD_BOT_TOKEN"
 # Ed25519 application public key (hex) used to verify interactive Approve/Deny callbacks
 interaction_public_key_env = "TETHERGUARD_DISCORD_PUBLIC_KEY"
+# Required allowlist of Discord user IDs permitted to trigger interactive actions (deny-all when empty)
+allowed_user_ids = []
 
 [adapters.home_assistant]
 enabled = false
@@ -156,6 +160,8 @@ provider = "ntfy"
 endpoint = "https://ntfy.example.lan/tetherguard-alerts"
 auth_token_env = "TETHERGUARD_PUSH_TOKEN"
 min_severity = "Medium"
+# Optional allowlist of self-hosted private/LAN push hostnames or IPs permitted for mobile /api/v1/auth/push-token
+allowed_push_hosts = []
 
 [adapters.router]
 # Optional router/firewall adapter to pause consoles/TVs on curfew or budget exhaustion:

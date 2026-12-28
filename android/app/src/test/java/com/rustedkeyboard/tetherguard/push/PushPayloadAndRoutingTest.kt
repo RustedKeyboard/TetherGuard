@@ -3,6 +3,8 @@ package com.rustedkeyboard.tetherguard.push
 import com.rustedkeyboard.tetherguard.data.api.dto.ServerEvent
 import com.rustedkeyboard.tetherguard.data.api.dto.Severity
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -126,5 +128,33 @@ class PushPayloadAndRoutingTest {
             )
             assertEquals("approvals", PushChannelRouter.deepLinkTargetTab(payload))
         }
+    }
+
+    @Test
+    fun unifiedPushValidatesTokenDistributorAndHttpsEndpoints() {
+        val tok1 = UnifiedPushManager.generateInstanceToken()
+        val tok2 = UnifiedPushManager.generateInstanceToken()
+        assertEquals(32, tok1.length)
+        assertTrue(tok1.all { it in '0'..'9' || it in 'a'..'f' })
+        assertNotEquals(tok1, tok2)
+
+        // Reject when distributor or expected token is missing/unconfigured.
+        assertFalse(UnifiedPushManager.validateBroadcast(null, tok1, tok1, "io.heckel.ntfy"))
+        assertFalse(UnifiedPushManager.validateBroadcast("io.heckel.ntfy", null, tok1, "io.heckel.ntfy"))
+        assertFalse(UnifiedPushManager.validateBroadcast("io.heckel.ntfy", tok1, null, "io.heckel.ntfy"))
+        // Reject mismatched token.
+        assertFalse(UnifiedPushManager.validateBroadcast("io.heckel.ntfy", tok1, tok2, "io.heckel.ntfy"))
+        // Reject mismatched API 34+ sender package.
+        assertFalse(UnifiedPushManager.validateBroadcast("io.heckel.ntfy", tok1, tok1, "com.evil.spoof"))
+        // Accept matching distributor + token (and null sentFromPackage on API < 34).
+        assertTrue(UnifiedPushManager.validateBroadcast("io.heckel.ntfy", tok1, tok1, "io.heckel.ntfy"))
+        assertTrue(UnifiedPushManager.validateBroadcast("io.heckel.ntfy", tok1, tok1, null))
+
+        // HTTPS-only endpoint validation (no cleartext, no credentials, no non-HTTP schemes).
+        assertTrue(UnifiedPushManager.isValidHttpsEndpoint("https://ntfy.example.com/topic_abc"))
+        assertFalse(UnifiedPushManager.isValidHttpsEndpoint("http://ntfy.example.com/topic_abc"))
+        assertFalse(UnifiedPushManager.isValidHttpsEndpoint("file:///etc/passwd"))
+        assertFalse(UnifiedPushManager.isValidHttpsEndpoint("https://user:pass@ntfy.example.com/topic"))
+        assertFalse(UnifiedPushManager.isValidHttpsEndpoint(""))
     }
 }

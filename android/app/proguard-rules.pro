@@ -51,6 +51,7 @@
 -keep class com.rustedkeyboard.tetherguard.MainActivity { *; }
 -keep class com.rustedkeyboard.tetherguard.push.UnifiedPushReceiver { *; }
 -keep class com.rustedkeyboard.tetherguard.push.NotificationActionReceiver { *; }
+-keep class com.rustedkeyboard.tetherguard.push.NotificationActionConfirmActivity { *; }
 -keep class com.rustedkeyboard.tetherguard.push.PersistentWebSocketService { *; }
 -keep class com.rustedkeyboard.tetherguard.widget.TetherGuardWidgetReceiver { *; }
 -keep class com.rustedkeyboard.tetherguard.widget.TetherGuardWidget { *; }

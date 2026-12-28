@@ -260,7 +260,7 @@ fun SettingsScreen(
                     OutlinedButton(
                         onClick = {
                             val dist = credentials.unifiedPushDistributor
-                            UnifiedPushManager.unregister(context, dist)
+                            UnifiedPushManager.unregister(context, dist, credentials.unifiedPushToken)
                             viewModel.saveSelectedUnifiedPushDistributor(null)
                         },
                         modifier = Modifier.fillMaxWidth(),
@@ -275,8 +275,8 @@ fun SettingsScreen(
                         distributors.forEach { pkg ->
                             OutlinedButton(
                                 onClick = {
-                                    viewModel.saveSelectedUnifiedPushDistributor(pkg)
-                                    UnifiedPushManager.register(context, pkg)
+                                    val token = viewModel.startUnifiedPushRegistration(pkg)
+                                    UnifiedPushManager.register(context, pkg, token)
                                 },
                             ) {
                                 Text("Use ${pkg.substringAfterLast('.')}")

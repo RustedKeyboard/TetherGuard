@@ -3,6 +3,7 @@ package com.rustedkeyboard.tetherguard.push
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import com.rustedkeyboard.tetherguard.TetherGuardApp
 import com.rustedkeyboard.tetherguard.data.api.dto.RegisterPushTokenRequest
 import kotlinx.coroutines.CoroutineScope
@@ -16,14 +17,31 @@ import kotlinx.coroutines.launch
 class UnifiedPushReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val app = context.applicationContext as? TetherGuardApp ?: return
+        val creds = app.secureStore.credentials.value
+        val receivedToken = intent.getStringExtra(UnifiedPushManager.EXTRA_TOKEN)
+        val senderPkg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            sentFromPackage
+        } else {
+            null
+        }
+        if (
+            !UnifiedPushManager.validateBroadcast(
+                configuredDistributor = creds.unifiedPushDistributor,
+                expectedToken = creds.unifiedPushToken,
+                receivedToken = receivedToken,
+                sentFromPackage = senderPkg,
+            )
+        ) {
+            return
+        }
+
         when (intent.action) {
             ACTION_NEW_ENDPOINT -> {
                 val endpoint = intent.getStringExtra(EXTRA_ENDPOINT)?.trim().orEmpty()
-                if (endpoint.isEmpty()) return
+                if (!UnifiedPushManager.isValidHttpsEndpoint(endpoint)) return
                 val pending = goAsync()
-                val currentDistributor = app.secureStore.credentials.value.unifiedPushDistributor
                 app.secureStore.saveUnifiedPushState(
-                    distributor = currentDistributor,
+                    distributor = creds.unifiedPushDistributor,
                     endpoint = endpoint,
                 )
                 receiverScope.launch {
@@ -46,7 +64,12 @@ class UnifiedPushReceiver : BroadcastReceiver() {
 
             ACTION_UNREGISTERED -> {
                 val pending = goAsync()
-                app.secureStore.saveUnifiedPushState(distributor = null, endpoint = null)
+                app.secureStore.saveUnifiedPushState(
+                    distributor = null,
+                    endpoint = null,
+                    token = null,
+                    preserveExistingToken = false,
+                )
                 receiverScope.launch {
                     try {
                         if (app.secureStore.isPaired()) {
@@ -61,7 +84,12 @@ class UnifiedPushReceiver : BroadcastReceiver() {
             }
 
             ACTION_REGISTRATION_FAILED -> {
-                app.secureStore.saveUnifiedPushState(distributor = null, endpoint = null)
+                app.secureStore.saveUnifiedPushState(
+                    distributor = null,
+                    endpoint = null,
+                    token = null,
+                    preserveExistingToken = false,
+                )
             }
 
             ACTION_MESSAGE -> {

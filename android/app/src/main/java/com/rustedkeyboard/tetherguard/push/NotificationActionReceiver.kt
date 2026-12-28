@@ -12,17 +12,13 @@ import androidx.work.WorkManager
 import java.util.concurrent.TimeUnit
 
 /**
- * Receives shade quick-action button taps (**Approve**, **Deny**, **Lock PC**) and enqueues a
- * persistent, network-constrained [NotificationActionWorker] with exponential backoff retry.
+ * Receives non-privileged shade quick-action broadcasts (**Deny**) directly.
+ * Privileged actions (**Approve**, **Lock PC**) must pass through [NotificationActionConfirmActivity]
+ * for biometric/device-credential verification before calling [enqueueAction].
  */
 class NotificationActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val actionType = when (intent.action) {
-            ACTION_APPROVE -> ShadeQuickAction.APPROVE
-            ACTION_DENY -> ShadeQuickAction.DENY
-            ACTION_LOCK_PC -> ShadeQuickAction.LOCK_PC
-            else -> return
-        }
+        if (intent.action != ACTION_DENY) return
 
         val notificationId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, 0)
         val channelId = intent.getStringExtra(EXTRA_CHANNEL_ID)
@@ -33,40 +29,17 @@ class NotificationActionReceiver : BroadcastReceiver() {
         val profileId = intent.getStringExtra(EXTRA_PROFILE_ID).orEmpty()
         val title = intent.getStringExtra(EXTRA_TITLE) ?: "TetherGuard"
 
-        PushNotificationDispatcher.updateNotificationStatus(
+        enqueueAction(
             context = context,
+            actionType = ShadeQuickAction.DENY,
             notificationId = notificationId,
             channelId = channelId,
+            eventId = eventId,
+            eventKind = eventKind,
+            machineId = machineId,
+            profileId = profileId,
             title = title,
-            statusText = when (actionType) {
-                ShadeQuickAction.APPROVE -> "Approving..."
-                ShadeQuickAction.DENY -> "Denying..."
-                ShadeQuickAction.LOCK_PC -> "Locking PC..."
-            },
         )
-
-        val input = Data.Builder()
-            .putString(NotificationActionWorker.KEY_ACTION, actionType.name)
-            .putInt(NotificationActionWorker.KEY_NOTIFICATION_ID, notificationId)
-            .putString(NotificationActionWorker.KEY_CHANNEL_ID, channelId)
-            .putLong(NotificationActionWorker.KEY_EVENT_ID, eventId)
-            .putString(NotificationActionWorker.KEY_EVENT_KIND, eventKind)
-            .putString(NotificationActionWorker.KEY_MACHINE_ID, machineId)
-            .putString(NotificationActionWorker.KEY_PROFILE_ID, profileId)
-            .putString(NotificationActionWorker.KEY_TITLE, title)
-            .build()
-
-        val request = OneTimeWorkRequestBuilder<NotificationActionWorker>()
-            .setInputData(input)
-            .setConstraints(
-                Constraints.Builder()
-                    .setRequiredNetworkType(NetworkType.CONNECTED)
-                    .build()
-            )
-            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS)
-            .build()
-
-        WorkManager.getInstance(context.applicationContext).enqueue(request)
     }
 
     companion object {
@@ -81,5 +54,52 @@ class NotificationActionReceiver : BroadcastReceiver() {
         const val EXTRA_MACHINE_ID = "extra_machine_id"
         const val EXTRA_PROFILE_ID = "extra_profile_id"
         const val EXTRA_TITLE = "extra_title"
+
+        fun enqueueAction(
+            context: Context,
+            actionType: ShadeQuickAction,
+            notificationId: Int,
+            channelId: String,
+            eventId: Long,
+            eventKind: String,
+            machineId: String,
+            profileId: String,
+            title: String,
+        ) {
+            PushNotificationDispatcher.updateNotificationStatus(
+                context = context,
+                notificationId = notificationId,
+                channelId = channelId,
+                title = title,
+                statusText = when (actionType) {
+                    ShadeQuickAction.APPROVE -> "Approving..."
+                    ShadeQuickAction.DENY -> "Denying..."
+                    ShadeQuickAction.LOCK_PC -> "Locking PC..."
+                },
+            )
+
+            val input = Data.Builder()
+                .putString(NotificationActionWorker.KEY_ACTION, actionType.name)
+                .putInt(NotificationActionWorker.KEY_NOTIFICATION_ID, notificationId)
+                .putString(NotificationActionWorker.KEY_CHANNEL_ID, channelId)
+                .putLong(NotificationActionWorker.KEY_EVENT_ID, eventId)
+                .putString(NotificationActionWorker.KEY_EVENT_KIND, eventKind)
+                .putString(NotificationActionWorker.KEY_MACHINE_ID, machineId)
+                .putString(NotificationActionWorker.KEY_PROFILE_ID, profileId)
+                .putString(NotificationActionWorker.KEY_TITLE, title)
+                .build()
+
+            val request = OneTimeWorkRequestBuilder<NotificationActionWorker>()
+                .setInputData(input)
+                .setConstraints(
+                    Constraints.Builder()
+                        .setRequiredNetworkType(NetworkType.CONNECTED)
+                        .build()
+                )
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS)
+                .build()
+
+            WorkManager.getInstance(context.applicationContext).enqueue(request)
+        }
     }
 }

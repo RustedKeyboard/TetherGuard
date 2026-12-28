@@ -80,6 +80,8 @@ object PushNotificationDispatcher {
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(priority)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(buildRedactedPublicNotification(context, channelId))
             .setContentIntent(contentPendingIntent)
             .setAutoCancel(true)
 
@@ -94,22 +96,44 @@ object PushNotificationDispatcher {
                 ShadeQuickAction.DENY -> NotificationActionReceiver.ACTION_DENY
                 ShadeQuickAction.LOCK_PC -> NotificationActionReceiver.ACTION_LOCK_PC
             }
-            val actionIntent = Intent(context, NotificationActionReceiver::class.java).apply {
-                this.action = intentAction
-                putExtra(NotificationActionReceiver.EXTRA_NOTIFICATION_ID, notificationId)
-                putExtra(NotificationActionReceiver.EXTRA_CHANNEL_ID, channelId)
-                putExtra(NotificationActionReceiver.EXTRA_EVENT_ID, payload.eventId)
-                putExtra(NotificationActionReceiver.EXTRA_EVENT_KIND, payload.eventKind)
-                putExtra(NotificationActionReceiver.EXTRA_MACHINE_ID, payload.machineId)
-                putExtra(NotificationActionReceiver.EXTRA_PROFILE_ID, payload.profileId.orEmpty())
-                putExtra(NotificationActionReceiver.EXTRA_TITLE, title)
+            val actionPendingIntent = if (
+                action == ShadeQuickAction.APPROVE || action == ShadeQuickAction.LOCK_PC
+            ) {
+                val confirmIntent = Intent(context, NotificationActionConfirmActivity::class.java).apply {
+                    this.action = intentAction
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    putExtra(NotificationActionReceiver.EXTRA_NOTIFICATION_ID, notificationId)
+                    putExtra(NotificationActionReceiver.EXTRA_CHANNEL_ID, channelId)
+                    putExtra(NotificationActionReceiver.EXTRA_EVENT_ID, payload.eventId)
+                    putExtra(NotificationActionReceiver.EXTRA_EVENT_KIND, payload.eventKind)
+                    putExtra(NotificationActionReceiver.EXTRA_MACHINE_ID, payload.machineId)
+                    putExtra(NotificationActionReceiver.EXTRA_PROFILE_ID, payload.profileId.orEmpty())
+                    putExtra(NotificationActionReceiver.EXTRA_TITLE, title)
+                }
+                PendingIntent.getActivity(
+                    context,
+                    notificationId + idx + 1,
+                    confirmIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+            } else {
+                val actionIntent = Intent(context, NotificationActionReceiver::class.java).apply {
+                    this.action = intentAction
+                    putExtra(NotificationActionReceiver.EXTRA_NOTIFICATION_ID, notificationId)
+                    putExtra(NotificationActionReceiver.EXTRA_CHANNEL_ID, channelId)
+                    putExtra(NotificationActionReceiver.EXTRA_EVENT_ID, payload.eventId)
+                    putExtra(NotificationActionReceiver.EXTRA_EVENT_KIND, payload.eventKind)
+                    putExtra(NotificationActionReceiver.EXTRA_MACHINE_ID, payload.machineId)
+                    putExtra(NotificationActionReceiver.EXTRA_PROFILE_ID, payload.profileId.orEmpty())
+                    putExtra(NotificationActionReceiver.EXTRA_TITLE, title)
+                }
+                PendingIntent.getBroadcast(
+                    context,
+                    notificationId + idx + 1,
+                    actionIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
             }
-            val actionPendingIntent = PendingIntent.getBroadcast(
-                context,
-                notificationId + idx + 1,
-                actionIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
             builder.addAction(0, label, actionPendingIntent)
         }
 
@@ -130,6 +154,8 @@ object PushNotificationDispatcher {
             .setSmallIcon(com.rustedkeyboard.tetherguard.R.drawable.ic_notification)
             .setContentTitle(title)
             .setContentText(statusText)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(buildRedactedPublicNotification(context, channelId))
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)
             .build()
@@ -137,6 +163,14 @@ object PushNotificationDispatcher {
             NotificationManagerCompat.from(context).notify(notificationId, updated)
         }
     }
+
+    private fun buildRedactedPublicNotification(context: Context, channelId: String) =
+        NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(com.rustedkeyboard.tetherguard.R.drawable.ic_notification)
+            .setContentTitle("TetherGuard")
+            .setContentText("New parental control notification")
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .build()
 
     private fun buildTitle(payload: PushNotificationPayload): String {
         val kindText = when (payload.eventKind) {

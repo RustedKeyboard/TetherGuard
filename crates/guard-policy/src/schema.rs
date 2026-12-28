@@ -19,6 +19,33 @@ pub struct PolicyDocument {
     pub service_bundles: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub profiles: Vec<KidProfile>,
+    #[serde(default)]
+    pub account_overrides: Vec<AccountOverride>,
+}
+
+/// Parent-configured manual disposition for a discovered OS account.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountOverrideMode {
+    ExemptAdmin,
+    Ignored,
+}
+
+/// Policy-replicated manual override so `guard-server` and `guard-agent` (online & offline)
+/// treat manually exempted admin or ignored accounts identically.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountOverride {
+    #[serde(alias = "os_user_id")]
+    pub sid: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub machine_id: String,
+    pub mode: AccountOverrideMode,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub updated_by: String,
 }
 
 /// Action taken when a standard (non-admin) Windows account does not match any bound or auto-match profile.
@@ -533,6 +560,8 @@ pub struct ChoreDefinition {
     pub label: String,
     pub reward_minutes: u32,
     pub max_per_day: u32,
+    #[serde(default)]
+    pub auto_approve: bool,
 }
 
 impl PolicyDocument {
@@ -863,6 +892,44 @@ impl PolicyDocument {
                         });
                     }
                 }
+            }
+        }
+
+        // Validate manual account overrides (non-empty SID, no duplicate (machine_id, sid), no overlap with bound_accounts).
+        let mut seen_override_keys = HashSet::new();
+        for (o_idx, ov) in self.account_overrides.iter().enumerate() {
+            let norm = normalize_sid(&ov.sid);
+            if norm.is_empty() {
+                return Err(PolicyError::Validation {
+                    field: format!("account_overrides[{}].sid", o_idx),
+                    reason: "OS user ID must not be empty".to_string(),
+                });
+            }
+            let dedup_machine = if norm.starts_with("S-1-") {
+                String::new()
+            } else {
+                ov.machine_id.trim().to_ascii_lowercase()
+            };
+            let dedup_key = (dedup_machine, norm.clone());
+            if !seen_override_keys.insert(dedup_key.clone()) {
+                return Err(PolicyError::Validation {
+                    field: format!("account_overrides[{}].sid", o_idx),
+                    reason: format!(
+                        "duplicate account override for '{}' on machine '{}'",
+                        norm,
+                        ov.machine_id.trim()
+                    ),
+                });
+            }
+            if seen_bound_sids.contains(&dedup_key) {
+                return Err(PolicyError::Validation {
+                    field: format!("account_overrides[{}].sid", o_idx),
+                    reason: format!(
+                        "account '{}' on machine '{}' cannot be both bound to a profile and manually overridden",
+                        norm,
+                        ov.machine_id.trim()
+                    ),
+                });
             }
         }
 

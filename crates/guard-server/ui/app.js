@@ -47,6 +47,7 @@
     selectedProfileId: null,
     rulesToml: "",
     accounts: [],
+    showIgnoredAccounts: false,
     machinesData: null,
     updatesData: null,
     serverPersistence: null,
@@ -228,13 +229,17 @@
   // Auth Gate & Live WebSocket Transport
   // -------------------------------------------------------------------------
 
-  function showAuthGate(setupRequired) {
+  function showAuthGate(setupRequired, setupTokenRequired) {
     closeWebSocket(true);
     $("app-shell").classList.add("hidden");
     $("auth-gate").classList.remove("hidden");
     $("setup-mfa-result").classList.add("hidden");
     $("setup-form").classList.toggle("hidden", !setupRequired);
     $("login-form").classList.toggle("hidden", setupRequired);
+    const tokWrap = $("setup-token-wrap");
+    if (tokWrap) {
+      tokWrap.classList.toggle("hidden", !(setupRequired && setupTokenRequired));
+    }
   }
 
   async function enterDashboard() {
@@ -900,6 +905,20 @@
         (p.exe_path ? "Executable: " + p.exe_path : null) ||
         JSON.stringify(p);
       card.appendChild(el("div", null, summary));
+
+      const appPath = p.exe_path || p.file_path || "";
+      const appName =
+        p.app_name ||
+        (appPath
+          ? String(appPath).split(/[\\/]/).filter(Boolean).pop() || ""
+          : "");
+      if (appName) {
+        const appDetail =
+          appPath && appPath !== appName
+            ? "App: " + appName + " · " + appPath
+            : "App: " + appName;
+        card.appendChild(el("div", { className: "muted mono-inline" }, appDetail));
+      }
 
       if (p.gloss) {
         card.appendChild(
@@ -2009,14 +2028,76 @@
     renderAgentsList();
   }
 
+  async function setAccountDisposition(acct, disposition) {
+    try {
+      await apiFetch("/api/v1/accounts/disposition", {
+        method: "POST",
+        body: JSON.stringify({
+          machine_id: acct.machine_id,
+          os_user_id: acct.os_user_id,
+          disposition,
+          username: acct.username,
+        }),
+      });
+      const labelMap = {
+        exempt_admin: "marked as Exempt Admin",
+        ignored: "ignored",
+        unassigned: "restored",
+      };
+      showToast(acct.username + " " + (labelMap[disposition] || disposition) + " & pushed policy");
+      await Promise.all([loadAccounts(), loadOverview(), loadPolicyAndRules(), loadAudit()]);
+    } catch (err) {
+      reportErr(err);
+    }
+  }
+
+  function renderAccountStatusBadge(acct) {
+    if (acct.status === "exempt_admin") {
+      return el(
+        "span",
+        { className: "badge ok" },
+        acct.exempt_source === "manual" ? "Exempt Admin (Manual)" : "Exempt Admin (OS)"
+      );
+    }
+    if (acct.status === "ignored") {
+      return el("span", { className: "badge" }, "Ignored");
+    }
+    if (acct.status === "bound") {
+      return el("span", { className: "badge info" }, "Bound -> " + acct.bound_profile_id);
+    }
+    return el("span", { className: "badge warn" }, "Unassigned");
+  }
+
   function buildBindControlCell(acct) {
     const td = el("td");
-    if (acct.is_admin || acct.status === "exempt_admin") {
-      td.appendChild(el("span", { className: "badge ok" }, "Protected (Never Bound)"));
+    if (acct.status === "exempt_admin" && acct.exempt_source !== "manual") {
+      td.appendChild(el("span", { className: "badge ok" }, "Protected (OS Admin)"));
       return td;
     }
 
     const wrap = el("div", { className: "inline-cluster" });
+    if (acct.status === "exempt_admin" && acct.exempt_source === "manual") {
+      const btnClear = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, "Clear Override");
+      btnClear.onclick = () => setAccountDisposition(acct, "unassigned");
+      const btnIgnore = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, "Ignore");
+      btnIgnore.onclick = () => setAccountDisposition(acct, "ignored");
+      wrap.appendChild(btnClear);
+      wrap.appendChild(btnIgnore);
+      td.appendChild(wrap);
+      return td;
+    }
+
+    if (acct.status === "ignored") {
+      const btnRestore = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, "Restore");
+      btnRestore.onclick = () => setAccountDisposition(acct, "unassigned");
+      const btnExempt = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, "Set Exempt Admin");
+      btnExempt.onclick = () => setAccountDisposition(acct, "exempt_admin");
+      wrap.appendChild(btnRestore);
+      wrap.appendChild(btnExempt);
+      td.appendChild(wrap);
+      return td;
+    }
+
     if (acct.bound_profile_id) {
       const btnUnbind = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, "Unbind");
       btnUnbind.onclick = async () => {
@@ -2063,6 +2144,13 @@
         wrap.appendChild(btnBind);
       }
     }
+
+    const btnExempt = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, "Set Exempt Admin");
+    btnExempt.onclick = () => setAccountDisposition(acct, "exempt_admin");
+    const btnIgnore = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, "Ignore");
+    btnIgnore.onclick = () => setAccountDisposition(acct, "ignored");
+    wrap.appendChild(btnExempt);
+    wrap.appendChild(btnIgnore);
     td.appendChild(wrap);
     return td;
   }
@@ -2071,19 +2159,32 @@
     const tbody = $("accounts-binding-tbody");
     tbody.textContent = "";
 
-    // Sort unassigned first, then bound, then exempt_admin.
-    const rank = { unassigned: 0, bound: 1, exempt_admin: 2 };
-    const sorted = state.accounts.slice().sort((a, b) => (rank[a.status] || 9) - (rank[b.status] || 9));
+    const ignoredCount = state.accounts.filter((a) => a.status === "ignored").length;
+    const ignoredLabel = $("ignored-accounts-label");
+    if (ignoredLabel) {
+      ignoredLabel.textContent = "Show ignored (" + ignoredCount + ")";
+    }
 
-    if (sorted.length === 0) {
+    // Sort unassigned first, then bound, then exempt_admin, then ignored.
+    const rank = { unassigned: 0, bound: 1, exempt_admin: 2, ignored: 3 };
+    const visible = state.accounts
+      .filter((a) => state.showIgnoredAccounts || a.status !== "ignored")
+      .slice()
+      .sort((a, b) => (rank[a.status] ?? 9) - (rank[b.status] ?? 9));
+
+    if (visible.length === 0) {
       const tr = el("tr");
-      const td = el("td", { colspan: "5", className: "muted" }, "No accounts reported by agents yet.");
+      const msg =
+        state.accounts.length > 0 && ignoredCount > 0 && !state.showIgnoredAccounts
+          ? "All reported accounts are ignored. Check \"Show ignored\" to view them."
+          : "No accounts reported by agents yet.";
+      const td = el("td", { colspan: "5", className: "muted" }, msg);
       tr.appendChild(td);
       tbody.appendChild(tr);
       return;
     }
 
-    sorted.forEach((a) => {
+    visible.forEach((a) => {
       const tr = el("tr");
       const tdPc = el("td");
       const pcCluster = el("div", { className: "inline-cluster" });
@@ -2097,13 +2198,7 @@
       tr.appendChild(el("td", { className: "mono-inline" }, a.os_user_id));
 
       const tdStatus = el("td");
-      if (a.status === "exempt_admin") {
-        tdStatus.appendChild(el("span", { className: "badge ok" }, "Exempt Admin"));
-      } else if (a.status === "bound") {
-        tdStatus.appendChild(el("span", { className: "badge info" }, "Bound -> " + a.bound_profile_id));
-      } else {
-        tdStatus.appendChild(el("span", { className: "badge warn" }, "Unassigned"));
-      }
+      tdStatus.appendChild(renderAccountStatusBadge(a));
       tr.appendChild(tdStatus);
       tr.appendChild(buildBindControlCell(a));
       tbody.appendChild(tr);
@@ -2566,6 +2661,19 @@
       }
       right.appendChild(el("span", { className: "muted" }, "Seen: " + formatEpoch(live ? live.last_seen_epoch : k.last_seen_epoch)));
       if (state.parent && state.parent.role === "admin") {
+        if (!isFleet && live && live.online) {
+          const rcLink = el(
+            "a",
+            {
+              className: "btn btn-primary btn-sm",
+              href: "/remote.html?machine=" + encodeURIComponent(machineId),
+              target: "_blank",
+              rel: "noopener",
+            },
+            "Remote Control"
+          );
+          right.appendChild(rcLink);
+        }
         if (!k.revoked) {
           const revBtn = el("button", { type: "button", className: "btn btn-warn btn-sm" }, "Revoke Key");
           revBtn.onclick = async () => {
@@ -2788,9 +2896,7 @@
             tr.appendChild(el("td", null, acct.username));
             tr.appendChild(el("td", { className: "mono-inline" }, acct.os_user_id));
             const tdS = el("td");
-            if (acct.status === "exempt_admin") tdS.appendChild(el("span", { className: "badge ok" }, "Exempt Admin"));
-            else if (acct.status === "bound") tdS.appendChild(el("span", { className: "badge info" }, "Bound -> " + acct.bound_profile_id));
-            else tdS.appendChild(el("span", { className: "badge warn" }, "Unassigned"));
+            tdS.appendChild(renderAccountStatusBadge(acct));
             tr.appendChild(tdS);
             tr.appendChild(buildBindControlCell(acct));
             tb.appendChild(tr);
@@ -3099,14 +3205,19 @@
       ev.preventDefault();
       $("setup-error").classList.add("hidden");
       try {
+        const setupPayload = {
+          id: $("setup-id").value.trim(),
+          display_name: $("setup-name").value.trim(),
+          password: $("setup-password").value,
+          enable_mfa: $("setup-mfa").checked,
+        };
+        const setupTokInput = $("setup-token");
+        if (setupTokInput && setupTokInput.value.trim()) {
+          setupPayload.setup_token = setupTokInput.value.trim();
+        }
         const res = await apiFetch("/api/v1/auth/setup", {
           method: "POST",
-          body: JSON.stringify({
-            id: $("setup-id").value.trim(),
-            display_name: $("setup-name").value.trim(),
-            password: $("setup-password").value,
-            enable_mfa: $("setup-mfa").checked,
-          }),
+          body: JSON.stringify(setupPayload),
         });
         if (res.qr_svg) {
           $("setup-form").classList.add("hidden");
@@ -4559,6 +4670,14 @@
     $("btn-cfg-restart-only").addEventListener("click", () => {
       restartServerOnly();
     });
+
+    const showIgnoredToggle = $("toggle-show-ignored-accounts");
+    if (showIgnoredToggle) {
+      showIgnoredToggle.addEventListener("change", () => {
+        state.showIgnoredAccounts = Boolean(showIgnoredToggle.checked);
+        renderAccountsBindingTable();
+      });
+    }
   }
 
   async function boot() {
@@ -4566,7 +4685,7 @@
     try {
       const health = await apiFetch("/api/v1/health");
       if (health.setup_required) {
-        showAuthGate(true);
+        showAuthGate(true, Boolean(health.setup_token_required));
         return;
       }
       try {

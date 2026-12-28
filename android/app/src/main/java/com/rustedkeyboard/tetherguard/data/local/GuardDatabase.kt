@@ -147,7 +147,7 @@ interface PoliciesCacheDao {
         AlertsCacheEntity::class,
         PoliciesCacheEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 abstract class GuardDatabase : RoomDatabase() {
@@ -192,13 +192,20 @@ interface OverviewCacheStore {
 
 class RoomOverviewCacheStore(
     private val dao: OverviewCacheDao,
+    private val payloadCipher: RoomPayloadCipher,
 ) : OverviewCacheStore {
     override suspend fun load(): CachedOverviewSnapshot? {
         val entity = dao.load() ?: return null
         return runCatching {
-            val overview = GuardJson.decodeFromString<OverviewResponse>(entity.overviewJson)
-            val tamperIds = GuardJson.decodeFromString<Set<String>>(entity.tamperMachineIdsJson)
-            val installExpiries = GuardJson.decodeFromString<Map<String, Long>>(entity.installModeExpiriesJson)
+            val overview = GuardJson.decodeFromString<OverviewResponse>(
+                payloadCipher.decrypt(DOMAIN_OVERVIEW, entity.overviewJson),
+            )
+            val tamperIds = GuardJson.decodeFromString<Set<String>>(
+                payloadCipher.decrypt(DOMAIN_TAMPER, entity.tamperMachineIdsJson),
+            )
+            val installExpiries = GuardJson.decodeFromString<Map<String, Long>>(
+                payloadCipher.decrypt(DOMAIN_INSTALL, entity.installModeExpiriesJson),
+            )
             CachedOverviewSnapshot(
                 overview = overview,
                 tamperMachineIds = tamperIds,
@@ -211,9 +218,9 @@ class RoomOverviewCacheStore(
     override suspend fun save(snapshot: CachedOverviewSnapshot) {
         val entity = OverviewCacheEntity(
             id = OverviewCacheEntity.SINGLETON_ID,
-            overviewJson = GuardJson.encodeToString(snapshot.overview),
-            tamperMachineIdsJson = GuardJson.encodeToString(snapshot.tamperMachineIds),
-            installModeExpiriesJson = GuardJson.encodeToString(snapshot.installModeExpiriesEpoch),
+            overviewJson = payloadCipher.encrypt(DOMAIN_OVERVIEW, GuardJson.encodeToString(snapshot.overview)),
+            tamperMachineIdsJson = payloadCipher.encrypt(DOMAIN_TAMPER, GuardJson.encodeToString(snapshot.tamperMachineIds)),
+            installModeExpiriesJson = payloadCipher.encrypt(DOMAIN_INSTALL, GuardJson.encodeToString(snapshot.installModeExpiriesEpoch)),
             updatedAtMs = snapshot.updatedAtMs,
         )
         dao.upsert(entity)
@@ -221,6 +228,12 @@ class RoomOverviewCacheStore(
 
     override suspend fun clear() {
         dao.clear()
+    }
+
+    private companion object {
+        const val DOMAIN_OVERVIEW = "overview:overview"
+        const val DOMAIN_TAMPER = "overview:tamper"
+        const val DOMAIN_INSTALL = "overview:install"
     }
 }
 
@@ -260,14 +273,23 @@ interface ApprovalsCacheStore {
 
 class RoomApprovalsCacheStore(
     private val dao: ApprovalsCacheDao,
+    private val payloadCipher: RoomPayloadCipher,
 ) : ApprovalsCacheStore {
     override suspend fun load(): CachedApprovalsSnapshot? {
         val entity = dao.load() ?: return null
         return runCatching {
-            val approvals = GuardJson.decodeFromString<List<ApprovalItem>>(entity.approvalsJson)
-            val accounts = GuardJson.decodeFromString<List<UnassignedAccount>>(entity.unassignedAccountsJson)
-            val profiles = GuardJson.decodeFromString<List<KidProfile>>(entity.profilesJson)
-            val machineOs = GuardJson.decodeFromString<Map<String, OsFamily>>(entity.machineOsMapJson)
+            val approvals = GuardJson.decodeFromString<List<ApprovalItem>>(
+                payloadCipher.decrypt(DOMAIN_APPROVALS, entity.approvalsJson),
+            )
+            val accounts = GuardJson.decodeFromString<List<UnassignedAccount>>(
+                payloadCipher.decrypt(DOMAIN_UNASSIGNED, entity.unassignedAccountsJson),
+            )
+            val profiles = GuardJson.decodeFromString<List<KidProfile>>(
+                payloadCipher.decrypt(DOMAIN_PROFILES, entity.profilesJson),
+            )
+            val machineOs = GuardJson.decodeFromString<Map<String, OsFamily>>(
+                payloadCipher.decrypt(DOMAIN_MACHINE_OS, entity.machineOsMapJson),
+            )
             CachedApprovalsSnapshot(
                 approvals = approvals,
                 unassignedAccounts = accounts,
@@ -281,10 +303,10 @@ class RoomApprovalsCacheStore(
     override suspend fun save(snapshot: CachedApprovalsSnapshot) {
         val entity = ApprovalsCacheEntity(
             id = ApprovalsCacheEntity.SINGLETON_ID,
-            approvalsJson = GuardJson.encodeToString(snapshot.approvals),
-            unassignedAccountsJson = GuardJson.encodeToString(snapshot.unassignedAccounts),
-            profilesJson = GuardJson.encodeToString(snapshot.profiles),
-            machineOsMapJson = GuardJson.encodeToString(snapshot.machineOsMap),
+            approvalsJson = payloadCipher.encrypt(DOMAIN_APPROVALS, GuardJson.encodeToString(snapshot.approvals)),
+            unassignedAccountsJson = payloadCipher.encrypt(DOMAIN_UNASSIGNED, GuardJson.encodeToString(snapshot.unassignedAccounts)),
+            profilesJson = payloadCipher.encrypt(DOMAIN_PROFILES, GuardJson.encodeToString(snapshot.profiles)),
+            machineOsMapJson = payloadCipher.encrypt(DOMAIN_MACHINE_OS, GuardJson.encodeToString(snapshot.machineOsMap)),
             updatedAtMs = snapshot.updatedAtMs,
         )
         dao.upsert(entity)
@@ -292,6 +314,13 @@ class RoomApprovalsCacheStore(
 
     override suspend fun clear() {
         dao.clear()
+    }
+
+    private companion object {
+        const val DOMAIN_APPROVALS = "approvals:approvals"
+        const val DOMAIN_UNASSIGNED = "approvals:unassigned"
+        const val DOMAIN_PROFILES = "approvals:profiles"
+        const val DOMAIN_MACHINE_OS = "approvals:machine_os"
     }
 }
 
@@ -330,13 +359,20 @@ interface AlertsCacheStore {
 
 class RoomAlertsCacheStore(
     private val dao: AlertsCacheDao,
+    private val payloadCipher: RoomPayloadCipher,
 ) : AlertsCacheStore {
     override suspend fun load(): CachedAlertsSnapshot? {
         val entity = dao.load() ?: return null
         return runCatching {
-            val alerts = GuardJson.decodeFromString<List<AlertEvent>>(entity.alertsJson)
-            val snapshots = GuardJson.decodeFromString<List<SnapshotRecordDto>>(entity.snapshotsJson)
-            val profiles = GuardJson.decodeFromString<List<KidProfile>>(entity.profilesJson)
+            val alerts = GuardJson.decodeFromString<List<AlertEvent>>(
+                payloadCipher.decrypt(DOMAIN_ALERTS, entity.alertsJson),
+            )
+            val snapshots = GuardJson.decodeFromString<List<SnapshotRecordDto>>(
+                payloadCipher.decrypt(DOMAIN_SNAPSHOTS, entity.snapshotsJson),
+            )
+            val profiles = GuardJson.decodeFromString<List<KidProfile>>(
+                payloadCipher.decrypt(DOMAIN_PROFILES, entity.profilesJson),
+            )
             CachedAlertsSnapshot(
                 alerts = alerts,
                 snapshots = snapshots,
@@ -349,9 +385,9 @@ class RoomAlertsCacheStore(
     override suspend fun save(snapshot: CachedAlertsSnapshot) {
         val entity = AlertsCacheEntity(
             id = AlertsCacheEntity.SINGLETON_ID,
-            alertsJson = GuardJson.encodeToString(snapshot.alerts),
-            snapshotsJson = GuardJson.encodeToString(snapshot.snapshots),
-            profilesJson = GuardJson.encodeToString(snapshot.profiles),
+            alertsJson = payloadCipher.encrypt(DOMAIN_ALERTS, GuardJson.encodeToString(snapshot.alerts)),
+            snapshotsJson = payloadCipher.encrypt(DOMAIN_SNAPSHOTS, GuardJson.encodeToString(snapshot.snapshots)),
+            profilesJson = payloadCipher.encrypt(DOMAIN_PROFILES, GuardJson.encodeToString(snapshot.profiles)),
             updatedAtMs = snapshot.updatedAtMs,
         )
         dao.upsert(entity)
@@ -359,6 +395,12 @@ class RoomAlertsCacheStore(
 
     override suspend fun clear() {
         dao.clear()
+    }
+
+    private companion object {
+        const val DOMAIN_ALERTS = "alerts:alerts"
+        const val DOMAIN_SNAPSHOTS = "alerts:snapshots"
+        const val DOMAIN_PROFILES = "alerts:profiles"
     }
 }
 
@@ -398,14 +440,23 @@ interface PoliciesCacheStore {
 
 class RoomPoliciesCacheStore(
     private val dao: PoliciesCacheDao,
+    private val payloadCipher: RoomPayloadCipher,
 ) : PoliciesCacheStore {
     override suspend fun load(): CachedPoliciesSnapshot? {
         val entity = dao.load() ?: return null
         return runCatching {
-            val policy = entity.policyJson?.let { GuardJson.decodeFromString<PolicyResponse>(it) }
-            val audit = entity.auditJson?.let { GuardJson.decodeFromString<AuditResponse>(it) }
-            val machines = entity.machinesJson?.let { GuardJson.decodeFromString<MachinesResponse>(it) }
-            val updates = entity.updatesJson?.let { GuardJson.decodeFromString<UpdatesResponse>(it) }
+            val policy = entity.policyJson?.let {
+                GuardJson.decodeFromString<PolicyResponse>(payloadCipher.decrypt(DOMAIN_POLICY, it))
+            }
+            val audit = entity.auditJson?.let {
+                GuardJson.decodeFromString<AuditResponse>(payloadCipher.decrypt(DOMAIN_AUDIT, it))
+            }
+            val machines = entity.machinesJson?.let {
+                GuardJson.decodeFromString<MachinesResponse>(payloadCipher.decrypt(DOMAIN_MACHINES, it))
+            }
+            val updates = entity.updatesJson?.let {
+                GuardJson.decodeFromString<UpdatesResponse>(payloadCipher.decrypt(DOMAIN_UPDATES, it))
+            }
             CachedPoliciesSnapshot(
                 policyResponse = policy,
                 auditResponse = audit,
@@ -419,10 +470,18 @@ class RoomPoliciesCacheStore(
     override suspend fun save(snapshot: CachedPoliciesSnapshot) {
         val entity = PoliciesCacheEntity(
             id = PoliciesCacheEntity.SINGLETON_ID,
-            policyJson = snapshot.policyResponse?.let { GuardJson.encodeToString(it) },
-            auditJson = snapshot.auditResponse?.let { GuardJson.encodeToString(it) },
-            machinesJson = snapshot.machinesResponse?.let { GuardJson.encodeToString(it) },
-            updatesJson = snapshot.updatesResponse?.let { GuardJson.encodeToString(it) },
+            policyJson = snapshot.policyResponse?.let {
+                payloadCipher.encrypt(DOMAIN_POLICY, GuardJson.encodeToString(it))
+            },
+            auditJson = snapshot.auditResponse?.let {
+                payloadCipher.encrypt(DOMAIN_AUDIT, GuardJson.encodeToString(it))
+            },
+            machinesJson = snapshot.machinesResponse?.let {
+                payloadCipher.encrypt(DOMAIN_MACHINES, GuardJson.encodeToString(it))
+            },
+            updatesJson = snapshot.updatesResponse?.let {
+                payloadCipher.encrypt(DOMAIN_UPDATES, GuardJson.encodeToString(it))
+            },
             updatedAtMs = snapshot.updatedAtMs,
         )
         dao.upsert(entity)
@@ -430,6 +489,13 @@ class RoomPoliciesCacheStore(
 
     override suspend fun clear() {
         dao.clear()
+    }
+
+    private companion object {
+        const val DOMAIN_POLICY = "policies:policy"
+        const val DOMAIN_AUDIT = "policies:audit"
+        const val DOMAIN_MACHINES = "policies:machines"
+        const val DOMAIN_UPDATES = "policies:updates"
     }
 }
 

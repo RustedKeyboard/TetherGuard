@@ -1,6 +1,6 @@
 use crate::crypto::sha256_hex;
 use crate::pki::parse_group_id_from_sni;
-use crate::protocol::{read_frame, write_frame, WireFrame};
+use crate::protocol::{read_frame, read_frame_with_timeout, write_frame, WireFrame};
 use rustls::server::Acceptor;
 use rustls::{ClientConfig, ServerConfig};
 use rustls_pki_types::ServerName;
@@ -37,6 +37,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FramedTunnel<S> {
 
     pub async fn recv_frame(&mut self) -> Result<Option<WireFrame>, String> {
         read_frame(&mut self.reader).await
+    }
+
+    pub async fn recv_frame_with_timeout(
+        &mut self,
+        idle_timeout: Duration,
+    ) -> Result<Option<WireFrame>, String> {
+        read_frame_with_timeout(&mut self.reader, idle_timeout).await
     }
 
     /// Split into independent buffered reader and writer halves for concurrent full-duplex tasks.

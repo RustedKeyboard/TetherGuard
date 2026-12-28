@@ -33,6 +33,9 @@
         <label>Password (min 8 chars)
           <input id="setup-password" type="password" required minlength="8" autocomplete="new-password" />
         </label>
+        <label id="setup-token-wrap" class="hidden">One-Time Setup Token
+          <input id="setup-token" type="text" placeholder="See server console or setup.token" autocomplete="off" />
+        </label>
         <label class="checkbox-row">
           <input id="setup-mfa" type="checkbox" />
           <span>Enable TOTP MFA for this parent account</span>
@@ -636,7 +639,13 @@
         <div class="card stack">
           <div class="row-between">
             <h3>Unassigned Accounts — 1-Click OS Account Binding</h3>
-            <span class="muted">OS Administrators (e.g. S-1-5-32-544 or UID 0) are permanently exempt and cannot be bound</span>
+            <div class="inline-cluster">
+              <label class="inline-cluster" style="gap:0.35rem;font-size:0.85rem;cursor:pointer;">
+                <input id="toggle-show-ignored-accounts" type="checkbox" />
+                <span id="ignored-accounts-label">Show ignored (0)</span>
+              </label>
+              <span class="muted">OS Administrators (e.g. S-1-5-32-544 or UID 0) are permanently exempt</span>
+            </div>
           </div>
           <div id="accounts-binding-panel" class="table-wrap">
             <table>

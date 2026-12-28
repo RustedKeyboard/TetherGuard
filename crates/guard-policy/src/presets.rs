@@ -243,12 +243,14 @@ pub fn build_profile_from_preset(
                         label: "Clean Bedroom".to_string(),
                         reward_minutes: 15,
                         max_per_day: 1,
+                        auto_approve: false,
                     },
                     ChoreDefinition {
                         id: "reading_20m".to_string(),
                         label: "Read for 20 Minutes".to_string(),
                         reward_minutes: 20,
                         max_per_day: 1,
+                        auto_approve: false,
                     },
                 ],
             })
@@ -357,18 +359,21 @@ pub fn build_profile_from_preset(
                         label: "Clean Room".to_string(),
                         reward_minutes: 20,
                         max_per_day: 1,
+                        auto_approve: false,
                     },
                     ChoreDefinition {
                         id: "homework_done".to_string(),
                         label: "Finish Homework Early".to_string(),
                         reward_minutes: 20,
                         max_per_day: 1,
+                        auto_approve: false,
                     },
                     ChoreDefinition {
                         id: "dishes".to_string(),
                         label: "Unload Dishwasher".to_string(),
                         reward_minutes: 15,
                         max_per_day: 1,
+                        auto_approve: false,
                     },
                 ],
             })
@@ -474,12 +479,14 @@ pub fn build_profile_from_preset(
                         label: "Keep Room Tidy".to_string(),
                         reward_minutes: 20,
                         max_per_day: 1,
+                        auto_approve: false,
                     },
                     ChoreDefinition {
                         id: "dishes".to_string(),
                         label: "Kitchen Cleanup".to_string(),
                         reward_minutes: 20,
                         max_per_day: 1,
+                        auto_approve: false,
                     },
                 ],
             })
@@ -569,6 +576,7 @@ pub fn build_profile_from_preset(
                     label: "Weekly Check-In".to_string(),
                     reward_minutes: 30,
                     max_per_day: 1,
+                    auto_approve: false,
                 }],
             })
         }

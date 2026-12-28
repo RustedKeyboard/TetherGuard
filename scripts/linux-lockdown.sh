@@ -63,6 +63,27 @@ if [ "$DRY_RUN" -eq 0 ] && [ "$VERIFY" -eq 0 ] && [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
+is_valid_ext_id() {
+    local val="$1"
+    [[ "$val" =~ ^[A-Za-z0-9._@-]+$ ]] && [[ "$val" != -* ]] && [ "${#val}" -le 128 ]
+}
+
+is_valid_ip() {
+    local val="$1"
+    [[ "$val" =~ ^[0-9A-Fa-f:.]+$ ]] && [[ "$val" != -* ]] && [ "${#val}" -le 45 ]
+}
+
+is_upstream_ip() {
+    local needle="${1,,}"
+    IFS=',' read -r -a up_arr <<< "$UPSTREAM_DNS_IPS"
+    for up in "${up_arr[@]}"; do
+        up="${up#"${up%%[![:space:]]*}"}"
+        up="${up%"${up##*[![:space:]]}"}"
+        [ "${up,,}" = "$needle" ] && return 0
+    done
+    return 1
+}
+
 build_chromium_policy_json() {
     local is_edge="$1"
     local dl_restriction=1
@@ -84,6 +105,10 @@ build_chromium_policy_json() {
             ext="${ext#"${ext%%[![:space:]]*}"}"
             ext="${ext%"${ext##*[![:space:]]}"}"
             [ -z "$ext" ] && continue
+            if ! is_valid_ext_id "$ext"; then
+                echo "Warning: skipping invalid extension ID '${ext}'" >&2
+                continue
+            fi
             if [ $first -eq 0 ]; then
                 allowlist_json="${allowlist_json}, "
             fi
@@ -120,6 +145,10 @@ build_firefox_policy_json() {
             ext="${ext#"${ext%%[![:space:]]*}"}"
             ext="${ext%"${ext##*[![:space:]]}"}"
             [ -z "$ext" ] && continue
+            if ! is_valid_ext_id "$ext"; then
+                echo "Warning: skipping invalid extension ID '${ext}'" >&2
+                continue
+            fi
             ext_entries="${ext_entries},
             \"${ext}\": { \"installation_mode\": \"allowed\" }"
         done
@@ -155,11 +184,40 @@ apply_nftables() {
         ip="${ip#"${ip%%[![:space:]]*}"}"
         ip="${ip%"${ip##*[![:space:]]}"}"
         [ -z "$ip" ] && continue
+        if ! is_valid_ip "$ip"; then
+            echo "Warning: skipping invalid upstream DNS IP '${ip}'" >&2
+            continue
+        fi
         if [[ "$ip" == *:* ]]; then
-            upstream_rules="${upstream_rules}        ip6 daddr ${ip} accept
+            upstream_rules="${upstream_rules}        ip6 daddr ${ip} udp dport { 53, 853 } accept
+        ip6 daddr ${ip} tcp dport { 53, 443, 853 } accept
 "
         else
-            upstream_rules="${upstream_rules}        ip daddr ${ip} accept
+            upstream_rules="${upstream_rules}        ip daddr ${ip} udp dport { 53, 853 } accept
+        ip daddr ${ip} tcp dport { 53, 443, 853 } accept
+"
+        fi
+    done
+
+    local bypass_rules=""
+    local known_doh_ips=(
+        "8.8.8.8" "8.8.4.4" "1.1.1.1" "1.0.0.1"
+        "9.9.9.9" "149.112.112.112" "208.67.222.222" "208.67.220.220"
+        "2001:4860:4860::8888" "2001:4860:4860::8844"
+        "2606:4700:4700::1111" "2606:4700:4700::1001"
+        "2620:fe::fe" "2620:fe::9"
+    )
+    for bip in "${known_doh_ips[@]}"; do
+        if is_upstream_ip "$bip"; then
+            continue
+        fi
+        if [[ "$bip" == *:* ]]; then
+            bypass_rules="${bypass_rules}        ip6 daddr ${bip} tcp dport { 53, 443, 853 } drop
+        ip6 daddr ${bip} udp dport { 53, 443, 853 } drop
+"
+        else
+            bypass_rules="${bypass_rules}        ip daddr ${bip} tcp dport { 53, 443, 853 } drop
+        ip daddr ${bip} udp dport { 53, 443, 853 } drop
 "
         fi
     done
@@ -171,6 +229,8 @@ table inet tetherguard {
 
         oifname "lo" accept
 ${upstream_rules}
+        # Block known third-party public DoH/DoT bypass resolvers
+${bypass_rules}
         # Block direct external DNS / DoT / DoQ (UDP/TCP 53 and 853)
         udp dport 53 drop
         tcp dport 53 drop
@@ -179,6 +239,10 @@ ${upstream_rules}
     }
 }
 EOF
+    chmod 600 /etc/nftables.conf.tetherguard
+    if [ -f /etc/nftables.conf ] && ! grep -qF '/etc/nftables.conf.tetherguard' /etc/nftables.conf; then
+        echo 'include "/etc/nftables.conf.tetherguard"' >> /etc/nftables.conf
+    fi
     nft delete table inet tetherguard 2>/dev/null || true
     nft -f /etc/nftables.conf.tetherguard || echo "Warning: failed to apply nftables rules. Make sure nftables is installed."
 }
@@ -190,6 +254,9 @@ revert_nftables() {
         return
     fi
     nft delete table inet tetherguard 2>/dev/null || true
+    if [ -f /etc/nftables.conf ]; then
+        sed -i '\|/etc/nftables.conf.tetherguard|d' /etc/nftables.conf || true
+    fi
     rm -f /etc/nftables.conf.tetherguard
 }
 
@@ -207,6 +274,11 @@ apply_browser_policies() {
     cp /etc/opt/chrome/policies/managed/tetherguard.json /etc/chromium/policies/managed/tetherguard.json
     build_chromium_policy_json 1 > /etc/opt/edge/policies/managed/tetherguard.json
     build_firefox_policy_json > /etc/firefox/policies/policies.json
+    chmod 644 \
+        /etc/opt/chrome/policies/managed/tetherguard.json \
+        /etc/chromium/policies/managed/tetherguard.json \
+        /etc/opt/edge/policies/managed/tetherguard.json \
+        /etc/firefox/policies/policies.json
 }
 
 revert_browser_policies() {

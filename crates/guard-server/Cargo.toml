@@ -29,7 +29,6 @@ ring = { workspace = true }
 rusqlite = { workspace = true }
 rust-embed = { workspace = true }
 rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
 rustls-pki-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -51,3 +50,4 @@ flate2 = { workspace = true }
 
 [dev-dependencies]
 guard-agent = { path = "../guard-agent" }
+tokio-tungstenite = "0.30"
