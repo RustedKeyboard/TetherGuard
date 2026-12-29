@@ -79,6 +79,17 @@ pub struct PolicyDefaults {
     pub soft_landing: SoftLandingConfig,
     #[serde(default)]
     pub tamper_detection: TamperDetectionConfig,
+    /// Automatically allow path-anchored core Windows/Linux/macOS essential OS processes
+    /// (desktop shell, input/IME, session hosts, DriverStore, SystemApps, WebView2, Defender)
+    /// during Homework Mode, curfew, and budget checks. Explicit `blocked` rules and
+    /// `unapproved_browsers_blocked` still take precedence.
+    #[serde(default = "default_true")]
+    pub allow_os_essential_processes: bool,
+    /// Household-wide always-allowed application path globs or basenames applied across all
+    /// kid profiles (including during Homework Mode and budget exhaustion). Explicit `blocked`
+    /// rules and `unapproved_browsers_blocked` still take precedence.
+    #[serde(default)]
+    pub global_allowed_apps: Vec<String>,
 }
 
 fn default_heartbeat_gap_alert_secs() -> u64 {

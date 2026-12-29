@@ -3909,7 +3909,7 @@ async fn chunked_signed_agent_update_over_1mib_swaps_and_arms_restart() {
         .post(format!("{}/api/v1/updates/publish", base))
         .bearer_auth(&bearer)
         .json(&json!({
-            "version": "1.2.0",
+            "version": "99.0.0",
             "target": host_target,
             "release_notes": "Chunked >1MiB update",
             "binary_base64": BASE64.encode(&payload)
@@ -3920,7 +3920,7 @@ async fn chunked_signed_agent_update_over_1mib_swaps_and_arms_restart() {
     assert_eq!(pub_resp.status(), StatusCode::OK);
 
     let push_resp: Value = client
-        .post(format!("{}/api/v1/updates/1.2.0/push", base))
+        .post(format!("{}/api/v1/updates/99.0.0/push", base))
         .bearer_auth(&bearer)
         .json(&json!({
             "machine_id": "CHUNK-PC",
@@ -7911,6 +7911,225 @@ async fn phase4_fleet_enrollment_defaults_alerts_and_idle_timeout() {
         "expected fleet_enrollment_denied alert in {:?}",
         alerts
     );
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&srv_dir);
+}
+
+#[tokio::test]
+async fn alerts_export_batch_ack_approve_exe_and_auto_update_toggle_e2e() {
+    let srv_dir = temp_test_dir("alerts-updates-e2e");
+    let mut cfg = test_server_config(&srv_dir);
+    cfg.server.tls.enabled = false;
+
+    let server = start_server(cfg, srv_dir.clone())
+        .await
+        .expect("start server");
+    let base = format!("http://{}", server.http_addr);
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Setup parent admin account.
+    let setup_resp: Value = http
+        .post(format!("{}/api/v1/auth/setup", base))
+        .json(&json!({
+            "id": "parent_admin",
+            "display_name": "Derrick",
+            "password": "TestPassword123!",
+            "enable_mfa": false
+        }))
+        .send()
+        .await
+        .expect("setup")
+        .json()
+        .await
+        .expect("setup json");
+    let bearer = setup_resp["token"].as_str().expect("token").to_string();
+
+    // 2. Verify /remote.html allows SAMEORIGIN framing while / retains DENY.
+    let remote_resp = http
+        .get(format!("{}/remote.html", base))
+        .send()
+        .await
+        .expect("remote.html");
+    assert_eq!(remote_resp.status(), StatusCode::OK);
+    assert_eq!(
+        remote_resp
+            .headers()
+            .get("x-frame-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("SAMEORIGIN")
+    );
+    let remote_csp = remote_resp
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(remote_csp.contains("frame-ancestors 'self'"));
+
+    // 3. Seed duplicate AppBlocked alerts + a formula-prefixed summary for export sanitization test.
+    let now = 1_766_900_000u64;
+    let id1 = server
+        .state
+        .store
+        .insert_alert_event(
+            "OLI-PC",
+            Some("kid_younger"),
+            "AppBlocked",
+            Severity::Low,
+            None,
+            None,
+            now,
+            &json!({
+                "app_name": "Malwarebytes.exe",
+                "exe_path": r"C:\Program Files\Malwarebytes\Anti-Malware\Malwarebytes.exe",
+                "reason": "Blocked while Homework Mode is active",
+                "matched_rule": "homework_mode"
+            }),
+        )
+        .expect("insert alert 1");
+    let id2 = server
+        .state
+        .store
+        .insert_alert_event(
+            "OLI-PC",
+            Some("kid_younger"),
+            "AppBlocked",
+            Severity::Low,
+            None,
+            None,
+            now + 5,
+            &json!({
+                "app_name": "Malwarebytes.exe",
+                "exe_path": r"C:\Program Files\Malwarebytes\Anti-Malware\Malwarebytes.exe",
+                "reason": "Blocked while Homework Mode is active",
+                "matched_rule": "homework_mode"
+            }),
+        )
+        .expect("insert alert 2");
+    let id3 = server
+        .state
+        .store
+        .insert_alert_event(
+            "OLI-PC",
+            Some("kid_younger"),
+            "AppBlocked",
+            Severity::Low,
+            None,
+            None,
+            now + 10,
+            &json!({
+                "app_name": "OneDrive.exe",
+                "exe_path": r"C:\Users\olibu\AppData\Local\Microsoft\OneDrive\OneDrive.exe",
+                "summary": "=CMD('evil') formula test",
+                "matched_rule": "homework_mode"
+            }),
+        )
+        .expect("insert alert 3");
+
+    // 4. Test CSV export & formula-injection neutralization + JSON export.
+    let csv_resp = http
+        .get(format!(
+            "{}/api/v1/alerts/export?format=csv&kind=AppBlocked&unacked_only=true",
+            base
+        ))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .expect("export csv");
+    assert_eq!(csv_resp.status(), StatusCode::OK);
+    let csv_body = csv_resp.text().await.expect("csv text");
+    assert!(csv_body.starts_with("id,created_at_utc,severity,event_kind,"));
+    assert!(csv_body.contains("Malwarebytes.exe"));
+    assert!(
+        csv_body.contains("'=CMD('evil') formula test"),
+        "CSV must neutralize leading '=' formula cells: {}",
+        csv_body
+    );
+
+    let json_resp = http
+        .get(format!("{}/api/v1/alerts/export?format=json&kind=AppBlocked", base))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .expect("export json");
+    assert_eq!(json_resp.status(), StatusCode::OK);
+    let json_body: Value = json_resp.json().await.expect("export json parse");
+    assert_eq!(json_body["count"], 3);
+
+    // 5. Permanently approve Malwarebytes.exe globally from alert #id1; verify policy updated AND both id1 & id2 auto-acknowledged while id3 stays unacked.
+    let approve_resp = http
+        .post(format!("{}/api/v1/alerts/{}/approve-exe", base, id1))
+        .bearer_auth(&bearer)
+        .json(&json!({
+            "scope": "global",
+            "match_mode": "exact_path",
+            "include_homework": true,
+            "acknowledge_matching": true
+        }))
+        .send()
+        .await
+        .expect("approve exe");
+    assert_eq!(approve_resp.status(), StatusCode::OK);
+    let approve_json: Value = approve_resp.json().await.expect("approve json");
+    assert_eq!(approve_json["scope"], "global");
+    assert_eq!(approve_json["acknowledged_count"], 2);
+
+    let (policy_after, _) = server.state.current_policy().expect("load policy");
+    assert!(policy_after
+        .defaults
+        .global_allowed_apps
+        .iter()
+        .any(|g| g.eq_ignore_ascii_case(r"C:\Program Files\Malwarebytes\Anti-Malware\Malwarebytes.exe")));
+    assert!(server.state.store.get_alert_event(id1).unwrap().unwrap().acknowledged);
+    assert!(server.state.store.get_alert_event(id2).unwrap().unwrap().acknowledged);
+    assert!(!server.state.store.get_alert_event(id3).unwrap().unwrap().acknowledged);
+
+    // 6. Test batch acknowledge on remaining alert #id3.
+    let batch_resp = http
+        .post(format!("{}/api/v1/alerts/ack-batch", base))
+        .bearer_auth(&bearer)
+        .json(&json!({ "ids": [id3] }))
+        .send()
+        .await
+        .expect("ack batch");
+    assert_eq!(batch_resp.status(), StatusCode::OK);
+    let batch_json: Value = batch_resp.json().await.expect("batch json");
+    assert_eq!(batch_json["acknowledged_count"], 1);
+    assert!(server.state.store.get_alert_event(id3).unwrap().unwrap().acknowledged);
+
+    // 7. Test auto-update-on-connect toggle persistence & API response.
+    let upd_before: Value = http
+        .get(format!("{}/api/v1/updates", base))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .expect("get updates")
+        .json()
+        .await
+        .expect("updates json");
+    assert_eq!(upd_before["auto_update_on_connect"], false);
+    assert_eq!(upd_before["server_version"], env!("CARGO_PKG_VERSION"));
+
+    let toggle_resp = http
+        .post(format!("{}/api/v1/updates/auto-update", base))
+        .bearer_auth(&bearer)
+        .json(&json!({ "enabled": true }))
+        .send()
+        .await
+        .expect("set auto-update");
+    assert_eq!(toggle_resp.status(), StatusCode::OK);
+
+    let machines_after: Value = http
+        .get(format!("{}/api/v1/machines", base))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .expect("get machines")
+        .json()
+        .await
+        .expect("machines json");
+    assert_eq!(machines_after["auto_update_on_connect"], true);
+    assert_eq!(machines_after["server_version"], env!("CARGO_PKG_VERSION"));
 
     server.shutdown().await;
     let _ = std::fs::remove_dir_all(&srv_dir);

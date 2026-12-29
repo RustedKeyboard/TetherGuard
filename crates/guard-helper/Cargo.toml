@@ -1,6 +1,6 @@
 [package]
 name = "guard-helper"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "TetherGuard user-session desktop tray helper, UIA probe, and snapshot companion library (invoked via guard-agent --helper)"
 license = "AGPL-3.0-only"

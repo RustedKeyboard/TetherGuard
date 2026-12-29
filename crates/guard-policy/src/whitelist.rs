@@ -562,17 +562,173 @@ pub struct AppLaunchContext<'a> {
     pub app_used_minutes_today: u32,
 }
 
+/// Built-in Windows System32/SysWOW64 core OS executables that must be allowed to run inside
+/// user sessions so Homework Mode, curfew, and budget enforcement never destabilize Windows.
+/// Strictly path-anchored to `<drive>:\Windows\System32\` or `<drive>:\Windows\SysWOW64\`.
+const CORE_WINDOWS_SYSTEM32_EXES: &[&str] = &[
+    "sihost.exe",
+    "shellhost.exe",
+    "dllhost.exe",
+    "runtimebroker.exe",
+    "ctfmon.exe",
+    "svchost.exe",
+    "taskhostw.exe",
+    "backgroundtaskhost.exe",
+    "conhost.exe",
+    "userinit.exe",
+    "dwm.exe",
+    "fontdrvhost.exe",
+    "csrss.exe",
+    "winlogon.exe",
+    "logonui.exe",
+    "lsass.exe",
+    "services.exe",
+    "smss.exe",
+    "applicationframehost.exe",
+    "smartscreen.exe",
+    "securityhealthsystray.exe",
+    "securityhealthservice.exe",
+    "securityhealthhost.exe",
+    "wpcmon.exe",
+    "searchindexer.exe",
+    "searchprotocolhost.exe",
+    "searchfilterhost.exe",
+    "audiodg.exe",
+    "spoolsv.exe",
+    "wmiprvse.exe",
+    "wudfhost.exe",
+    "dashost.exe",
+    "mousocoreworker.exe",
+    "tiworker.exe",
+    "trustedinstaller.exe",
+    "musnotifyicon.exe",
+    "systemsettingsbroker.exe",
+    "settingsynchost.exe",
+    "comppkgsrv.exe",
+    "locationnotificationwindows.exe",
+    "textinputhost.exe",
+    "lockapp.exe",
+    "rtkauduservice64.exe",
+    "rtkauduservice32.exe",
+    "ravbg64.exe",
+    "ravcpl64.exe",
+    "igfxem.exe",
+    "igfxhk.exe",
+    "igfxtray.exe",
+    "nvcontainer.exe",
+    "nvdisplay.container.exe",
+    "amdrsserv.exe",
+    "msmpeng.exe",
+    "nissrv.exe",
+];
+
+/// Returns `true` when `exe_path` is a strictly path-anchored core Windows, Linux, or macOS
+/// OS process (shell, input/IME, session infrastructure, SystemApps, DriverStore, Defender,
+/// EdgeWebView2) that should not be terminated by Homework Mode, curfew, or budget limits.
+///
+/// Rejects bare filenames, relative paths, UNC paths, `..` traversal, and third-party user apps.
+pub fn is_builtin_os_essential_process(exe_path: &str) -> bool {
+    let Some((norm, _)) = normalize_absolute_path(exe_path) else {
+        return false;
+    };
+    let lower = norm.to_ascii_lowercase();
+
+    // Windows drive-rooted paths (`c:/...`)
+    let bytes = lower.as_bytes();
+    if bytes.len() >= 4 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        let rel = &lower[3..];
+        if !rel.ends_with(".exe") {
+            return false;
+        }
+        if rel == "windows/explorer.exe" {
+            return true;
+        }
+        if let Some(name) = rel
+            .strip_prefix("windows/system32/")
+            .or_else(|| rel.strip_prefix("windows/syswow64/"))
+        {
+            if !name.contains('/') && CORE_WINDOWS_SYSTEM32_EXES.contains(&name) {
+                return true;
+            }
+        }
+        // TrustedInstaller-protected DriverStore hardware/audio/display companions
+        if rel.starts_with("windows/system32/driverstore/filerepository/") {
+            return true;
+        }
+        // TrustedInstaller-protected built-in Windows SystemApps (ShellExperienceHost, SearchHost,
+        // StartMenuExperienceHost, CrossDeviceResume, SoftLandingTask, LockApp, TextInputHost, etc.)
+        if rel.starts_with("windows/systemapps/") {
+            return true;
+        }
+        // Built-in Microsoft Windows shell / widgets / start / WebView2 / Defender components
+        if rel.starts_with("program files/windowsapps/microsoft.widgetsplatformruntime_")
+            || rel.starts_with("program files/windowsapps/microsoftwindows.client.webexperience_")
+            || rel.starts_with("program files/windowsapps/microsoft.startexperiencesapp_")
+            || rel.starts_with("program files/windowsapps/microsoftwindows.client.")
+        {
+            return true;
+        }
+        if (rel.starts_with("program files (x86)/microsoft/edgewebview/application/")
+            || rel.starts_with("program files/microsoft/edgewebview/application/"))
+            && rel.ends_with("/msedgewebview2.exe")
+        {
+            return true;
+        }
+        if rel.starts_with("program files/windows defender/")
+            || rel.starts_with("programdata/microsoft/windows defender/platform/")
+        {
+            return true;
+        }
+        return false;
+    }
+
+    // POSIX paths (Linux & macOS core OS session / desktop infrastructure)
+    if lower.starts_with('/') {
+        const CORE_LINUX_PATHS: &[&str] = &[
+            "/usr/lib/systemd/systemd",
+            "/lib/systemd/systemd",
+            "/usr/bin/dbus-daemon",
+            "/usr/bin/dbus-broker",
+            "/usr/bin/gnome-shell",
+            "/usr/bin/plasmashell",
+            "/usr/bin/pipewire",
+            "/usr/bin/wireplumber",
+            "/usr/bin/pulseaudio",
+            "/usr/bin/xorg",
+            "/usr/lib/xorg/xorg",
+            "/usr/bin/xwayland",
+        ];
+        if CORE_LINUX_PATHS.contains(&lower.as_str())
+            || lower.starts_with("/usr/libexec/xdg-")
+            || lower.starts_with("/usr/lib/xdg-")
+        {
+            return true;
+        }
+        if lower.starts_with("/system/library/coreservices/")
+            || lower.starts_with("/system/library/frameworks/")
+            || lower.starts_with("/system/library/privateframeworks/")
+            || lower.starts_with("/usr/libexec/")
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Evaluate application launch/run enforcement for a kid profile.
 ///
 /// Precedence:
 /// 1. Self-protection (`guard-agent`, `guard-helper`, service directory) -> `Allow`
 /// 2. Unapproved browsers (`defaults.unapproved_browsers_blocked`) -> hard `Block` (even in `trust_mode`)
 /// 3. Explicit `app_rules.blocked` -> hard `Block` (even in `trust_mode`)
-/// 4. Curfew window -> `WarnAndLog` if `trust_mode`, else `Block`
-/// 5. Homework Mode -> `Allow` if in `homework_mode.allowed_apps`, else `Block`
-/// 6. `app_rules.always_allowed` -> `Allow` (does not consume daily budget)
-/// 7. `app_rules.budgeted` -> check per-app `allowed_window`, `daily_cap_minutes`, and daily budget (`trust_mode` softens to `WarnAndLog`)
-/// 8. Default -> `Allow` if daily budget remaining > 0, else `WarnAndLog` (`trust_mode`) / `Block`
+/// 4. Built-in path-anchored core OS essential processes (`defaults.allow_os_essential_processes`) -> `Allow`
+/// 5. Household-wide `defaults.global_allowed_apps` -> `Allow`
+/// 6. Curfew window -> `WarnAndLog` if `trust_mode`, else `Block`
+/// 7. Homework Mode -> `Allow` if in `homework_mode.allowed_apps`, else `Block`
+/// 8. `app_rules.always_allowed` -> `Allow` (does not consume daily budget)
+/// 9. `app_rules.budgeted` -> check per-app `allowed_window`, `daily_cap_minutes`, and daily budget (`trust_mode` softens to `WarnAndLog`)
+/// 10. Default -> `Allow` if daily budget remaining > 0, else `WarnAndLog` (`trust_mode`) / `Block`
 pub fn evaluate_app_launch(
     policy: &PolicyDocument,
     profile: &KidProfile,
@@ -611,6 +767,26 @@ pub fn evaluate_app_launch(
             return PolicyDecision::block(
                 format!("Application '{}' is explicitly blocked", rule.name),
                 Some(format!("blocked:{}", rule.name)),
+            );
+        }
+    }
+
+    // Built-in path-anchored core OS essential processes (never overrides explicit blocks above).
+    if policy.defaults.allow_os_essential_processes && is_builtin_os_essential_process(ctx.exe_path)
+    {
+        return PolicyDecision::allow(
+            format!("Core OS essential process '{}' is allowed", exe_base),
+            Some("os_essential".to_string()),
+        );
+    }
+
+    // Household-wide parent-approved executables (never overrides explicit blocks above).
+    for pattern in &policy.defaults.global_allowed_apps {
+        let trimmed = pattern.trim();
+        if !trimmed.is_empty() && path_glob_matches(trimmed, ctx.exe_path) {
+            return PolicyDecision::allow(
+                format!("Application '{}' is globally allowed", exe_base),
+                Some(format!("global_allowed_app:{}", trimmed)),
             );
         }
     }
@@ -1261,5 +1437,139 @@ mod tests {
             "expected app name in reason, got: {}",
             decision.reason
         );
+    }
+
+    #[test]
+    fn core_windows_os_essential_processes_allowed_in_homework_mode_and_spoofs_blocked() {
+        let mut policy = crate::schema::PolicyDocument::from_json_str(include_str!(
+            "../../../config/policy.example.json"
+        ))
+        .expect("example policy");
+        assert!(policy.defaults.allow_os_essential_processes);
+
+        let prof = policy.profile_mut("kid_younger").expect("kid_younger");
+        prof.homework_mode.enabled_manual = true;
+        let profile = prof.clone();
+        let dt = crate::schedule::LocalDateTime::new(
+            crate::schedule::LocalDate::parse("2026-12-28").expect("date"),
+            LocalTime::parse("19:55").expect("time"),
+        );
+
+        // Every core Windows OS executable from real Homework Mode traces must be allowed.
+        for os_exe in [
+            r"C:\Windows\explorer.exe",
+            r"C:\Windows\System32\ShellHost.exe",
+            r"C:\Windows\System32\dllhost.exe",
+            r"C:\Windows\System32\sihost.exe",
+            r"C:\Windows\System32\RuntimeBroker.exe",
+            r"C:\Windows\System32\ctfmon.exe",
+            r"C:\Windows\System32\svchost.exe",
+            r"C:\Windows\System32\backgroundTaskHost.exe",
+            r"C:\Windows\System32\taskhostw.exe",
+            r"C:\Windows\System32\conhost.exe",
+            r"C:\Windows\System32\userinit.exe",
+            r"C:\Windows\System32\smartscreen.exe",
+            r"C:\Windows\System32\SecurityHealthSystray.exe",
+            r"C:\Windows\System32\WpcMon.exe",
+            r"C:\Windows\System32\RtkAudUService64.exe",
+            r"C:\Windows\System32\DriverStore\FileRepository\wavesapo75de.inf_amd64_5ff36f834a6d461a\WavesSvc64.exe",
+            r"C:\Windows\SystemApps\ShellExperienceHost_cw5n1h2txyewy\ShellExperienceHost.exe",
+            r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe",
+            r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SearchHost.exe",
+            r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\CrossDeviceResume.exe",
+            r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SoftLandingTask\SoftLandingTask.exe",
+            r"C:\Program Files\WindowsApps\Microsoft.WidgetsPlatformRuntime_1.6.23.0_x64__8wekyb3d8bbwe\WidgetService\WidgetService.exe",
+            r"C:\Program Files\WindowsApps\MicrosoftWindows.Client.WebExperience_526.28801.60.0_x64__cw5n1h2txyewy\WidgetBoard.exe",
+            r"C:\Program Files\WindowsApps\Microsoft.StartExperiencesApp_1.398.10.0_x64__8wekyb3d8bbwe\MicrosoftStartFeedProvider\MicrosoftStartFeedProvider.exe",
+            r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\159.0.4402.78\msedgewebview2.exe",
+        ] {
+            let dec = evaluate_app_launch(
+                &policy,
+                &profile,
+                &SelfProtectionScope::default(),
+                AppLaunchContext {
+                    exe_path: os_exe,
+                    cmdline: None,
+                    parent_exe_path: None,
+                    dt,
+                    daily_budget_remaining_mins: 60,
+                    app_used_minutes_today: 0,
+                },
+            );
+            assert_eq!(
+                dec.action, PolicyAction::Allow,
+                "Core Windows binary should be allowed in Homework Mode: {} ({:?})",
+                os_exe, dec
+            );
+            assert_eq!(dec.matched_rule.as_deref(), Some("os_essential"));
+        }
+
+        // Third-party apps, spoofed user binaries, traversal paths, and blocked system tools MUST stay blocked.
+        for blocked_exe in [
+            r"C:\Program Files\Malwarebytes\Anti-Malware\Malwarebytes.exe",
+            r"C:\Users\kid1\AppData\Local\Microsoft\OneDrive\OneDrive.exe",
+            r"C:\Users\kid1\Desktop\explorer.exe",
+            r"C:\Users\kid1\Downloads\svchost.exe",
+            r"C:\Windows\System32\..\..\Users\kid1\Downloads\ctfmon.exe",
+            r"explorer.exe",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            r"C:\Windows\System32\cmd.exe",
+        ] {
+            let dec = evaluate_app_launch(
+                &policy,
+                &profile,
+                &SelfProtectionScope::default(),
+                AppLaunchContext {
+                    exe_path: blocked_exe,
+                    cmdline: None,
+                    parent_exe_path: None,
+                    dt,
+                    daily_budget_remaining_mins: 60,
+                    app_used_minutes_today: 0,
+                },
+            );
+            assert_eq!(
+                dec.action, PolicyAction::Block,
+                "Path MUST stay blocked by default in Homework Mode: {} ({:?})",
+                blocked_exe, dec
+            );
+        }
+
+        // Approving a third-party app via defaults.global_allowed_apps allows it across profiles & Homework Mode.
+        policy
+            .defaults
+            .global_allowed_apps
+            .push(r"C:\Program Files\Malwarebytes\Anti-Malware\Malwarebytes.exe".to_string());
+        let dec_mb = evaluate_app_launch(
+            &policy,
+            &profile,
+            &SelfProtectionScope::default(),
+            AppLaunchContext {
+                exe_path: r"C:\Program Files\Malwarebytes\Anti-Malware\Malwarebytes.exe",
+                cmdline: None,
+                parent_exe_path: None,
+                dt,
+                daily_budget_remaining_mins: 0,
+                app_used_minutes_today: 0,
+            },
+        );
+        assert_eq!(dec_mb.action, PolicyAction::Allow);
+
+        // Disabling allow_os_essential_processes turns off the built-in OS allowlist cleanly.
+        policy.defaults.allow_os_essential_processes = false;
+        let dec_off = evaluate_app_launch(
+            &policy,
+            &profile,
+            &SelfProtectionScope::default(),
+            AppLaunchContext {
+                exe_path: r"C:\Windows\explorer.exe",
+                cmdline: None,
+                parent_exe_path: None,
+                dt,
+                daily_budget_remaining_mins: 60,
+                app_used_minutes_today: 0,
+            },
+        );
+        assert_eq!(dec_off.action, PolicyAction::Block);
     }
 }

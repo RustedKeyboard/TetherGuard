@@ -25,6 +25,17 @@ use tokio::sync::Notify;
 pub use crate::bundled_assets::{DEFAULT_POLICY_JSON, DEFAULT_RULES_TOML};
 pub const DEFAULT_GROUP_NAME: &str = "TetherGuard";
 
+/// Live status of an in-flight or recently completed/failed signed agent self-update.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct AgentUpdateStatusView {
+    pub machine_id: String,
+    pub version: Option<String>,
+    pub stage: String,
+    pub ok: bool,
+    pub detail: String,
+    pub updated_at: u64,
+}
+
 /// Shared runtime state injected into Axum handlers, the mTLS tunnel server, and optional adapters.
 #[derive(Clone)]
 pub struct AppState {
@@ -37,6 +48,8 @@ pub struct AppState {
     pub pending_revisions: Arc<Mutex<HashMap<String, String>>>,
     pub live_kid_statuses: Arc<tokio::sync::RwLock<HashMap<String, Vec<KidLiveStatus>>>>,
     pub lockdown_statuses: Arc<tokio::sync::RwLock<HashMap<String, LockdownStatusReport>>>,
+    pub agent_update_statuses: Arc<tokio::sync::RwLock<HashMap<String, AgentUpdateStatusView>>>,
+    pub auto_update_cooldowns: Arc<Mutex<HashMap<String, (String, u64)>>>,
     pub install_mode_until: Arc<Mutex<HashMap<String, u64>>>,
     pub remote_lock_active: Arc<Mutex<HashMap<String, bool>>>,
     pub data_dir: PathBuf,
@@ -220,6 +233,8 @@ impl AppState {
             pending_revisions: Arc::new(Mutex::new(HashMap::new())),
             live_kid_statuses: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             lockdown_statuses: Arc::new(tokio::sync::RwLock::new(lockdown_statuses)),
+            agent_update_statuses: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            auto_update_cooldowns: Arc::new(Mutex::new(HashMap::new())),
             install_mode_until: Arc::new(Mutex::new(HashMap::new())),
             remote_lock_active: Arc::new(Mutex::new(HashMap::new())),
             data_dir,

@@ -99,6 +99,10 @@
         <button class="nav-item" data-tab="agents" role="tab" aria-selected="false">
           <span>Agents</span>
         </button>
+        <button class="nav-item" data-tab="remote" role="tab" aria-selected="false">
+          <span>Remote Control</span>
+          <span id="nav-remote-badge" class="nav-badge ok hidden">0</span>
+        </button>
         <button class="nav-item" data-tab="settings" role="tab" aria-selected="false">
           <span>Settings</span>
         </button>
@@ -215,6 +219,8 @@
               </div>
               <select id="alert-kind-filter" aria-label="Filter by event kind">
                 <option value="all">All Kinds</option>
+                <option value="AppBlocked">AppBlocked</option>
+                <option value="AppSoftWarn">AppSoftWarn</option>
                 <option value="AlertTriggered">AlertTriggered</option>
                 <option value="KidFlagged">KidFlagged</option>
                 <option value="TamperDetected">TamperDetected</option>
@@ -226,9 +232,17 @@
                 <option value="UnassignedAccountDetected">UnassignedAccountDetected</option>
               </select>
               <label class="checkbox-row compact">
+                <input id="alert-group-similar" type="checkbox" checked />
+                <span>Group similar</span>
+              </label>
+              <label class="checkbox-row compact">
                 <input id="alert-unacked-only" type="checkbox" />
                 <span>Unacknowledged only</span>
               </label>
+              <div class="inline-cluster" style="gap:0.35rem;">
+                <button id="btn-export-alerts-csv" type="button" class="btn btn-secondary btn-sm">Export CSV</button>
+                <button id="btn-export-alerts-json" type="button" class="btn btn-secondary btn-sm">Export JSON</button>
+              </div>
             </div>
           </div>
           <div id="alerts-list" class="stack"></div>
@@ -515,6 +529,13 @@
                 <label class="checkbox-row">
                   <input id="gd-banner" type="checkbox" />
                   <span>Show first-login transparency banner</span>
+                </label>
+                <label class="checkbox-row">
+                  <input id="gd-allow-os-essential" type="checkbox" checked />
+                  <span>Default-allow core Windows/OS essential binaries (path-anchored)</span>
+                </label>
+                <label>Global Always-Allowed Apps (path globs or filenames, one per line)
+                  <textarea id="gd-global-allowed-apps" class="code-editor small" spellcheck="false" placeholder="C:\Program Files\Malwarebytes\Anti-Malware\Malwarebytes.exe"></textarea>
                 </label>
                 <div class="muted">Administrator/root accounts are always exempt (cannot be disabled).</div>
               </div>
@@ -894,8 +915,15 @@
         </div>
 
         <div class="card stack">
-          <h3>3. Issued Client Keys, Managed Agents &amp; Discovered Accounts</h3>
+          <div class="row-between">
+            <h3>3. Issued Client Keys, Managed Agents &amp; Discovered Accounts</h3>
+            <label class="checkbox-row compact">
+              <input id="toggle-auto-update-agents" type="checkbox" />
+              <span>Auto-update outdated agents on connect</span>
+            </label>
+          </div>
           <p class="muted">Revoking or deleting a computer's key immediately severs its active mTLS connection and permanently blocks reconnects. Revoking or expiring a <strong>Fleet Installer</strong> key stops new computers from enrolling, but <strong>never disconnects already-enrolled computers</strong>.</p>
+          <div id="fleet-update-bar" class="fleet-update-banner hidden"></div>
           <div id="agents-list" class="stack"></div>
         </div>
 
@@ -924,31 +952,50 @@
         <div class="card stack">
           <div class="row-between">
             <h3>Ed25519 Signed Agent Updates</h3>
-            <span id="updates-pubkey-badge" class="badge">PubKey: —</span>
+            <div class="inline-cluster">
+              <span id="updates-server-ver-badge" class="badge info">Server: v—</span>
+              <span id="updates-pubkey-badge" class="badge">PubKey: —</span>
+            </div>
           </div>
 
-          <form id="publish-update-form" class="inline-form">
-            <label>Version
-              <input id="upd-version" type="text" required placeholder="0.2.0" />
-            </label>
-            <label>Target OS / Arch
-              <select id="upd-target" required>
-                <option value="windows-x64">Windows x64 (windows-x64)</option>
-                <option value="windows-arm64">Windows ARM64 (windows-arm64)</option>
-                <option value="linux-x64">Linux x64 (linux-x64)</option>
-                <option value="linux-arm64">Linux ARM64 (linux-arm64)</option>
-                <option value="macos-arm64">macOS Apple Silicon (macos-arm64)</option>
-                <option value="macos-x64">macOS Intel x64 (macos-x64)</option>
-              </select>
-            </label>
-            <label>Release Notes
-              <input id="upd-notes" type="text" placeholder="Security & enforcement improvements" />
-            </label>
-            <label>Agent Binary (.exe / Linux / macOS)
-              <input id="upd-file" type="file" required />
-            </label>
-            <button type="submit" class="btn btn-primary">Sign &amp; Publish Update</button>
-          </form>
+          <div class="subcard stack">
+            <div class="row-between">
+              <div>
+                <h4>1-Click Update from Bundled Server Agent</h4>
+                <div id="bundled-update-summary" class="muted">Push the server's embedded guard-agent binary to outdated online agents with automatic Ed25519 signing and verification.</div>
+              </div>
+              <div class="inline-cluster">
+                <button id="btn-push-bundled-all" type="button" class="btn btn-primary btn-sm">Update All Outdated Agents</button>
+              </div>
+            </div>
+            <div id="bundled-targets-badges" class="inline-cluster"></div>
+          </div>
+
+          <details class="section-details">
+            <summary>Upload Custom Signed Update Binary (Manual)</summary>
+            <form id="publish-update-form" class="inline-form" style="margin-top:0.75rem;">
+              <label>Version
+                <input id="upd-version" type="text" required placeholder="1.2.1" />
+              </label>
+              <label>Target OS / Arch
+                <select id="upd-target" required>
+                  <option value="windows-x64">Windows x64 (windows-x64)</option>
+                  <option value="windows-arm64">Windows ARM64 (windows-arm64)</option>
+                  <option value="linux-x64">Linux x64 (linux-x64)</option>
+                  <option value="linux-arm64">Linux ARM64 (linux-arm64)</option>
+                  <option value="macos-arm64">macOS Apple Silicon (macos-arm64)</option>
+                  <option value="macos-x64">macOS Intel x64 (macos-x64)</option>
+                </select>
+              </label>
+              <label>Release Notes
+                <input id="upd-notes" type="text" placeholder="Security & enforcement improvements" />
+              </label>
+              <label>Agent Binary (.exe / Linux / macOS)
+                <input id="upd-file" type="file" required />
+              </label>
+              <button type="submit" class="btn btn-primary">Sign &amp; Publish Update</button>
+            </form>
+          </details>
 
           <div class="table-wrap">
             <table>
@@ -965,6 +1012,46 @@
               <tbody id="updates-tbody"></tbody>
             </table>
           </div>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- VIEW 5B: REMOTE CONTROL LIVE VIEW                                -->
+      <!-- ================================================================ -->
+      <section id="tab-remote" class="tab-panel">
+        <div class="card stack rc-live-card">
+          <div class="row-between">
+            <div class="inline-cluster">
+              <h3>Live Remote Control</h3>
+              <div id="remote-mode-bar" class="chip-bar" role="group" aria-label="Remote view mode">
+                <button type="button" class="chip active" data-remote-mode="single">Live Control</button>
+                <button type="button" class="chip" data-remote-mode="wall">Live Wall (All Online)</button>
+              </div>
+            </div>
+            <div class="inline-cluster">
+              <a id="btn-remote-popout" class="btn btn-secondary btn-sm hidden" target="_blank" rel="noopener">Pop Out Window</a>
+              <button id="btn-remote-disconnect" type="button" class="btn btn-ghost btn-sm hidden">Disconnect Stream</button>
+            </div>
+          </div>
+
+          <div id="remote-single-layout" class="rc-live-layout">
+            <aside class="rc-device-tree">
+              <div class="row-between" style="margin-bottom:0.35rem;">
+                <span class="muted" style="font-size:0.78rem;text-transform:uppercase;letter-spacing:0.04em;">Managed Devices</span>
+                <span id="remote-online-summary" class="badge ok">0 online</span>
+              </div>
+              <div id="remote-device-list" class="stack" style="gap:0.45rem;"></div>
+            </aside>
+            <div class="rc-live-stage">
+              <div id="remote-empty-state" class="rc-live-empty">
+                <strong>Select an online computer to open Live Control</strong>
+                <span class="muted">Includes live Remote Desktop, interactive Terminal, and File Manager with zero idle overhead when disconnected.</span>
+              </div>
+              <iframe id="remote-live-frame" class="rc-live-iframe hidden" title="Live Remote Control"></iframe>
+            </div>
+          </div>
+
+          <div id="remote-wall-grid" class="rc-wall-grid hidden"></div>
         </div>
       </section>
 
@@ -1272,6 +1359,49 @@
         <button type="submit" class="btn btn-primary">Sign &amp; Push Install Mode</button>
       </form>
       <pre id="allow-token-output" class="mono-block hidden"></pre>
+    </div>
+  </div>
+
+  <!-- Permanently Approve Executable Modal -->
+  <div id="approve-exe-modal" class="lightbox hidden" role="dialog" aria-modal="true" aria-labelledby="approve-exe-modal-title">
+    <div class="lightbox-card modal-card stack">
+      <div class="row-between">
+        <h3 id="approve-exe-modal-title">Permanently Approve Executable</h3>
+        <button id="btn-close-approve-exe-modal" type="button" class="btn btn-ghost btn-sm">Close</button>
+      </div>
+      <form id="approve-exe-form" class="stack">
+        <input id="approve-exe-alert-id" type="hidden" />
+        <div class="subcard stack" style="gap:0.3rem;">
+          <strong id="approve-exe-name">—</strong>
+          <div id="approve-exe-path" class="mono-inline muted">—</div>
+          <div id="approve-exe-sha" class="mono-inline muted hidden"></div>
+          <div id="approve-exe-meta" class="muted"></div>
+        </div>
+        <label>Approval Scope
+          <select id="approve-exe-scope">
+            <option value="profile">This Kid Profile only</option>
+            <option value="global">All Kid Profiles (Household Global)</option>
+          </select>
+        </label>
+        <label>Match Mode
+          <select id="approve-exe-match">
+            <option value="exact_path">Exact File Path (Recommended — safer)</option>
+            <option value="basename">Filename Only (any folder)</option>
+          </select>
+        </label>
+        <label class="checkbox-row">
+          <input id="approve-exe-homework" type="checkbox" checked />
+          <span>Also allow during Homework Mode</span>
+        </label>
+        <label class="checkbox-row">
+          <input id="approve-exe-ack-all" type="checkbox" checked />
+          <span id="approve-exe-ack-label">Dismiss all matching alerts</span>
+        </label>
+        <div class="kid-actions">
+          <button type="submit" class="btn btn-success">Permanently Approve &amp; Push Policy</button>
+          <button id="btn-cancel-approve-exe" type="button" class="btn btn-ghost">Cancel</button>
+        </div>
+      </form>
     </div>
   </div>
 

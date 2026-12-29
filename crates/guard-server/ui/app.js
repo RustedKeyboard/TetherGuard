@@ -22,6 +22,10 @@
       title: "Agents",
       subtitle: "Online agent fleet, discovered accounts per PC, tamper/offline history, and signed updates",
     },
+    remote: {
+      title: "Remote Control",
+      subtitle: "Tether-style live desktop streaming, Live Wall monitoring, remote terminal, and file manager",
+    },
     settings: {
       title: "Settings",
       subtitle: "Opt-in server auto-start persistence, service status, and runtime configuration",
@@ -42,14 +46,20 @@
     snapshots: [],
     severityFilter: "all",
     kindFilter: "all",
+    groupSimilarAlerts: true,
+    expandedAlertGroups: new Set(),
     unackedOnly: false,
     policy: null,
     selectedProfileId: null,
     rulesToml: "",
     accounts: [],
     showIgnoredAccounts: false,
+    agentAccountsOpen: {},
     machinesData: null,
     updatesData: null,
+    agentUpdateStatuses: {},
+    remoteMode: "single",
+    remoteSelectedMachine: null,
     serverPersistence: null,
     serverRuntime: null,
     serverTls: null,
@@ -199,7 +209,11 @@
   }
 
   function switchTab(tabName) {
+    const prevTab = state.activeTab;
     state.activeTab = tabName;
+    if (prevTab === "remote" && tabName !== "remote") {
+      teardownRemoteStreams();
+    }
     document.querySelectorAll(".nav-item").forEach((btn) => {
       const active = btn.dataset.tab === tabName;
       btn.classList.toggle("active", active);
@@ -217,6 +231,7 @@
     if (tabName === "alerts") loadAlertsAndSnapshots().catch(reportErr);
     if (tabName === "policy") loadPolicyTab().catch(reportErr);
     if (tabName === "agents") loadAgentsTab().catch(reportErr);
+    if (tabName === "remote") loadRemoteTab().catch(reportErr);
     if (tabName === "settings") loadSettingsTab().catch(reportErr);
     if (tabName === "config-editor") loadConfigEditorTab(false).catch(reportErr);
   }
@@ -338,6 +353,19 @@
     } else if (ev.type === "machine_status_changed") {
       loadOverview().catch(() => {});
       loadAgentsTab().catch(() => {});
+      if (state.activeTab === "remote") {
+        loadRemoteTab().catch(() => {});
+      }
+    } else if (ev.type === "agent_update_status") {
+      if (ev.machine_id) {
+        state.agentUpdateStatuses[ev.machine_id] = ev;
+      }
+      if (ev.stage === "failed" || ev.stage === "completed" || ev.stage === "restarting") {
+        showToast((ev.machine_id || "Agent") + " update (" + ev.stage + "): " + (ev.detail || ""));
+      }
+      renderAgentsList();
+      renderUpdates();
+      loadAudit().catch(() => {});
     } else if (ev.type === "lockdown_status_updated") {
       showToast((ev.machine_id || "Machine") + " lockdown (" + (ev.action || "run") + "): " + (ev.summary || "done"));
       loadAgentsTab().catch(() => {});
@@ -387,6 +415,7 @@
     setNavBadge("nav-approvals-badge", data.pending_approvals_count || 0);
     setNavBadge("nav-alerts-badge", data.unacked_alerts_count || 0);
     setNavBadge("nav-unassigned-badge", data.unassigned_accounts_count || 0);
+    setNavBadge("nav-remote-badge", onlineCount);
 
     renderKidsGrid(data);
     loadWeeklyDigest().catch(() => {});
@@ -854,6 +883,149 @@
     renderTamperHistory();
   }
 
+  function extractAlertExeInfo(a) {
+    const p = (a && a.payload_json) || {};
+    const appPath = String(p.exe_path || p.file_path || "").trim();
+    const appName = String(
+      p.app_name ||
+        p.file_name ||
+        (appPath ? appPath.split(/[\\/]/).filter(Boolean).pop() || "" : "")
+    ).trim();
+    const sha256 = String(p.sha256 || p.file_sha256 || "").trim();
+    return { appPath, appName, sha256 };
+  }
+
+  function alertSummaryText(a) {
+    const p = (a && a.payload_json) || {};
+    return (
+      p.summary ||
+      p.reason ||
+      p.message ||
+      (p.matched_term ? 'Matched term: "' + p.matched_term + '" (' + (p.category || "rule") + ")" : null) ||
+      (p.domain ? "Domain: " + p.domain : null) ||
+      (p.exe_path ? "Executable: " + p.exe_path : null) ||
+      JSON.stringify(p)
+    );
+  }
+
+  function alertGroupKey(a) {
+    const p = (a && a.payload_json) || {};
+    const { appPath, appName } = extractAlertExeInfo(a);
+    const target = (
+      appPath ||
+      appName ||
+      p.domain ||
+      p.serial_number ||
+      p.serial ||
+      p.hardware_id ||
+      p.matched_term ||
+      p.reason ||
+      p.summary ||
+      ""
+    )
+      .toString()
+      .trim()
+      .replace(/\\/g, "/")
+      .toLowerCase();
+    return [
+      a.event_kind || "",
+      a.machine_id || "",
+      a.profile_id || "",
+      String(a.severity || "").toLowerCase(),
+      a.rule_id || "",
+      target,
+    ].join("|");
+  }
+
+  function isExeApprovableAlert(a) {
+    if (!a) return false;
+    if (a.event_kind !== "AppBlocked" && a.event_kind !== "AppSoftWarn" && a.event_kind !== "InstallBlocked") {
+      return false;
+    }
+    const { appPath, appName } = extractAlertExeInfo(a);
+    return Boolean(appPath || appName);
+  }
+
+  function openApproveExeModal(alertRec, matchingCount) {
+    const { appPath, appName, sha256 } = extractAlertExeInfo(alertRec);
+    $("approve-exe-alert-id").value = String(alertRec.id);
+    $("approve-exe-name").textContent = appName || appPath || "Executable";
+    $("approve-exe-path").textContent = appPath || "(path unavailable — will match by filename)";
+    const shaEl = $("approve-exe-sha");
+    if (sha256) {
+      shaEl.textContent = "SHA-256: " + sha256;
+      shaEl.classList.remove("hidden");
+    } else {
+      shaEl.textContent = "";
+      shaEl.classList.add("hidden");
+    }
+    const profileLabel = alertRec.profile_id || "System";
+    $("approve-exe-meta").textContent =
+      "Source: " + alertRec.event_kind + " · Profile: " + profileLabel + " · Machine: " + alertRec.machine_id;
+
+    const scopeSel = $("approve-exe-scope");
+    if (alertRec.profile_id) {
+      scopeSel.options[0].textContent = "This Kid Profile (" + alertRec.profile_id + ")";
+      scopeSel.options[0].disabled = false;
+      scopeSel.value = "profile";
+    } else {
+      scopeSel.options[0].textContent = "This Kid Profile (none associated)";
+      scopeSel.options[0].disabled = true;
+      scopeSel.value = "global";
+    }
+
+    const matchSel = $("approve-exe-match");
+    matchSel.options[0].disabled = !appPath;
+    matchSel.value = appPath ? "exact_path" : "basename";
+    $("approve-exe-homework").checked = true;
+    $("approve-exe-ack-all").checked = true;
+    $("approve-exe-ack-label").textContent =
+      matchingCount > 1
+        ? "Dismiss all " + matchingCount + " matching alerts"
+        : "Dismiss matching alerts";
+    $("approve-exe-modal").classList.remove("hidden");
+  }
+
+  async function exportAlertsLog(format) {
+    try {
+      const qs = new URLSearchParams();
+      qs.set("format", format);
+      if (state.severityFilter && state.severityFilter !== "all") qs.set("severity", state.severityFilter);
+      if (state.kindFilter && state.kindFilter !== "all") qs.set("kind", state.kindFilter);
+      if (state.unackedOnly) qs.set("unacked_only", "true");
+      qs.set("limit", "5000");
+
+      const resp = await fetch("/api/v1/alerts/export?" + qs.toString(), {
+        credentials: "same-origin",
+        headers: { "X-Requested-With": "TetherGuard" },
+      });
+      if (!resp.ok) {
+        let msg = "Export failed (HTTP " + resp.status + ")";
+        try {
+          const j = await resp.json();
+          if (j && j.error) msg = j.error;
+        } catch (_) {}
+        throw new Error(msg);
+      }
+      const blob = await resp.blob();
+      const cd = resp.headers.get("content-disposition") || "";
+      const m = cd.match(/filename="([^"]+)"/i);
+      const filename = m ? m[1] : "tetherguard-alerts." + format;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      showToast("Exported alerts log (" + filename + ")");
+      loadAudit().catch(() => {});
+    } catch (err) {
+      reportErr(err);
+    }
+  }
+
   function renderAlerts() {
     const list = $("alerts-list");
     list.textContent = "";
@@ -881,37 +1053,63 @@
       return;
     }
 
-    filtered.forEach((a) => {
-      const p = a.payload_json || {};
-      const card = el("div", { className: "alert-card" + (a.acknowledged ? " acked" : "") });
+    const isAdmin = Boolean(state.parent && state.parent.role === "admin");
+
+    // Build groups (preserving latest-first order) or 1-element groups when flat mode is selected.
+    const groups = [];
+    if (state.groupSimilarAlerts) {
+      const byKey = new Map();
+      filtered.forEach((a) => {
+        const key = alertGroupKey(a);
+        let grp = byKey.get(key);
+        if (!grp) {
+          grp = { key, items: [] };
+          byKey.set(key, grp);
+          groups.push(grp);
+        }
+        grp.items.push(a);
+      });
+    } else {
+      filtered.forEach((a) => {
+        groups.push({ key: "single:" + a.id, items: [a] });
+      });
+    }
+
+    groups.forEach((grp) => {
+      const latest = grp.items[0];
+      const oldest = grp.items[grp.items.length - 1];
+      const count = grp.items.length;
+      const unackedItems = grp.items.filter((x) => !x.acknowledged);
+      const allAcked = unackedItems.length === 0;
+      const p = latest.payload_json || {};
+      const { appPath, appName } = extractAlertExeInfo(latest);
+
+      const card = el("div", { className: "alert-card" + (allAcked ? " acked" : "") });
 
       const head = el("div", { className: "row-between" });
       const left = el("div", { className: "inline-cluster" });
-      left.appendChild(el("span", { className: "badge sev-" + String(a.severity).toLowerCase() }, a.severity));
-      left.appendChild(el("span", { className: "badge" }, a.event_kind));
-      if (a.rule_id) left.appendChild(el("span", { className: "badge info" }, a.rule_id));
-      left.appendChild(el("strong", null, a.profile_id || "System"));
-      left.appendChild(el("span", { className: "muted" }, "on " + a.machine_id));
+      left.appendChild(el("span", { className: "badge sev-" + String(latest.severity).toLowerCase() }, latest.severity));
+      left.appendChild(el("span", { className: "badge" }, latest.event_kind));
+      if (latest.rule_id) left.appendChild(el("span", { className: "badge info" }, latest.rule_id));
+      if (count > 1) {
+        left.appendChild(el("span", { className: "badge alert-count-badge" }, count + "×"));
+        if (unackedItems.length > 0 && unackedItems.length < count) {
+          left.appendChild(el("span", { className: "badge warn" }, unackedItems.length + " unacked"));
+        }
+      }
+      left.appendChild(el("strong", null, latest.profile_id || "System"));
+      left.appendChild(el("span", { className: "muted" }, "on " + latest.machine_id));
       head.appendChild(left);
-      head.appendChild(el("span", { className: "muted" }, "#" + a.id + " · " + formatEpoch(a.created_at)));
+
+      const timeText =
+        count > 1
+          ? "Latest #" + latest.id + " · " + formatEpoch(latest.created_at) + " (since " + formatEpoch(oldest.created_at) + ")"
+          : "#" + latest.id + " · " + formatEpoch(latest.created_at);
+      head.appendChild(el("span", { className: "muted" }, timeText));
       card.appendChild(head);
 
-      const summary =
-        p.summary ||
-        p.reason ||
-        p.message ||
-        (p.matched_term ? "Matched term: \"" + p.matched_term + "\" (" + (p.category || "rule") + ")" : null) ||
-        (p.domain ? "Domain: " + p.domain : null) ||
-        (p.exe_path ? "Executable: " + p.exe_path : null) ||
-        JSON.stringify(p);
-      card.appendChild(el("div", null, summary));
+      card.appendChild(el("div", null, alertSummaryText(latest)));
 
-      const appPath = p.exe_path || p.file_path || "";
-      const appName =
-        p.app_name ||
-        (appPath
-          ? String(appPath).split(/[\\/]/).filter(Boolean).pop() || ""
-          : "");
       if (appName) {
         const appDetail =
           appPath && appPath !== appName
@@ -928,7 +1126,7 @@
 
       if (p.escalated) {
         const baseSev = p.base_severity || "Low";
-        const effSev = p.effective_severity || a.severity;
+        const effSev = p.effective_severity || latest.severity;
         const scorePart = p.window_score !== undefined ? " (sliding-window score: " + p.window_score + ")" : "";
         card.appendChild(
           el(
@@ -942,18 +1140,42 @@
       const foot = el("div", { className: "row-between" });
       const actRow = el("div", { className: "kid-actions" });
 
-      if (a.alert_id && snapById[a.alert_id]) {
+      const firstSnapItem = grp.items.find((x) => x.alert_id && snapById[x.alert_id]);
+      if (firstSnapItem) {
         const viewSnapBtn = el("button", { type: "button", className: "btn btn-primary btn-sm" }, "View Triggered Snapshot");
-        viewSnapBtn.onclick = () => openSnapshotLightbox(snapById[a.alert_id]);
+        viewSnapBtn.onclick = () => openSnapshotLightbox(snapById[firstSnapItem.alert_id]);
         actRow.appendChild(viewSnapBtn);
       }
 
-      if (!a.acknowledged) {
-        const ackBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, "Dismiss / Acknowledge");
+      if (isAdmin && isExeApprovableAlert(latest)) {
+        const approveExeBtn = el(
+          "button",
+          { type: "button", className: "btn btn-success btn-sm" },
+          "Permanently Approve Exe"
+        );
+        approveExeBtn.onclick = () => openApproveExeModal(latest, unackedItems.length);
+        actRow.appendChild(approveExeBtn);
+      }
+
+      if (unackedItems.length > 0) {
+        const ackLabel =
+          unackedItems.length > 1
+            ? "Dismiss All (" + unackedItems.length + ")"
+            : "Dismiss / Acknowledge";
+        const ackBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, ackLabel);
         ackBtn.onclick = async () => {
           try {
-            await apiFetch("/api/v1/alerts/" + a.id + "/ack", { method: "POST" });
-            showToast("Alert #" + a.id + " dismissed");
+            if (unackedItems.length === 1) {
+              await apiFetch("/api/v1/alerts/" + unackedItems[0].id + "/ack", { method: "POST" });
+              showToast("Alert #" + unackedItems[0].id + " dismissed");
+            } else {
+              const ids = unackedItems.map((x) => x.id);
+              const res = await apiFetch("/api/v1/alerts/ack-batch", {
+                method: "POST",
+                body: JSON.stringify({ ids }),
+              });
+              showToast("Dismissed " + (res.acknowledged_count || ids.length) + " grouped alert(s)");
+            }
             await Promise.all([loadAlertsAndSnapshots(), loadOverview()]);
           } catch (err) {
             reportErr(err);
@@ -961,11 +1183,69 @@
         };
         actRow.appendChild(ackBtn);
       } else {
-        actRow.appendChild(el("span", { className: "muted" }, "Handled: " + (a.acked_by || "parent")));
+        actRow.appendChild(el("span", { className: "muted" }, "Handled: " + (latest.acked_by || "parent")));
+      }
+
+      if (count > 1) {
+        const isExpanded = state.expandedAlertGroups.has(grp.key);
+        const expBtn = el(
+          "button",
+          { type: "button", className: "btn btn-ghost btn-sm" },
+          isExpanded ? "Hide " + count + " occurrences" : "Show " + count + " occurrences"
+        );
+        expBtn.onclick = () => {
+          if (state.expandedAlertGroups.has(grp.key)) {
+            state.expandedAlertGroups.delete(grp.key);
+          } else {
+            state.expandedAlertGroups.add(grp.key);
+          }
+          renderAlerts();
+        };
+        actRow.appendChild(expBtn);
       }
 
       foot.appendChild(actRow);
       card.appendChild(foot);
+
+      // Expandable individual occurrences list
+      if (count > 1 && state.expandedAlertGroups.has(grp.key)) {
+        const childrenBox = el("div", { className: "alert-group-children" });
+        grp.items.forEach((child) => {
+          const cp = child.payload_json || {};
+          const row = el("div", { className: "alert-child-row" + (child.acknowledged ? " acked" : "") });
+          const cLeft = el("div", { className: "inline-cluster" });
+          cLeft.appendChild(el("span", { className: "mono-inline" }, "#" + child.id));
+          cLeft.appendChild(el("span", { className: "muted" }, formatEpoch(child.created_at)));
+          if (cp.pid) cLeft.appendChild(el("span", { className: "badge" }, "PID " + cp.pid));
+          if (cp.matched_rule) cLeft.appendChild(el("span", { className: "badge info" }, cp.matched_rule));
+          row.appendChild(cLeft);
+
+          const cRight = el("div", { className: "inline-cluster" });
+          if (child.alert_id && snapById[child.alert_id]) {
+            const sBtn = el("button", { type: "button", className: "btn btn-primary btn-sm" }, "Snapshot");
+            sBtn.onclick = () => openSnapshotLightbox(snapById[child.alert_id]);
+            cRight.appendChild(sBtn);
+          }
+          if (!child.acknowledged) {
+            const dBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, "Dismiss");
+            dBtn.onclick = async () => {
+              try {
+                await apiFetch("/api/v1/alerts/" + child.id + "/ack", { method: "POST" });
+                await Promise.all([loadAlertsAndSnapshots(), loadOverview()]);
+              } catch (err) {
+                reportErr(err);
+              }
+            };
+            cRight.appendChild(dBtn);
+          } else {
+            cRight.appendChild(el("span", { className: "muted" }, "Handled: " + (child.acked_by || "parent")));
+          }
+          row.appendChild(cRight);
+          childrenBox.appendChild(row);
+        });
+        card.appendChild(childrenBox);
+      }
+
       list.appendChild(card);
     });
   }
@@ -1740,6 +2020,8 @@
     if ($("gd-warn-mins")) $("gd-warn-mins").value = (d.warning_thresholds_mins || [15, 5, 1]).join(", ");
     if ($("gd-audio-active")) $("gd-audio-active").checked = Boolean(d.count_audio_playback_as_active);
     if ($("gd-banner")) $("gd-banner").checked = Boolean(d.first_login_transparency_banner);
+    if ($("gd-allow-os-essential")) $("gd-allow-os-essential").checked = d.allow_os_essential_processes !== false;
+    if ($("gd-global-allowed-apps")) $("gd-global-allowed-apps").value = (d.global_allowed_apps || []).join("\n");
 
     const sl = d.soft_landing || {};
     if ($("gd-sl-curfew-warns")) $("gd-sl-curfew-warns").value = (sl.curfew_warning_thresholds_mins || [15, 5, 1]).join(", ");
@@ -1828,6 +2110,8 @@
     d.warning_thresholds_mins = parseNumberCsv($("gd-warn-mins").value, [15, 5, 1]);
     d.count_audio_playback_as_active = $("gd-audio-active").checked;
     d.first_login_transparency_banner = $("gd-banner").checked;
+    d.allow_os_essential_processes = $("gd-allow-os-essential") ? $("gd-allow-os-essential").checked : true;
+    d.global_allowed_apps = $("gd-global-allowed-apps") ? splitLinesOnly($("gd-global-allowed-apps").value) : [];
     d.exempt_admin_accounts = true;
 
     d.soft_landing = {
@@ -2281,10 +2565,114 @@
     state.machinesData = machinesData;
     state.accounts = accountsData.accounts || [];
     state.updatesData = updatesData;
+    state.agentUpdateStatuses = Object.assign(
+      {},
+      machinesData.agent_update_statuses || {},
+      updatesData.agent_update_statuses || {}
+    );
+    const autoUpdCb = $("toggle-auto-update-agents");
+    if (autoUpdCb) {
+      autoUpdCb.checked = Boolean(machinesData.auto_update_on_connect);
+    }
     renderAgentsList();
     renderTamperHistory();
     renderUpdates();
     renderAccountsBindingTable();
+  }
+
+  function compareSemver(a, b) {
+    const parse = (raw) => {
+      const clean = String(raw || "").trim().replace(/^[vV]/, "").split("+")[0];
+      const [core, pre] = clean.split("-");
+      const nums = core.split(".").map((n) => parseInt(n, 10) || 0);
+      return { nums, pre: Boolean(pre) };
+    };
+    const pa = parse(a);
+    const pb = parse(b);
+    const len = Math.max(pa.nums.length, pb.nums.length);
+    for (let i = 0; i < len; i++) {
+      const va = pa.nums[i] || 0;
+      const vb = pb.nums[i] || 0;
+      if (va !== vb) return va > vb ? 1 : -1;
+    }
+    if (pa.pre !== pb.pre) return pa.pre ? -1 : 1;
+    return 0;
+  }
+
+  function machineTargetId(machine) {
+    if (!machine) return null;
+    const os = normalizeOsFamily(machine.os_family);
+    if (!os) return null;
+    const rawArch = String(machine.arch || "").trim().toLowerCase();
+    const arch =
+      rawArch === "aarch64" || rawArch === "arm64"
+        ? "arm64"
+        : rawArch === "x86_64" || rawArch === "x64" || rawArch === "amd64"
+        ? "x64"
+        : os === "macos"
+        ? "arm64"
+        : "x64";
+    return os + "-" + arch;
+  }
+
+  function hasBundledTemplateForTarget(targetId) {
+    if (!targetId || !state.machinesData) return false;
+    const list = state.machinesData.available_targets || [];
+    return list.some((t) => t.id === targetId && t.available);
+  }
+
+  function latestAvailableUpdateForMachine(machine) {
+    if (!machine || !machine.online) return null;
+    const curVer = machine.agent_version || "0.0.0";
+    const targetId = machineTargetId(machine);
+    const serverVer = (state.machinesData && state.machinesData.server_version) || null;
+
+    let best = null;
+    if (serverVer && targetId && hasBundledTemplateForTarget(targetId)) {
+      if (compareSemver(serverVer, curVer) > 0) {
+        best = { source: "bundled", version: serverVer, target: targetId };
+      }
+    }
+
+    const published = (state.updatesData && state.updatesData.updates) || [];
+    published.forEach((u) => {
+      if (targetId && u.target && u.target !== targetId) return;
+      if (compareSemver(u.version, curVer) > 0) {
+        if (!best || compareSemver(u.version, best.version) > 0) {
+          best = { source: "published", version: u.version, target: u.target };
+        }
+      }
+    });
+    return best;
+  }
+
+  async function pushBundledUpdate(machineId) {
+    try {
+      const res = await apiFetch("/api/v1/updates/push-bundled", {
+        method: "POST",
+        body: JSON.stringify({ machine_id: machineId || null }),
+      });
+      const pushed = (res.pushed_machines || []).length;
+      const skipped = (res.skipped_machines || []).length;
+      if (pushed > 0) {
+        showToast(
+          "Pushed bundled v" +
+            res.version +
+            " to " +
+            pushed +
+            " agent(s)" +
+            (skipped > 0 ? " (" + skipped + " skipped)" : "")
+        );
+      } else if (skipped > 0) {
+        const firstReason = res.skipped_machines[0].reason || "skipped";
+        showToast("No updates pushed: " + firstReason);
+      } else {
+        showToast("All online agents are already up to date (v" + res.version + ")");
+      }
+      await Promise.all([loadAgentsTab(), loadAudit()]);
+    } catch (err) {
+      reportErr(err);
+    }
   }
 
   function formatRemainingDuration(totalSecs) {
@@ -2587,6 +2975,46 @@
       }
     }
 
+    // Render 1-click Fleet Update Banner when 1+ online agents can be updated from the server.
+    const fleetBar = $("fleet-update-bar");
+    if (fleetBar) {
+      const outdatedOnline = machines.filter((m) => Boolean(latestAvailableUpdateForMachine(m)));
+      const serverVer = state.machinesData.server_version || "";
+      if (outdatedOnline.length > 0 && state.parent && state.parent.role === "admin") {
+        fleetBar.textContent = "";
+        const info = el("div", { className: "stack", style: "gap:0.15rem;" });
+        info.appendChild(
+          el(
+            "strong",
+            null,
+            outdatedOnline.length +
+              " online agent" +
+              (outdatedOnline.length === 1 ? "" : "s") +
+              " can be updated" +
+              (serverVer ? " to v" + serverVer : "")
+          )
+        );
+        info.appendChild(
+          el(
+            "span",
+            { className: "muted" },
+            outdatedOnline.map((m) => m.machine_id + " (v" + (m.agent_version || "?") + ")").join(", ")
+          )
+        );
+        fleetBar.appendChild(info);
+        const btnAll = el(
+          "button",
+          { type: "button", className: "btn btn-primary btn-sm" },
+          "Update All Outdated Agents"
+        );
+        btnAll.onclick = () => pushBundledUpdate(null);
+        fleetBar.appendChild(btnAll);
+        fleetBar.classList.remove("hidden");
+      } else {
+        fleetBar.classList.add("hidden");
+      }
+    }
+
     if (keys.length === 0 && machines.length === 0) {
       container.appendChild(
         el("div", { className: "muted" }, "No machines enrolled yet. Use the form above to build a server-signed client executable.")
@@ -2662,17 +3090,45 @@
       right.appendChild(el("span", { className: "muted" }, "Seen: " + formatEpoch(live ? live.last_seen_epoch : k.last_seen_epoch)));
       if (state.parent && state.parent.role === "admin") {
         if (!isFleet && live && live.online) {
-          const rcLink = el(
-            "a",
-            {
-              className: "btn btn-primary btn-sm",
-              href: "/remote.html?machine=" + encodeURIComponent(machineId),
-              target: "_blank",
-              rel: "noopener",
-            },
+          const availUpd = latestAvailableUpdateForMachine(live);
+          if (availUpd) {
+            const updBtn = el(
+              "button",
+              { type: "button", className: "btn btn-success btn-sm" },
+              "Update to v" + availUpd.version
+            );
+            updBtn.onclick = async () => {
+              updBtn.disabled = true;
+              try {
+                if (availUpd.source === "bundled") {
+                  await pushBundledUpdate(machineId);
+                } else {
+                  await apiFetch("/api/v1/updates/" + encodeURIComponent(availUpd.version) + "/push", {
+                    method: "POST",
+                    body: JSON.stringify({
+                      machine_id: machineId,
+                      target: availUpd.target,
+                      inline_payload: true,
+                    }),
+                  });
+                  showToast("Pushed v" + availUpd.version + " to " + machineId);
+                  await Promise.all([loadAgentsTab(), loadAudit()]);
+                }
+              } catch (err) {
+                updBtn.disabled = false;
+                reportErr(err);
+              }
+            };
+            right.appendChild(updBtn);
+          }
+
+          const rcBtn = el(
+            "button",
+            { type: "button", className: "btn btn-primary btn-sm" },
             "Remote Control"
           );
-          right.appendChild(rcLink);
+          rcBtn.onclick = () => openRemoteControlForMachine(machineId);
+          right.appendChild(rcBtn);
         }
         if (!k.revoked) {
           const revBtn = el("button", { type: "button", className: "btn btn-warn btn-sm" }, "Revoke Key");
@@ -2707,6 +3163,28 @@
       if (k.last_hostname) metaLine += " | Host: " + k.last_hostname;
       if (isFleet && expEpoch !== null) metaLine += " | Expires: " + formatEpoch(expEpoch);
       card.appendChild(el("div", { className: "muted mono-inline" }, metaLine));
+
+      const updStatus = !isFleet ? state.agentUpdateStatuses[machineId] : null;
+      if (updStatus) {
+        const bannerKind =
+          updStatus.stage === "failed"
+            ? "error"
+            : updStatus.stage === "completed"
+            ? "info"
+            : "warn";
+        card.appendChild(
+          el(
+            "div",
+            { className: "alert-banner " + bannerKind, style: "font-size:0.8rem;" },
+            "Update (" +
+              updStatus.stage +
+              (updStatus.version ? " · v" + updStatus.version : "") +
+              "): " +
+              (updStatus.detail || "") +
+              (updStatus.updated_at ? " · " + formatEpoch(updStatus.updated_at) : "")
+          )
+        );
+      }
 
       if (isFleet) {
         if (noExpiryActive || activeOver7d) {
@@ -2878,10 +3356,44 @@
         }
         card.appendChild(ldBar);
 
-        // Nested discovered accounts for this PC
+        // Nested discovered accounts for this PC — collapsed by default when no new assignments are needed.
         if (pcAccounts.length === 0) {
           card.appendChild(el("div", { className: "muted" }, "No local accounts reported by this agent yet."));
         } else {
+          const unassignedCount = pcAccounts.filter((a) => a.status === "unassigned").length;
+          const boundCount = pcAccounts.filter((a) => a.status === "bound").length;
+          const exemptCount = pcAccounts.filter((a) => a.status === "exempt_admin").length;
+          const ignoredCount = pcAccounts.filter((a) => a.status === "ignored").length;
+
+          const hasPref = Object.prototype.hasOwnProperty.call(state.agentAccountsOpen, machineId);
+          const shouldOpen = hasPref ? Boolean(state.agentAccountsOpen[machineId]) : unassignedCount > 0;
+
+          const det = el("details", { className: "agent-accounts-details" });
+          if (shouldOpen) det.open = true;
+          det.addEventListener("toggle", () => {
+            state.agentAccountsOpen[machineId] = det.open;
+          });
+
+          const summary = el("summary");
+          const sumLeft = el("div", { className: "inline-cluster" });
+          sumLeft.appendChild(el("span", { className: "agent-accounts-chevron", "aria-hidden": "true" }, "▸"));
+          sumLeft.appendChild(el("span", null, "User Accounts (" + pcAccounts.length + ")"));
+          if (unassignedCount > 0) {
+            sumLeft.appendChild(
+              el("span", { className: "badge warn" }, unassignedCount + " unassigned — action needed")
+            );
+          } else {
+            sumLeft.appendChild(el("span", { className: "badge ok" }, "All assigned"));
+          }
+          summary.appendChild(sumLeft);
+
+          const sumRight = el("div", { className: "inline-cluster" });
+          if (boundCount > 0) sumRight.appendChild(el("span", { className: "badge info" }, boundCount + " bound"));
+          if (exemptCount > 0) sumRight.appendChild(el("span", { className: "badge" }, exemptCount + " exempt admin"));
+          if (ignoredCount > 0) sumRight.appendChild(el("span", { className: "badge" }, ignoredCount + " ignored"));
+          summary.appendChild(sumRight);
+          det.appendChild(summary);
+
           const wrap = el("div", { className: "table-wrap" });
           const tbl = el("table");
           const thead = el("thead");
@@ -2890,8 +3402,11 @@
           thead.appendChild(htr);
           tbl.appendChild(thead);
 
+          const rank = { unassigned: 0, bound: 1, exempt_admin: 2, ignored: 3 };
+          const sortedPcAccts = pcAccounts.slice().sort((a, b) => (rank[a.status] ?? 9) - (rank[b.status] ?? 9));
+
           const tb = el("tbody");
-          pcAccounts.forEach((acct) => {
+          sortedPcAccts.forEach((acct) => {
             const tr = el("tr");
             tr.appendChild(el("td", null, acct.username));
             tr.appendChild(el("td", { className: "mono-inline" }, acct.os_user_id));
@@ -2903,7 +3418,8 @@
           });
           tbl.appendChild(tb);
           wrap.appendChild(tbl);
-          card.appendChild(wrap);
+          det.appendChild(wrap);
+          card.appendChild(det);
         }
       }
 
@@ -2961,7 +3477,29 @@
   function renderUpdates() {
     if (!state.updatesData) return;
     const pk = state.updatesData.signing_pubkey_hex || "";
+    const serverVer = state.updatesData.server_version || "—";
+    if ($("updates-server-ver-badge")) {
+      $("updates-server-ver-badge").textContent = "Server Bundled: v" + serverVer;
+    }
     $("updates-pubkey-badge").textContent = "Ed25519 PubKey: " + (pk ? pk.slice(0, 16) + "..." : "—");
+
+    const targetsBox = $("bundled-targets-badges");
+    if (targetsBox) {
+      targetsBox.textContent = "";
+      const targets = state.updatesData.bundled_targets || (state.machinesData && state.machinesData.available_targets) || [];
+      const avail = targets.filter((t) => t.available);
+      if (avail.length === 0) {
+        targetsBox.appendChild(
+          el("span", { className: "muted" }, "No bundled guard-agent templates found — place binaries in <data_dir>/templates/ or upload manually below.")
+        );
+      } else {
+        avail.forEach((t) => {
+          targetsBox.appendChild(
+            el("span", { className: "badge ok" }, t.id + " (" + formatBytes(t.embedded_compressed_bytes) + " gz)")
+          );
+        });
+      }
+    }
 
     const tbody = $("updates-tbody");
     tbody.textContent = "";
@@ -3030,6 +3568,240 @@
       tr.appendChild(tdPush);
       tbody.appendChild(tr);
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // VIEW 5B: REMOTE CONTROL LIVE VIEW (SINGLE CONTROL + LIVE WALL)
+  // -------------------------------------------------------------------------
+
+  function openRemoteControlForMachine(machineId) {
+    state.remoteMode = "single";
+    state.remoteSelectedMachine = machineId;
+    switchTab("remote");
+  }
+
+  function teardownRemoteStreams() {
+    const frame = $("remote-live-frame");
+    if (frame) {
+      frame.removeAttribute("src");
+      delete frame.dataset.machine;
+      frame.classList.add("hidden");
+    }
+    const wall = $("remote-wall-grid");
+    if (wall) {
+      wall.textContent = "";
+    }
+    const empty = $("remote-empty-state");
+    if (empty) empty.classList.remove("hidden");
+    const pop = $("btn-remote-popout");
+    if (pop) pop.classList.add("hidden");
+    const disc = $("btn-remote-disconnect");
+    if (disc) disc.classList.add("hidden");
+  }
+
+  async function loadRemoteTab() {
+    const machinesData = await apiFetch("/api/v1/machines");
+    state.machinesData = machinesData;
+    renderRemoteTab();
+  }
+
+  function renderRemoteTab() {
+    if (state.activeTab !== "remote" || !state.machinesData) return;
+    const machines = (state.machinesData.machines || []).slice();
+    const liveStatuses = state.machinesData.live_kid_statuses || {};
+
+    // Online machines first, then alphabetically.
+    machines.sort((a, b) => {
+      if (Boolean(a.online) !== Boolean(b.online)) return a.online ? -1 : 1;
+      return String(a.machine_id).localeCompare(String(b.machine_id));
+    });
+    const onlineMachines = machines.filter((m) => m.online);
+    setNavBadge("nav-remote-badge", onlineMachines.length);
+
+    if ($("remote-online-summary")) {
+      $("remote-online-summary").textContent = onlineMachines.length + " online";
+    }
+
+    document.querySelectorAll("[data-remote-mode]").forEach((chip) => {
+      chip.classList.toggle("active", chip.dataset.remoteMode === state.remoteMode);
+    });
+
+    const singleLayout = $("remote-single-layout");
+    const wallGrid = $("remote-wall-grid");
+    const frame = $("remote-live-frame");
+    const empty = $("remote-empty-state");
+    const popBtn = $("btn-remote-popout");
+    const discBtn = $("btn-remote-disconnect");
+
+    if (state.remoteMode === "wall") {
+      // Unmount single-control iframe before opening wall streams so machines aren't double-claimed.
+      if (frame && frame.getAttribute("src")) {
+        frame.removeAttribute("src");
+        delete frame.dataset.machine;
+        frame.classList.add("hidden");
+      }
+      singleLayout.classList.add("hidden");
+      wallGrid.classList.remove("hidden");
+      popBtn.classList.add("hidden");
+      discBtn.classList.add("hidden");
+
+      if (onlineMachines.length === 0) {
+        wallGrid.textContent = "";
+        wallGrid.appendChild(
+          el("div", { className: "muted", style: "padding:1.5rem;" }, "No online agents available for Live Wall.")
+        );
+        return;
+      }
+
+      // Preserve existing wall tiles for already-online machines so live streams don't flicker on refresh.
+      const onlineIds = new Set(onlineMachines.map((m) => m.machine_id));
+      Array.from(wallGrid.children).forEach((child) => {
+        if (!child.dataset || !onlineIds.has(child.dataset.wallMachine)) {
+          child.remove();
+        }
+      });
+
+      onlineMachines.forEach((m) => {
+        const existing = wallGrid.querySelector('[data-wall-machine="' + m.machine_id.replace(/"/g, '\\"') + '"]');
+        if (existing) return;
+
+        const tile = el("div", { className: "rc-wall-tile" });
+        tile.dataset.wallMachine = m.machine_id;
+
+        const head = el("div", { className: "rc-wall-tile-head" });
+        const left = el("div", { className: "inline-cluster" });
+        left.appendChild(el("span", { className: "status-pill online" }, "Live"));
+        left.appendChild(el("strong", null, m.machine_id));
+        if (m.os_family) left.appendChild(createOsBadge(m.os_family, m.arch));
+        const kids = liveStatuses[m.machine_id] || [];
+        if (kids.length > 0 && kids[0].active_app) {
+          left.appendChild(el("span", { className: "badge info" }, kids[0].profile_id + " · " + kids[0].active_app));
+        }
+        head.appendChild(left);
+
+        const acts = el("div", { className: "inline-cluster" });
+        const takeBtn = el("button", { type: "button", className: "btn btn-primary btn-sm" }, "Take Control");
+        takeBtn.onclick = () => {
+          wallGrid.textContent = "";
+          state.remoteMode = "single";
+          state.remoteSelectedMachine = m.machine_id;
+          renderRemoteTab();
+        };
+        acts.appendChild(takeBtn);
+        const popLink = el(
+          "a",
+          {
+            className: "btn btn-secondary btn-sm",
+            href: "/remote.html?machine=" + encodeURIComponent(m.machine_id) + "&autostart=1",
+            target: "_blank",
+            rel: "noopener",
+          },
+          "Pop Out"
+        );
+        acts.appendChild(popLink);
+        head.appendChild(acts);
+        tile.appendChild(head);
+
+        const tileFrame = el("iframe", {
+          className: "rc-wall-frame",
+          title: "Live preview of " + m.machine_id,
+          src:
+            "/remote.html?machine=" +
+            encodeURIComponent(m.machine_id) +
+            "&embed=1&autostart=1&viewonly=1&fps=5&quality=55&scale=1280",
+        });
+        tile.appendChild(tileFrame);
+        wallGrid.appendChild(tile);
+      });
+      return;
+    }
+
+    // Single Live Control mode
+    if (wallGrid.children.length > 0) {
+      wallGrid.textContent = "";
+    }
+    wallGrid.classList.add("hidden");
+    singleLayout.classList.remove("hidden");
+
+    // Auto-select first online machine if none selected yet.
+    if (
+      state.remoteSelectedMachine &&
+      !onlineMachines.some((m) => m.machine_id === state.remoteSelectedMachine)
+    ) {
+      // Keep selection if user explicitly disconnected or machine went offline, otherwise clear frame.
+      if (frame && frame.dataset.machine === state.remoteSelectedMachine) {
+        frame.removeAttribute("src");
+        delete frame.dataset.machine;
+        frame.classList.add("hidden");
+      }
+      state.remoteSelectedMachine = null;
+    }
+    if (!state.remoteSelectedMachine && onlineMachines.length > 0) {
+      state.remoteSelectedMachine = onlineMachines[0].machine_id;
+    }
+
+    const devList = $("remote-device-list");
+    devList.textContent = "";
+    if (machines.length === 0) {
+      devList.appendChild(el("div", { className: "muted" }, "No enrolled machines yet."));
+    } else {
+      machines.forEach((m) => {
+        const isSelected = m.machine_id === state.remoteSelectedMachine;
+        const btn = el("button", {
+          type: "button",
+          className: "rc-device-item" + (isSelected ? " active" : ""),
+          disabled: !m.online,
+        });
+        const top = el("div", { className: "row-between" });
+        top.appendChild(el("strong", null, m.machine_id));
+        top.appendChild(
+          el("span", { className: "status-pill " + (m.online ? "online" : "offline") }, m.online ? "Online" : "Offline")
+        );
+        btn.appendChild(top);
+
+        const meta = el("div", { className: "inline-cluster" });
+        if (m.os_family) meta.appendChild(createOsBadge(m.os_family, m.arch));
+        meta.appendChild(el("span", { className: "muted" }, "v" + (m.agent_version || "—")));
+        btn.appendChild(meta);
+
+        const kids = liveStatuses[m.machine_id] || [];
+        if (kids.length > 0) {
+          const kLine = kids
+            .map((k) => k.profile_id + (k.active_app ? " · " + k.active_app : ""))
+            .join(", ");
+          btn.appendChild(el("div", { className: "muted", style: "font-size:0.78rem;" }, kLine));
+        }
+
+        if (m.online) {
+          btn.onclick = () => {
+            state.remoteSelectedMachine = m.machine_id;
+            renderRemoteTab();
+          };
+        }
+        devList.appendChild(btn);
+      });
+    }
+
+    if (state.remoteSelectedMachine) {
+      const mid = state.remoteSelectedMachine;
+      empty.classList.add("hidden");
+      frame.classList.remove("hidden");
+      popBtn.href = "/remote.html?machine=" + encodeURIComponent(mid) + "&autostart=1";
+      popBtn.classList.remove("hidden");
+      discBtn.classList.remove("hidden");
+      if (frame.dataset.machine !== mid) {
+        frame.dataset.machine = mid;
+        frame.src =
+          "/remote.html?machine=" + encodeURIComponent(mid) + "&embed=1&autostart=1";
+      }
+    } else {
+      frame.removeAttribute("src");
+      delete frame.dataset.machine;
+      frame.classList.add("hidden");
+      empty.classList.remove("hidden");
+      popBtn.classList.add("hidden");
+      discBtn.classList.add("hidden");
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -3185,10 +3957,107 @@
       renderAlerts();
     });
 
+    if ($("alert-group-similar")) {
+      $("alert-group-similar").addEventListener("change", (ev) => {
+        state.groupSimilarAlerts = ev.target.checked;
+        renderAlerts();
+      });
+    }
+
     $("alert-unacked-only").addEventListener("change", (ev) => {
       state.unackedOnly = ev.target.checked;
       renderAlerts();
     });
+
+    if ($("btn-export-alerts-csv")) {
+      $("btn-export-alerts-csv").addEventListener("click", () => exportAlertsLog("csv"));
+    }
+    if ($("btn-export-alerts-json")) {
+      $("btn-export-alerts-json").addEventListener("click", () => exportAlertsLog("json"));
+    }
+
+    // Permanently Approve Exe modal wiring
+    const closeApproveExeModal = () => $("approve-exe-modal").classList.add("hidden");
+    if ($("btn-close-approve-exe-modal")) {
+      $("btn-close-approve-exe-modal").addEventListener("click", closeApproveExeModal);
+    }
+    if ($("btn-cancel-approve-exe")) {
+      $("btn-cancel-approve-exe").addEventListener("click", closeApproveExeModal);
+    }
+    if ($("approve-exe-form")) {
+      $("approve-exe-form").addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const alertId = $("approve-exe-alert-id").value;
+        try {
+          const res = await apiFetch("/api/v1/alerts/" + encodeURIComponent(alertId) + "/approve-exe", {
+            method: "POST",
+            body: JSON.stringify({
+              scope: $("approve-exe-scope").value,
+              match_mode: $("approve-exe-match").value,
+              include_homework: $("approve-exe-homework").checked,
+              acknowledge_matching: $("approve-exe-ack-all").checked,
+            }),
+          });
+          closeApproveExeModal();
+          showToast(
+            "Approved " +
+              res.pattern +
+              " (" +
+              res.scope +
+              ", pushed to " +
+              (res.pushed_machines || []).length +
+              " agent(s), dismissed " +
+              (res.acknowledged_count || 0) +
+              " alert(s))"
+          );
+          await Promise.all([loadAlertsAndSnapshots(), loadPolicyAndRules(), loadOverview(), loadAudit()]);
+        } catch (err) {
+          reportErr(err);
+        }
+      });
+    }
+
+    // Agents: Auto-update on connect toggle & 1-click Bundled Update All
+    if ($("toggle-auto-update-agents")) {
+      $("toggle-auto-update-agents").addEventListener("change", async (ev) => {
+        const enabled = ev.target.checked;
+        try {
+          await apiFetch("/api/v1/updates/auto-update", {
+            method: "POST",
+            body: JSON.stringify({ enabled }),
+          });
+          showToast(
+            enabled
+              ? "Auto-update outdated agents on connect enabled"
+              : "Auto-update on connect disabled"
+          );
+          await loadAudit();
+        } catch (err) {
+          ev.target.checked = !enabled;
+          reportErr(err);
+        }
+      });
+    }
+    if ($("btn-push-bundled-all")) {
+      $("btn-push-bundled-all").addEventListener("click", () => pushBundledUpdate(null));
+    }
+
+    // Remote Control Live View mode switcher & disconnect button
+    document.querySelectorAll("[data-remote-mode]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const nextMode = chip.dataset.remoteMode;
+        if (nextMode === state.remoteMode) return;
+        state.remoteMode = nextMode;
+        renderRemoteTab();
+      });
+    });
+    if ($("btn-remote-disconnect")) {
+      $("btn-remote-disconnect").addEventListener("click", () => {
+        state.remoteSelectedMachine = null;
+        teardownRemoteStreams();
+        renderRemoteTab();
+      });
+    }
 
     $("btn-refresh").addEventListener("click", () => {
       refreshAll().then(() => showToast("Refreshed")).catch(reportErr);

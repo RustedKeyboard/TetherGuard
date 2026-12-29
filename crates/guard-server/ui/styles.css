@@ -748,3 +748,201 @@ th { color: var(--muted); font-weight: 600; }
   color: var(--muted);
   line-height: 1.3;
 }
+
+/* ------------------------------------------------------------------------- */
+/* Grouped Alerts, Fleet Updates, Collapsible Accounts & Remote Live View    */
+/* ------------------------------------------------------------------------- */
+.nav-badge.ok {
+  background: var(--success);
+  color: #052e16;
+}
+
+.alert-count-badge {
+  background: rgba(56, 189, 248, 0.2);
+  color: var(--primary);
+  border-color: rgba(56, 189, 248, 0.55);
+  font-weight: 700;
+}
+
+.alert-group-children {
+  margin-top: 0.35rem;
+  padding-top: 0.55rem;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.alert-child-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+  padding: 0.42rem 0.65rem;
+  border-radius: 7px;
+  background: var(--surface-3);
+  border: 1px solid rgba(51, 65, 85, 0.75);
+  font-size: 0.82rem;
+}
+.alert-child-row.acked {
+  opacity: 0.62;
+}
+
+.fleet-update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.85rem;
+  flex-wrap: wrap;
+  padding: 0.75rem 1rem;
+  border-radius: 9px;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.5);
+}
+
+.agent-accounts-details {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.45);
+  padding: 0.55rem 0.75rem;
+}
+.agent-accounts-details > summary {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+  list-style: none;
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+.agent-accounts-details > summary::-webkit-details-marker {
+  display: none;
+}
+.agent-accounts-chevron {
+  display: inline-block;
+  width: 1rem;
+  color: var(--muted);
+  transition: transform 0.15s ease;
+}
+.agent-accounts-details[open] .agent-accounts-chevron {
+  transform: rotate(90deg);
+}
+.agent-accounts-details[open] > summary {
+  margin-bottom: 0.55rem;
+  padding-bottom: 0.45rem;
+  border-bottom: 1px solid var(--border);
+}
+
+/* Embedded Remote Control Live View */
+.rc-live-card {
+  min-height: calc(100vh - 140px);
+}
+.rc-live-layout {
+  display: grid;
+  grid-template-columns: 260px minmax(0, 1fr);
+  gap: 0.9rem;
+  flex: 1;
+  min-height: calc(100vh - 235px);
+}
+@media (max-width: 1020px) {
+  .rc-live-layout {
+    grid-template-columns: 1fr;
+  }
+}
+.rc-device-tree {
+  background: var(--surface-3);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 0.7rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  overflow-y: auto;
+  max-height: calc(100vh - 235px);
+}
+.rc-device-item {
+  width: 100%;
+  text-align: left;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.6rem 0.7rem;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  transition: border-color 0.15s, background 0.15s;
+}
+.rc-device-item:hover:not(:disabled) {
+  border-color: var(--primary);
+  background: #243247;
+}
+.rc-device-item.active {
+  border-color: var(--primary);
+  background: rgba(56, 189, 248, 0.16);
+}
+.rc-device-item:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+.rc-live-stage {
+  position: relative;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  overflow: hidden;
+  background: #05070a;
+  display: flex;
+  flex-direction: column;
+  min-height: calc(100vh - 235px);
+}
+.rc-live-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 2rem;
+  text-align: center;
+}
+.rc-live-iframe {
+  width: 100%;
+  flex: 1;
+  min-height: calc(100vh - 235px);
+  border: none;
+  background: #05070a;
+}
+.rc-wall-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+  gap: 1rem;
+}
+.rc-wall-tile {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.rc-wall-tile-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.55rem 0.75rem;
+  background: var(--surface-3);
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+.rc-wall-frame {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border: none;
+  background: #020409;
+  display: block;
+}

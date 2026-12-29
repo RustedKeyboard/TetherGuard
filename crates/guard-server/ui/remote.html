@@ -276,13 +276,24 @@
     .rc-hidden {
       display: none !important;
     }
+    body.rc-embed .rc-topbar {
+      padding: 0.35rem 0.65rem;
+    }
+    body.rc-viewonly .rc-topbar,
+    body.rc-viewonly .rc-toolbar,
+    body.rc-viewonly .rc-clipbar {
+      display: none !important;
+    }
+    body.rc-viewonly .rc-stage {
+      background: #020409;
+    }
   </style>
 </head>
 <body>
   <div class="rc-shell">
     <header class="rc-topbar">
       <div class="rc-left">
-        <a href="/" class="btn btn-secondary btn-sm">&larr; Dashboard</a>
+        <a id="rc-back-link" href="/" class="btn btn-secondary btn-sm">&larr; Dashboard</a>
         <span class="rc-title" id="hdr-machine">Remote Control</span>
         <span class="badge" id="hdr-os" style="display:none;"></span>
         <span class="status-pill offline" id="hdr-status">Connecting...</span>

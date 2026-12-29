@@ -1,6 +1,6 @@
 [package]
 name = "guard-server"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "TetherGuard self-contained control-plane server, embedded web UI, mTLS tunnel, and optional adapters"
 license = "AGPL-3.0-only"

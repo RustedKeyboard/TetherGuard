@@ -29,6 +29,7 @@ const KEY_OFFLINE_TOTP: &str = "offline_totp_secret";
 const KEY_SIGNING_KEY_PKCS8: &str = "parent_ed25519_pkcs8_b64";
 const KEY_LAST_WEEKLY_DIGEST_EPOCH: &str = "weekly_digest_last_sent_epoch";
 const KEY_LOCKDOWN_STATUSES: &str = "machine_lockdown_statuses_json";
+const KEY_AUTO_UPDATE_ON_CONNECT: &str = "auto_update_agents_on_connect";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ParentRecord {
@@ -674,6 +675,25 @@ impl ServerStore {
             Some(b) => Ok(serde_json::from_slice(&b)?),
             None => Ok(HashMap::new()),
         }
+    }
+
+    pub fn load_auto_update_on_connect(&self) -> Result<bool, ServerError> {
+        match self.get_kv(KEY_AUTO_UPDATE_ON_CONNECT)? {
+            Some(b) => Ok(b == b"1" || b.eq_ignore_ascii_case(b"true")),
+            None => Ok(false),
+        }
+    }
+
+    pub fn save_auto_update_on_connect(
+        &self,
+        enabled: bool,
+        now_epoch: u64,
+    ) -> Result<(), ServerError> {
+        self.put_kv(
+            KEY_AUTO_UPDATE_ON_CONNECT,
+            if enabled { b"1" } else { b"0" },
+            now_epoch,
+        )
     }
 
     // ------------------------------------------------------------------------
@@ -1440,6 +1460,184 @@ impl ServerStore {
             params![id, actor_name],
         )?;
         Ok(changed > 0)
+    }
+
+    /// List alert events filtered by optional severity, event_kind, and unacknowledged status,
+    /// supporting up to 5,000 records (for CSV/JSON log exports).
+    pub fn list_alert_events_filtered(
+        &self,
+        severity: Option<Severity>,
+        event_kind: Option<&str>,
+        unacked_only: bool,
+        limit: usize,
+    ) -> Result<Vec<AlertEventRecord>, ServerError> {
+        let sev_filter = severity.map(severity_to_str);
+        let kind_filter = event_kind
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, machine_id, profile_id, event_kind, severity, rule_id, alert_id, created_at, acknowledged, acked_by, payload_enc
+             FROM events_alerts
+             WHERE (?1 IS NULL OR LOWER(severity) = LOWER(?1))
+               AND (?2 IS NULL OR event_kind = ?2)
+               AND (?3 = 0 OR acknowledged = 0)
+             ORDER BY id DESC
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                sev_filter,
+                kind_filter,
+                if unacked_only { 1i64 } else { 0i64 },
+                limit.clamp(1, 5000) as i64,
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Vec<u8>>(10)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                id,
+                machine_id,
+                profile_id,
+                event_kind,
+                sev_str,
+                rule_id,
+                alert_id,
+                created_at,
+                acked,
+                acked_by,
+                blob,
+            ) = row?;
+            let plain = self.open_bytes(AAD_EVENT, &blob)?;
+            let payload_json: serde_json::Value = serde_json::from_slice(&plain)?;
+            out.push(AlertEventRecord {
+                id,
+                machine_id,
+                profile_id,
+                event_kind,
+                severity: str_to_severity(&sev_str),
+                rule_id,
+                alert_id,
+                created_at: created_at.max(0) as u64,
+                acknowledged: acked != 0,
+                acked_by,
+                payload_json,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Atomically acknowledge multiple alert IDs in a single transaction.
+    pub fn acknowledge_alerts_batch(
+        &self,
+        ids: &[i64],
+        actor_name: &str,
+    ) -> Result<usize, ServerError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE events_alerts SET acknowledged = 1, acked_by = ?2 WHERE id = ?1 AND acknowledged = 0",
+            )?;
+            for &id in ids {
+                count += stmt.execute(params![id, actor_name])?;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// Acknowledge all unacknowledged executable-block alerts matching `(profile_id, exe_path/app_name)`
+    /// (or across all profiles when `profile_id` is `None`, e.g. for global approval).
+    pub fn acknowledge_matching_exe_alerts(
+        &self,
+        profile_id: Option<&str>,
+        exe_path: Option<&str>,
+        app_name: Option<&str>,
+        actor_name: &str,
+    ) -> Result<usize, ServerError> {
+        let target_path = exe_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.replace('\\', "/").to_ascii_lowercase());
+        let target_base = app_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .or_else(|| {
+                exe_path
+                    .map(guard_policy::extract_basename)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_lowercase())
+            });
+        if target_path.is_none() && target_base.is_none() {
+            return Ok(0);
+        }
+
+        let candidates = self.list_alert_events_filtered(None, None, true, 5000)?;
+        let mut matching_ids = Vec::new();
+        for ev in candidates {
+            if !matches!(
+                ev.event_kind.as_str(),
+                "AppBlocked" | "AppSoftWarn" | "InstallBlocked"
+            ) {
+                continue;
+            }
+            if let Some(pid) = profile_id {
+                if ev.profile_id.as_deref() != Some(pid) {
+                    continue;
+                }
+            }
+            let p = &ev.payload_json;
+            let ev_path = p
+                .get("exe_path")
+                .or_else(|| p.get("file_path"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().replace('\\', "/").to_ascii_lowercase());
+            let ev_base = p
+                .get("app_name")
+                .or_else(|| p.get("file_name"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .or_else(|| {
+                    ev_path
+                        .as_deref()
+                        .map(guard_policy::extract_basename)
+                        .map(|s| s.to_ascii_lowercase())
+                });
+
+            let matched = match (&target_path, &ev_path) {
+                (Some(tp), Some(ep)) => tp == ep,
+                _ => match (&target_base, &ev_base) {
+                    (Some(tb), Some(eb)) => tb == eb,
+                    _ => false,
+                },
+            };
+            if matched {
+                matching_ids.push(ev.id);
+            }
+        }
+        self.acknowledge_alerts_batch(&matching_ids, actor_name)
     }
 
     /// Encrypt raw JPEG snapshot bytes with `MasterKey` + alert-bound AAD and write `<safe_id>.enc` to disk.

@@ -778,6 +778,8 @@ fn default_empty_policy() -> PolicyDocument {
             },
             soft_landing: SoftLandingConfig::default(),
             tamper_detection: TamperDetectionConfig::default(),
+            allow_os_essential_processes: true,
+            global_allowed_apps: vec![],
         },
         service_bundles: Default::default(),
         profiles: vec![],

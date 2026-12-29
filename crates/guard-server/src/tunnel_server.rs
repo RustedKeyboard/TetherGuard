@@ -1,7 +1,7 @@
 use crate::auth::now_unix_epoch;
 use crate::error::ServerError;
 use crate::event_bus::{DomainEventKind, ServerEvent};
-use crate::state::AppState;
+use crate::state::{AgentUpdateStatusView, AppState};
 use crate::storage::{
     str_to_severity, DiscoveredAccountRecord, MachineRecord, ProfileDailyPool,
 };
@@ -10,9 +10,10 @@ use base64::Engine;
 use guard_policy::{
     bind_discovered_account, evaluate_budget, extract_basename, find_account_override,
     is_default_windows_system_or_builtin_account, is_exempt_admin_or_system, normalize_sid,
-    AllowInstallsClaims, BindOutcome, DnsProxyConfig, GuardAgentEvent, GuardServerCommand,
-    HardwareControlsConfig, KidProfile, LocalDate, OutboxEvent, PolicyDocument, ReportedAccount,
-    Severity, SignedAgentUpdate, SignedAllowInstallsToken,
+    parse_update_target, AgentUpdateManifest, AllowInstallsClaims, BindOutcome, DnsProxyConfig,
+    GuardAgentEvent, GuardServerCommand, HardwareControlsConfig, KidProfile, LocalDate,
+    OutboxEvent, PolicyDocument, ReportedAccount, Severity, SignedAgentUpdate,
+    SignedAllowInstallsToken,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -599,6 +600,7 @@ pub async fn handle_inspected_tunnel(
                     })
                     .await;
 
+                let prev_machine = state.store.get_machine(&machine_id).ok().flatten();
                 let rec = MachineRecord {
                     machine_id: machine_id.clone(),
                     group_id: inspected.group_id.clone(),
@@ -608,17 +610,48 @@ pub async fn handle_inspected_tunnel(
                     last_seen_epoch: now,
                     online: true,
                     offline_alerted: false,
-                    os_family: None,
-                    arch: None,
+                    os_family: prev_machine.as_ref().and_then(|m| m.os_family),
+                    arch: prev_machine.and_then(|m| m.arch),
                 };
                 let _ = state.store.upsert_machine(&rec);
                 state.event_bus.publish(ServerEvent::MachineStatusChanged {
                     machine_id: machine_id.clone(),
                     online: true,
-                    agent_version,
+                    agent_version: agent_version.clone(),
                     active_revision_id: active_revision_id.clone(),
                     last_seen_epoch: now,
                 });
+
+                // Mark any in-flight agent update as completed once the agent reconnects on the target version.
+                {
+                    let mut statuses = state.agent_update_statuses.write().await;
+                    let completed = statuses.get(&machine_id).is_some_and(|st| {
+                        matches!(st.stage.as_str(), "pushing" | "verifying" | "restarting")
+                            && st
+                                .version
+                                .as_deref()
+                                .is_some_and(|v| compare_semver_versions(&agent_version, v) != std::cmp::Ordering::Less)
+                    });
+                    if completed {
+                        let done_view = AgentUpdateStatusView {
+                            machine_id: machine_id.clone(),
+                            version: Some(agent_version.clone()),
+                            stage: "completed".to_string(),
+                            ok: true,
+                            detail: format!("Agent updated and reconnected on v{}", agent_version),
+                            updated_at: now,
+                        };
+                        statuses.insert(machine_id.clone(), done_view.clone());
+                        state.event_bus.publish(ServerEvent::AgentUpdateStatus {
+                            machine_id: done_view.machine_id,
+                            version: done_view.version,
+                            stage: done_view.stage,
+                            ok: done_view.ok,
+                            detail: done_view.detail,
+                            updated_at: done_view.updated_at,
+                        });
+                    }
+                }
 
                 // Always push authoritative server UTC time, offline TOTP secret, and TOFU Ed25519 pubkey on Hello.
                 let _ = cmd_tx
@@ -696,6 +729,9 @@ pub async fn handle_inspected_tunnel(
                         }
                     }
                 }
+
+                // Trigger optional auto-update on connect if enabled and OS/arch are already known.
+                maybe_spawn_auto_update_on_connect(&state, &machine_id);
             }
             GuardAgentEvent::AccountInventory {
                 machine_id,
@@ -763,6 +799,8 @@ pub async fn handle_inspected_tunnel(
                         );
                     }
                 }
+                // Also evaluate optional auto-update now that OS/arch metadata are populated.
+                maybe_spawn_auto_update_on_connect(&state, &effective_mid);
             }
             GuardAgentEvent::Heartbeat {
                 machine_id,
@@ -872,6 +910,60 @@ pub async fn handle_inspected_tunnel(
                     detail = %detail,
                     "Received GuardAgentEvent::CommandAck"
                 );
+                if matches!(
+                    command.as_str(),
+                    "agent_update_available" | "agent_update_chunk"
+                ) {
+                    if let Some(ref mid) = bound_machine_id {
+                        let now = now_unix_epoch();
+                        let stage = if !ok {
+                            "failed"
+                        } else if detail.to_ascii_lowercase().contains("restarting") {
+                            "restarting"
+                        } else {
+                            "verifying"
+                        };
+                        let prev_ver = {
+                            let statuses = state.agent_update_statuses.read().await;
+                            statuses.get(mid).and_then(|s| s.version.clone())
+                        };
+                        let view = AgentUpdateStatusView {
+                            machine_id: mid.clone(),
+                            version: prev_ver.clone(),
+                            stage: stage.to_string(),
+                            ok,
+                            detail: detail.clone(),
+                            updated_at: now,
+                        };
+                        {
+                            let mut statuses = state.agent_update_statuses.write().await;
+                            statuses.insert(mid.clone(), view.clone());
+                        }
+                        state.event_bus.publish(ServerEvent::AgentUpdateStatus {
+                            machine_id: view.machine_id,
+                            version: view.version,
+                            stage: view.stage,
+                            ok: view.ok,
+                            detail: view.detail,
+                            updated_at: view.updated_at,
+                        });
+                        if !ok || stage == "restarting" {
+                            let _ = state.record_audit(
+                                "agent",
+                                mid,
+                                "agent_update_ack",
+                                mid,
+                                json!({
+                                    "command": command,
+                                    "ok": ok,
+                                    "stage": stage,
+                                    "version": prev_ver,
+                                    "detail": detail,
+                                }),
+                            );
+                        }
+                    }
+                }
             }
             GuardAgentEvent::UsageDeltaReport {
                 machine_id,
@@ -1754,6 +1846,275 @@ fn normalize_arch_token(raw: &str) -> String {
         "arm64" | "aarch64" => "aarch64".to_string(),
         other => other.to_string(),
     }
+}
+
+fn parse_semver_parts(raw: &str) -> (Vec<u64>, bool) {
+    let trimmed = raw
+        .trim()
+        .strip_prefix('v')
+        .or_else(|| raw.trim().strip_prefix('V'))
+        .unwrap_or(raw.trim());
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core, is_prerelease) = match without_build.split_once('-') {
+        Some((c, _)) => (c, true),
+        None => (without_build, false),
+    };
+    let parts = core
+        .split('.')
+        .map(|p| p.trim().parse::<u64>().unwrap_or(0))
+        .collect();
+    (parts, is_prerelease)
+}
+
+/// Compare two semver strings (`"1.2.0"` > `"1.1.0"`, `"1.2.0-rc1"` < `"1.2.0"`).
+pub fn compare_semver_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    let (pa, pre_a) = parse_semver_parts(a);
+    let (pb, pre_b) = parse_semver_parts(b);
+    let max_len = pa.len().max(pb.len());
+    for i in 0..max_len {
+        let va = pa.get(i).copied().unwrap_or(0);
+        let vb = pb.get(i).copied().unwrap_or(0);
+        match va.cmp(&vb) {
+            std::cmp::Ordering::Equal => continue,
+            ord => return ord,
+        }
+    }
+    match (pre_a, pre_b) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
+/// Map a machine's reported `(os_family, arch)` to its canonical agent template target ID.
+pub fn target_id_for_machine(
+    os_family: Option<guard_policy::OsFamily>,
+    arch: Option<&str>,
+) -> Option<&'static str> {
+    let os = os_family?;
+    let norm_arch = arch
+        .map(normalize_arch_token)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| match os {
+            guard_policy::OsFamily::MacOs => "aarch64".to_string(),
+            _ => "x86_64".to_string(),
+        });
+    match (os, norm_arch.as_str()) {
+        (guard_policy::OsFamily::Windows, "x86_64") => Some("windows-x64"),
+        (guard_policy::OsFamily::Windows, "aarch64") => Some("windows-arm64"),
+        (guard_policy::OsFamily::Linux, "x86_64") => Some("linux-x64"),
+        (guard_policy::OsFamily::Linux, "aarch64") => Some("linux-arm64"),
+        (guard_policy::OsFamily::MacOs, "aarch64") => Some("macos-arm64"),
+        (guard_policy::OsFamily::MacOs, "x86_64") => Some("macos-x64"),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct BundledPushSkip {
+    pub machine_id: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum BundledPushOutcome {
+    Pushed {
+        machine_id: String,
+        target: String,
+        version: String,
+    },
+    Skipped(BundledPushSkip),
+}
+
+/// Sign the server's embedded/drop-in `guard-agent` template matching `machine_id`'s OS & arch
+/// and stream it over the active mTLS tunnel.
+pub async fn push_bundled_update_to_machine(
+    state: &AppState,
+    machine_id: &str,
+    force: bool,
+) -> Result<BundledPushOutcome, ServerError> {
+    let server_version = env!("CARGO_PKG_VERSION");
+    let Some(machine) = state.store.get_machine(machine_id)? else {
+        return Ok(BundledPushOutcome::Skipped(BundledPushSkip {
+            machine_id: machine_id.to_string(),
+            reason: "Machine not found".to_string(),
+        }));
+    };
+    let online = state
+        .agents
+        .online_machine_ids()
+        .await
+        .iter()
+        .any(|id| id == machine_id);
+    if !online {
+        return Ok(BundledPushOutcome::Skipped(BundledPushSkip {
+            machine_id: machine_id.to_string(),
+            reason: "Agent is offline".to_string(),
+        }));
+    }
+    if !force
+        && compare_semver_versions(server_version, &machine.agent_version)
+            != std::cmp::Ordering::Greater
+    {
+        return Ok(BundledPushOutcome::Skipped(BundledPushSkip {
+            machine_id: machine_id.to_string(),
+            reason: format!(
+                "Already at v{} (server bundled version is v{})",
+                machine.agent_version, server_version
+            ),
+        }));
+    }
+    let Some(target_id) = target_id_for_machine(machine.os_family, machine.arch.as_deref()) else {
+        return Ok(BundledPushOutcome::Skipped(BundledPushSkip {
+            machine_id: machine_id.to_string(),
+            reason: "Agent OS/architecture not yet reported".to_string(),
+        }));
+    };
+    let (_, bytes) = match crate::templates::load_agent_template(target_id, Some(&state.data_dir)) {
+        Ok(pair) => pair,
+        Err(e) => {
+            return Ok(BundledPushOutcome::Skipped(BundledPushSkip {
+                machine_id: machine_id.to_string(),
+                reason: format!("No bundled template for '{}': {}", target_id, e),
+            }));
+        }
+    };
+    let (canonical_target, os_family, arch) = parse_update_target(target_id).ok_or_else(|| {
+        ServerError::Internal(format!("Unsupported canonical target '{}'", target_id))
+    })?;
+    let now = now_unix_epoch();
+    let manifest = AgentUpdateManifest {
+        version: server_version.to_string(),
+        target: canonical_target.to_string(),
+        os_family,
+        arch: arch.to_string(),
+        sha256_hex: tether_core::sha256_hex(&bytes),
+        size_bytes: bytes.len() as u64,
+        download_path: format!(
+            "/api/v1/updates/{}/binary?target={}",
+            server_version, canonical_target
+        ),
+        released_at_epoch: now,
+        expires_at_epoch: Some(now.saturating_add(7 * 24 * 3600)),
+        release_notes: format!("Bundled guard-server v{} agent release", server_version),
+    };
+    let signed = SignedAgentUpdate::sign(&manifest, &state.signing_key)?;
+    let _ = state.store.save_agent_update(&manifest, &signed, &bytes);
+
+    let pushing_view = AgentUpdateStatusView {
+        machine_id: machine_id.to_string(),
+        version: Some(server_version.to_string()),
+        stage: "pushing".to_string(),
+        ok: true,
+        detail: format!(
+            "Streaming signed v{} ({}, {} bytes) over mTLS...",
+            server_version,
+            canonical_target,
+            bytes.len()
+        ),
+        updated_at: now,
+    };
+    {
+        let mut statuses = state.agent_update_statuses.write().await;
+        statuses.insert(machine_id.to_string(), pushing_view.clone());
+    }
+    state.event_bus.publish(ServerEvent::AgentUpdateStatus {
+        machine_id: pushing_view.machine_id,
+        version: pushing_view.version,
+        stage: pushing_view.stage,
+        ok: pushing_view.ok,
+        detail: pushing_view.detail,
+        updated_at: pushing_view.updated_at,
+    });
+
+    let delivered = push_signed_agent_update(
+        state,
+        signed,
+        Some(bytes),
+        Some(machine_id),
+        Some(os_family),
+        Some(arch),
+    )
+    .await;
+    if delivered.is_empty() {
+        return Ok(BundledPushOutcome::Skipped(BundledPushSkip {
+            machine_id: machine_id.to_string(),
+            reason: "Agent disconnected while streaming update".to_string(),
+        }));
+    }
+    Ok(BundledPushOutcome::Pushed {
+        machine_id: machine_id.to_string(),
+        target: canonical_target.to_string(),
+        version: server_version.to_string(),
+    })
+}
+
+const AUTO_UPDATE_COOLDOWN_SECS: u64 = 300;
+
+/// If the optional `auto_update_on_connect` setting is enabled and `machine_id` is running an
+/// older version than `guard-server` with a matching bundled template, push the signed update
+/// after a short settle delay (rate-limited per machine/version to prevent retry loops).
+pub fn maybe_spawn_auto_update_on_connect(state: &AppState, machine_id: &str) {
+    if !state.store.load_auto_update_on_connect().unwrap_or(false) {
+        return;
+    }
+    let server_version = env!("CARGO_PKG_VERSION");
+    let Ok(Some(machine)) = state.store.get_machine(machine_id) else {
+        return;
+    };
+    if machine.os_family.is_none() {
+        return;
+    }
+    if compare_semver_versions(server_version, &machine.agent_version)
+        != std::cmp::Ordering::Greater
+    {
+        return;
+    }
+    let now = now_unix_epoch();
+    {
+        let Ok(mut cd) = state.auto_update_cooldowns.lock() else {
+            return;
+        };
+        if let Some((last_ver, last_ts)) = cd.get(machine_id) {
+            if last_ver == server_version && now.saturating_sub(*last_ts) < AUTO_UPDATE_COOLDOWN_SECS
+            {
+                return;
+            }
+        }
+        cd.insert(machine_id.to_string(), (server_version.to_string(), now));
+    }
+
+    let st = state.clone();
+    let mid = machine_id.to_string();
+    tokio::spawn(async move {
+        // Allow Hello/TOFU signing pubkey/PolicyPush frames to settle on the agent first.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        match push_bundled_update_to_machine(&st, &mid, false).await {
+            Ok(BundledPushOutcome::Pushed {
+                machine_id,
+                target,
+                version,
+            }) => {
+                let _ = st.record_audit(
+                    "system",
+                    "Auto-Update",
+                    "auto_update_agent_on_connect",
+                    &machine_id,
+                    json!({ "version": version, "target": target }),
+                );
+            }
+            Ok(BundledPushOutcome::Skipped(skip)) => {
+                tracing::debug!(
+                    machine_id = %skip.machine_id,
+                    reason = %skip.reason,
+                    "Skipped auto-update on connect"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(machine_id = %mid, error = %e, "Auto-update on connect failed");
+            }
+        }
+    });
 }
 
 /// Threshold above which signed agent updates are streamed in 512 KiB `AgentUpdateChunk` frames

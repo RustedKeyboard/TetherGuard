@@ -13,16 +13,19 @@ use crate::auth::{
 use crate::error::ServerError;
 use crate::event_bus::ServerEvent;
 use crate::state::AppState;
-use crate::storage::{DiscoveredAccountRecord, EncryptedBackupBundle, ParentRecord};
+use crate::storage::{
+    str_to_severity, DiscoveredAccountRecord, EncryptedBackupBundle, ParentRecord,
+};
 use crate::templates::{available_targets, host_default_target_id, load_agent_template};
 use crate::tunnel_server::{
     broadcast_offline_totp_secret, broadcast_policy_update, broadcast_rules_update,
     credit_and_sync_pool_bonus, current_local_date_str, issue_and_push_allow_installs_token,
-    push_signed_agent_update, send_homework_toggle, RemoteViewerSink,
+    push_bundled_update_to_machine, push_signed_agent_update, send_homework_toggle,
+    BundledPushOutcome, RemoteViewerSink,
 };
 use axum::body::Bytes;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG,
     REFERRER_POLICY, SET_COOKIE, STRICT_TRANSPORT_SECURITY, X_CONTENT_TYPE_OPTIONS,
@@ -63,17 +66,22 @@ static NEXT_REMOTE_VIEWER_ID: AtomicU64 = AtomicU64::new(1);
 #[folder = "ui/"]
 struct EmbeddedUi;
 
-const UI_CSP: &str = "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+const UI_CSP: &str = "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+const REMOTE_UI_CSP: &str = "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'";
 
 async fn apply_security_headers(
     State(state): State<AppState>,
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
+    let is_remote_embed = req.uri().path() == "/remote.html";
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        X_FRAME_OPTIONS,
+        HeaderValue::from_static(if is_remote_embed { "SAMEORIGIN" } else { "DENY" }),
+    );
     headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.insert(
         HeaderName::from_static("permissions-policy"),
@@ -137,7 +145,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/backup/export", post(post_backup_export))
         .route("/api/v1/backup/import", post(post_backup_import))
         .route("/api/v1/updates", get(get_updates))
-        .route("/api/v1/updates/publish", post(post_publish_update))
+        .route(
+            "/api/v1/updates/publish",
+            post(post_publish_update).layer(DefaultBodyLimit::max(96 * 1024 * 1024)),
+        )
+        .route("/api/v1/updates/push-bundled", post(post_push_bundled_update))
+        .route("/api/v1/updates/auto-update", post(post_set_auto_update))
         .route("/api/v1/updates/{version}/push", post(post_push_update))
         .route("/api/v1/updates/{version}/binary", get(get_update_binary))
         .route("/api/v1/machines", get(get_machines))
@@ -166,7 +179,13 @@ pub fn build_router(state: AppState) -> Router {
             get(machine_remote_ws),
         )
         .route("/api/v1/alerts", get(get_alerts))
+        .route("/api/v1/alerts/export", get(get_alerts_export))
+        .route("/api/v1/alerts/ack-batch", post(post_ack_alerts_batch))
         .route("/api/v1/alerts/{id}/ack", post(post_ack_alert))
+        .route(
+            "/api/v1/alerts/{id}/approve-exe",
+            post(post_approve_exe_from_alert),
+        )
         .route("/api/v1/approvals", get(get_approvals))
         .route(
             "/api/v1/approvals/{id}/resolve",
@@ -450,7 +469,12 @@ fn serve_embedded_file(path: &str) -> Response {
         );
     }
     if path.ends_with(".html") {
-        headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(UI_CSP));
+        let csp = if path == "remote.html" {
+            REMOTE_UI_CSP
+        } else {
+            UI_CSP
+        };
+        headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(csp));
     }
     resp
 }
@@ -1615,11 +1639,19 @@ async fn get_machines(
     };
     let live_kid_statuses = state.live_kid_statuses.read().await.clone();
     let lockdown_statuses = state.lockdown_statuses.read().await.clone();
+    let agent_update_statuses = state.agent_update_statuses.read().await.clone();
+    let auto_update_on_connect = state
+        .store
+        .load_auto_update_on_connect()
+        .unwrap_or(false);
     Ok(Json(json!({
         "machines": machines,
         "online_machine_ids": online_ids,
         "live_kid_statuses": live_kid_statuses,
         "lockdown_statuses": lockdown_statuses,
+        "agent_update_statuses": agent_update_statuses,
+        "server_version": env!("CARGO_PKG_VERSION"),
+        "auto_update_on_connect": auto_update_on_connect,
         "keys": keys,
         "groups": groups,
         "signing_pubkey_hex": state.signing_key.public_key_hex(),
@@ -2234,6 +2266,506 @@ async fn post_ack_alert(
         json!({}),
     )?;
     Ok(Json(json!({ "ok": true, "id": id })))
+}
+
+#[derive(Deserialize)]
+struct AckAlertsBatchRequest {
+    ids: Vec<i64>,
+}
+
+async fn post_ack_alerts_batch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AckAlertsBatchRequest>,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let actor = require_auth(&state, &headers, true, ParentRole::Operator)?;
+    if req.ids.is_empty() {
+        return Err(ServerError::BadRequest("ids must not be empty".to_string()));
+    }
+    let count = state
+        .store
+        .acknowledge_alerts_batch(&req.ids, &actor.display_name)?;
+    state.record_audit(
+        &actor.id,
+        &actor.display_name,
+        "acknowledge_alerts_batch",
+        &format!("{} alerts", req.ids.len()),
+        json!({ "requested_ids": req.ids.len(), "acknowledged_count": count }),
+    )?;
+    Ok(Json(json!({
+        "ok": true,
+        "acknowledged_count": count,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct ExportAlertsQuery {
+    #[serde(default = "default_export_format")]
+    format: String,
+    #[serde(default)]
+    severity: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    unacked_only: bool,
+    #[serde(default = "default_export_limit")]
+    limit: usize,
+}
+
+fn default_export_format() -> String {
+    "csv".to_string()
+}
+
+fn default_export_limit() -> usize {
+    5000
+}
+
+fn csv_escape_cell(raw: &str) -> String {
+    // Defend against spreadsheet formula injection when opened in Excel/Sheets.
+    let safe = if matches!(raw.as_bytes().first(), Some(b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r')) {
+        format!("'{}", raw)
+    } else {
+        raw.to_string()
+    };
+    if safe.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
+    }
+}
+
+fn format_utc_iso_epoch(epoch: u64) -> String {
+    match time::OffsetDateTime::from_unix_timestamp(epoch as i64) {
+        Ok(dt) => format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            dt.year(),
+            dt.month() as u8,
+            dt.day(),
+            dt.hour(),
+            dt.minute(),
+            dt.second()
+        ),
+        Err(_) => epoch.to_string(),
+    }
+}
+
+async fn get_alerts_export(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ExportAlertsQuery>,
+) -> Result<Response, ServerError> {
+    let actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
+    let fmt = q.format.trim().to_ascii_lowercase();
+    if fmt != "csv" && fmt != "json" {
+        return Err(ServerError::BadRequest(
+            "format must be 'csv' or 'json'".to_string(),
+        ));
+    }
+    let sev = q
+        .severity
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(str_to_severity);
+    let kind = q
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+
+    let alerts = state
+        .store
+        .list_alert_events_filtered(sev, kind, q.unacked_only, q.limit)?;
+    let now = now_unix_epoch();
+    let stamp = format_utc_iso_epoch(now).replace([':', '-'], "");
+
+    let _ = state.record_audit(
+        &actor.id,
+        &actor.display_name,
+        "export_alerts_log",
+        &fmt,
+        json!({
+            "count": alerts.len(),
+            "severity": q.severity,
+            "kind": q.kind,
+            "unacked_only": q.unacked_only,
+        }),
+    );
+
+    if fmt == "json" {
+        let body = serde_json::to_vec_pretty(&json!({
+            "exported_at_epoch": now,
+            "exported_at_utc": format_utc_iso_epoch(now),
+            "filters": {
+                "severity": q.severity.unwrap_or_else(|| "all".to_string()),
+                "kind": q.kind.unwrap_or_else(|| "all".to_string()),
+                "unacked_only": q.unacked_only,
+            },
+            "count": alerts.len(),
+            "alerts": alerts,
+        }))?;
+        let mut resp = Response::new(axum::body::Body::from(body));
+        let h = resp.headers_mut();
+        h.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if let Ok(cd) = HeaderValue::from_str(&format!(
+            "attachment; filename=\"tetherguard-alerts-{}.json\"",
+            stamp
+        )) {
+            h.insert(CONTENT_DISPOSITION, cd);
+        }
+        return Ok(resp);
+    }
+
+    let mut csv = String::from(
+        "id,created_at_utc,severity,event_kind,machine_id,profile_id,rule_id,app_name,exe_path,domain,summary,acknowledged,acked_by\r\n",
+    );
+    for a in &alerts {
+        let p = &a.payload_json;
+        let exe_path = p
+            .get("exe_path")
+            .or_else(|| p.get("file_path"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let app_name = p
+            .get("app_name")
+            .or_else(|| p.get("file_name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| {
+                if exe_path.is_empty() {
+                    ""
+                } else {
+                    guard_policy::extract_basename(exe_path)
+                }
+            });
+        let domain = p.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+        let summary = p
+            .get("summary")
+            .or_else(|| p.get("reason"))
+            .or_else(|| p.get("message"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let row = [
+            a.id.to_string(),
+            format_utc_iso_epoch(a.created_at),
+            format!("{:?}", a.severity),
+            a.event_kind.clone(),
+            a.machine_id.clone(),
+            a.profile_id.clone().unwrap_or_default(),
+            a.rule_id.clone().unwrap_or_default(),
+            app_name.to_string(),
+            exe_path.to_string(),
+            domain.to_string(),
+            summary.to_string(),
+            a.acknowledged.to_string(),
+            a.acked_by.clone().unwrap_or_default(),
+        ];
+        csv.push_str(
+            &row.iter()
+                .map(|c| csv_escape_cell(c))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        csv.push_str("\r\n");
+    }
+
+    let mut resp = Response::new(axum::body::Body::from(csv));
+    let h = resp.headers_mut();
+    h.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(cd) = HeaderValue::from_str(&format!(
+        "attachment; filename=\"tetherguard-alerts-{}.csv\"",
+        stamp
+    )) {
+        h.insert(CONTENT_DISPOSITION, cd);
+    }
+    Ok(resp)
+}
+
+#[derive(Deserialize, Default)]
+struct ApproveExeFromAlertRequest {
+    /// `"profile"` (default) or `"global"` (all kid profiles).
+    #[serde(default = "default_approve_scope")]
+    scope: String,
+    /// `"exact_path"` (default) or `"basename"`.
+    #[serde(default = "default_match_mode")]
+    match_mode: String,
+    /// Also allow in Homework Mode (for profile scope; global apps already work in Homework Mode).
+    #[serde(default = "default_true_bool")]
+    include_homework: bool,
+    /// Automatically acknowledge all unacknowledged alerts matching this exe.
+    #[serde(default = "default_true_bool")]
+    acknowledge_matching: bool,
+}
+
+fn default_approve_scope() -> String {
+    "profile".to_string()
+}
+
+fn default_match_mode() -> String {
+    "exact_path".to_string()
+}
+
+async fn post_approve_exe_from_alert(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+    payload: Option<Json<ApproveExeFromAlertRequest>>,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
+    let req = payload.map(|j| j.0).unwrap_or_default();
+
+    let Some(ev) = state.store.get_alert_event(id)? else {
+        return Err(ServerError::NotFound(format!("Alert #{} not found", id)));
+    };
+    let p = &ev.payload_json;
+    let exe_path = p
+        .get("exe_path")
+        .or_else(|| p.get("file_path"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let app_name = p
+        .get("app_name")
+        .or_else(|| p.get("file_name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            exe_path
+                .as_deref()
+                .map(guard_policy::extract_basename)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    let sha256 = p
+        .get("sha256")
+        .or_else(|| p.get("file_sha256"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|s| s.to_ascii_lowercase());
+
+    if exe_path.is_none() && app_name.is_none() {
+        return Err(ServerError::BadRequest(
+            "This alert does not contain an executable path or application name".to_string(),
+        ));
+    }
+
+    let match_mode = req.match_mode.trim().to_ascii_lowercase();
+    let chosen_pattern = if match_mode == "basename" {
+        app_name
+            .clone()
+            .or_else(|| exe_path.clone())
+            .unwrap_or_default()
+    } else {
+        exe_path
+            .clone()
+            .or_else(|| app_name.clone())
+            .unwrap_or_default()
+    };
+    let display_name = app_name.clone().unwrap_or_else(|| chosen_pattern.clone());
+    let is_install_block = ev.event_kind == "InstallBlocked";
+
+    let mut scope = req.scope.trim().to_ascii_lowercase();
+    if scope != "profile" && scope != "global" {
+        return Err(ServerError::BadRequest(
+            "scope must be 'profile' or 'global'".to_string(),
+        ));
+    }
+
+    let (mut policy, _) = state.current_policy()?;
+    let target_profile_id = ev
+        .profile_id
+        .clone()
+        .or_else(|| {
+            p.get("profile_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .filter(|pid| policy.profile(pid).is_some());
+
+    if scope == "profile" && target_profile_id.is_none() {
+        scope = "global".to_string();
+    }
+
+    if scope == "global" {
+        if !policy
+            .defaults
+            .global_allowed_apps
+            .iter()
+            .any(|g| g.trim().eq_ignore_ascii_case(&chosen_pattern))
+        {
+            policy
+                .defaults
+                .global_allowed_apps
+                .push(chosen_pattern.clone());
+        }
+        if is_install_block {
+            if let Some(ref h) = sha256 {
+                if !policy
+                    .defaults
+                    .install_blocker
+                    .global_whitelist
+                    .sha256_hashes
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(h))
+                {
+                    policy
+                        .defaults
+                        .install_blocker
+                        .global_whitelist
+                        .sha256_hashes
+                        .push(h.clone());
+                }
+            }
+            if let Some(ref ep) = exe_path {
+                if !policy
+                    .defaults
+                    .install_blocker
+                    .global_whitelist
+                    .path_globs
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(ep))
+                {
+                    policy
+                        .defaults
+                        .install_blocker
+                        .global_whitelist
+                        .path_globs
+                        .push(ep.clone());
+                }
+            }
+        }
+    } else if let Some(ref pid) = target_profile_id {
+        if let Some(prof) = policy.profile_mut(pid) {
+            // Remove any conflicting explicit blocked rule matching this executable.
+            let candidate_for_match = exe_path.as_deref().unwrap_or(&chosen_pattern);
+            prof.app_rules.blocked.retain(|r| {
+                !guard_policy::path_glob_matches(&r.path_glob, candidate_for_match)
+            });
+
+            if !prof
+                .app_rules
+                .always_allowed
+                .iter()
+                .any(|r| r.path_glob.trim().eq_ignore_ascii_case(&chosen_pattern))
+            {
+                prof.app_rules.always_allowed.push(guard_policy::AppRule {
+                    name: display_name.clone(),
+                    path_glob: chosen_pattern.clone(),
+                    cmdline_glob: None,
+                    parent_path_glob: None,
+                });
+            }
+
+            let was_hw = p
+                .get("matched_rule")
+                .and_then(|v| v.as_str())
+                .is_some_and(|r| r == "homework_mode");
+            if req.include_homework || was_hw {
+                if !prof
+                    .homework_mode
+                    .allowed_apps
+                    .iter()
+                    .any(|a| a.trim().eq_ignore_ascii_case(&chosen_pattern))
+                {
+                    prof.homework_mode.allowed_apps.push(chosen_pattern.clone());
+                }
+            }
+
+            if is_install_block {
+                if let Some(ref h) = sha256 {
+                    if !prof
+                        .install_whitelist
+                        .sha256_hashes
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(h))
+                    {
+                        prof.install_whitelist.sha256_hashes.push(h.clone());
+                    }
+                }
+                if let Some(ref ep) = exe_path {
+                    if !prof
+                        .install_whitelist
+                        .path_globs
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(ep))
+                    {
+                        prof.install_whitelist.path_globs.push(ep.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    policy.validate()?;
+    let now = now_unix_epoch();
+    let new_rev = format!("rev-{}", Uuid::new_v4().simple());
+    state.store.save_policy(&policy, &new_rev, now)?;
+    let dns_cfg = state.current_dns_config().ok();
+    let pushed_machines = broadcast_policy_update(&state, &new_rev, policy, dns_cfg).await;
+    state.event_bus.publish(ServerEvent::PolicyUpdated {
+        revision_id: new_rev.clone(),
+        updated_by: actor.display_name.clone(),
+    });
+
+    let ack_label = format!("approved by {}", actor.display_name);
+    let mut acknowledged_count = 0usize;
+    if !ev.acknowledged && state.store.acknowledge_alert(id, &ack_label)? {
+        acknowledged_count += 1;
+    }
+    if req.acknowledge_matching {
+        let match_profile = if scope == "global" {
+            None
+        } else {
+            target_profile_id.as_deref()
+        };
+        acknowledged_count += state.store.acknowledge_matching_exe_alerts(
+            match_profile,
+            exe_path.as_deref(),
+            app_name.as_deref(),
+            &ack_label,
+        )?;
+    }
+
+    state.record_audit(
+        &actor.id,
+        &actor.display_name,
+        "approve_exe_from_alert",
+        &chosen_pattern,
+        json!({
+            "alert_id": id,
+            "scope": scope,
+            "profile_id": target_profile_id,
+            "match_mode": match_mode,
+            "include_homework": req.include_homework,
+            "sha256": sha256,
+            "revision_id": new_rev,
+            "pushed_machines": pushed_machines,
+            "acknowledged_count": acknowledged_count,
+        }),
+    )?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "alert_id": id,
+        "scope": scope,
+        "profile_id": target_profile_id,
+        "pattern": chosen_pattern,
+        "revision_id": new_rev,
+        "pushed_machines": pushed_machines,
+        "acknowledged_count": acknowledged_count,
+    })))
 }
 
 async fn get_snapshots(
@@ -3587,9 +4119,115 @@ async fn get_updates(
 ) -> Result<Json<serde_json::Value>, ServerError> {
     let _actor = require_auth(&state, &headers, false, ParentRole::Viewer)?;
     let updates = state.store.list_agent_updates()?;
+    let auto_update_on_connect = state
+        .store
+        .load_auto_update_on_connect()
+        .unwrap_or(false);
+    let agent_update_statuses = state.agent_update_statuses.read().await.clone();
     Ok(Json(json!({
+        "server_version": env!("CARGO_PKG_VERSION"),
         "signing_pubkey_hex": state.signing_key.public_key_hex(),
+        "auto_update_on_connect": auto_update_on_connect,
+        "bundled_targets": available_targets(Some(&state.data_dir)),
+        "agent_update_statuses": agent_update_statuses,
         "updates": updates,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct PushBundledUpdateRequest {
+    #[serde(default)]
+    machine_id: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn post_push_bundled_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Option<Json<PushBundledUpdateRequest>>,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
+    let req = payload.map(|j| j.0).unwrap_or_default();
+
+    let target_machines: Vec<String> = match req
+        .machine_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(mid) => vec![mid.to_string()],
+        None => state.agents.online_machine_ids().await,
+    };
+
+    let mut pushed_machines = Vec::new();
+    let mut skipped_machines = Vec::new();
+
+    for mid in target_machines {
+        match push_bundled_update_to_machine(&state, &mid, req.force).await? {
+            BundledPushOutcome::Pushed {
+                machine_id,
+                target,
+                version,
+            } => {
+                pushed_machines.push(json!({
+                    "machine_id": machine_id,
+                    "target": target,
+                    "version": version,
+                }));
+            }
+            BundledPushOutcome::Skipped(skip) => {
+                skipped_machines.push(skip);
+            }
+        }
+    }
+
+    state.record_audit(
+        &actor.id,
+        &actor.display_name,
+        "push_bundled_agent_update",
+        env!("CARGO_PKG_VERSION"),
+        json!({
+            "machine_id": req.machine_id,
+            "force": req.force,
+            "pushed_count": pushed_machines.len(),
+            "skipped_count": skipped_machines.len(),
+        }),
+    )?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "pushed_machines": pushed_machines,
+        "skipped_machines": skipped_machines,
+    })))
+}
+
+#[derive(Deserialize)]
+struct SetAutoUpdateRequest {
+    enabled: bool,
+}
+
+async fn post_set_auto_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SetAutoUpdateRequest>,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let actor = require_auth(&state, &headers, true, ParentRole::Admin)?;
+    let now = now_unix_epoch();
+    state
+        .store
+        .save_auto_update_on_connect(req.enabled, now)?;
+    state.record_audit(
+        &actor.id,
+        &actor.display_name,
+        "set_auto_update_on_connect",
+        "updates",
+        json!({ "enabled": req.enabled }),
+    )?;
+    Ok(Json(json!({
+        "ok": true,
+        "auto_update_on_connect": req.enabled,
     })))
 }
 
@@ -3741,6 +4379,30 @@ async fn post_push_update(
         Some(meta.arch.as_str()),
     )
     .await;
+
+    let now = now_unix_epoch();
+    for mid in &delivered {
+        let view = crate::state::AgentUpdateStatusView {
+            machine_id: mid.clone(),
+            version: Some(version.clone()),
+            stage: "pushing".to_string(),
+            ok: true,
+            detail: format!("Streaming signed v{} ({}) over mTLS...", version, meta.target),
+            updated_at: now,
+        };
+        {
+            let mut statuses = state.agent_update_statuses.write().await;
+            statuses.insert(mid.clone(), view.clone());
+        }
+        state.event_bus.publish(ServerEvent::AgentUpdateStatus {
+            machine_id: view.machine_id,
+            version: view.version,
+            stage: view.stage,
+            ok: view.ok,
+            detail: view.detail,
+            updated_at: view.updated_at,
+        });
+    }
 
     state.record_audit(
         &actor.id,

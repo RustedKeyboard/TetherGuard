@@ -161,6 +161,14 @@ pub enum ServerEvent {
         summary: String,
         executed_at_epoch: u64,
     },
+    AgentUpdateStatus {
+        machine_id: String,
+        version: Option<String>,
+        stage: String,
+        ok: bool,
+        detail: String,
+        updated_at: u64,
+    },
 }
 
 /// Broadcast event hub inside `guard-server`.

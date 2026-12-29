@@ -1,6 +1,6 @@
 [package]
 name = "guard-agent"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Self-contained Windows LocalSystem parental control agent with automatic SID discovery, encrypted offline SQLite storage, embedded hickory-server DoH/DoT DNS proxy, enforcement loop, helper IPC, and mTLS reverse tunnel"
 license = "AGPL-3.0-only"

@@ -52,7 +52,8 @@ pub use sid_binding::{
 pub use totp::{OfflineTotpConfig, OfflineTotpVerifier};
 pub use whitelist::{
     app_rule_matches, domain_matches, evaluate_app_launch, evaluate_dns_query, evaluate_install,
-    evaluate_usb_device, extract_basename, path_glob_matches, safesearch_cname_target,
-    text_glob_matches, AllowInstallsClaims, AppLaunchContext, DnsDecision, InstallCheckContext,
-    PolicyAction, PolicyDecision, SelfProtectionScope, SignedAllowInstallsToken, UsbDecision,
+    evaluate_usb_device, extract_basename, is_builtin_os_essential_process, path_glob_matches,
+    safesearch_cname_target, text_glob_matches, AllowInstallsClaims, AppLaunchContext,
+    DnsDecision, InstallCheckContext, PolicyAction, PolicyDecision, SelfProtectionScope,
+    SignedAllowInstallsToken, UsbDecision,
 };

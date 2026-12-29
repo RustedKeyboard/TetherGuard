@@ -15,6 +15,21 @@
 
   const params = new URLSearchParams(window.location.search);
   const machineId = (params.get("machine") || "").trim();
+  const embedMode = params.get("embed") === "1";
+  const autoStartDesktop = params.get("autostart") === "1";
+  const viewOnlyMode = params.get("viewonly") === "1";
+  const paramFps = Number(params.get("fps") || 0);
+  const paramQuality = Number(params.get("quality") || 0);
+  const paramScale = Number(params.get("scale") || 0);
+
+  if (embedMode) {
+    document.body.classList.add("rc-embed");
+    const backLink = document.getElementById("rc-back-link");
+    if (backLink) backLink.classList.add("rc-hidden");
+  }
+  if (viewOnlyMode) {
+    document.body.classList.add("rc-viewonly");
+  }
 
   const $ = (id) => document.getElementById(id);
   const textEnc = new TextEncoder();
@@ -172,7 +187,33 @@
       state.connected = true;
       setStatus("Connected", true);
       clearBanner();
+      if (paramQuality >= 35 && paramQuality <= 90) {
+        $("rd-quality").value = String(paramQuality);
+        $("rd-quality-val").textContent = String(paramQuality);
+      }
+      if (paramFps > 0) {
+        const fpsSel = $("rd-fps");
+        if (!Array.from(fpsSel.options).some((o) => Number(o.value) === paramFps)) {
+          const opt = document.createElement("option");
+          opt.value = String(paramFps);
+          opt.textContent = String(paramFps);
+          fpsSel.appendChild(opt);
+        }
+        fpsSel.value = String(paramFps);
+      }
+      if (paramScale > 0) {
+        const scaleSel = $("rd-scale");
+        if (Array.from(scaleSel.options).some((o) => Number(o.value) === paramScale)) {
+          scaleSel.value = String(paramScale);
+        }
+      }
+      if (viewOnlyMode) {
+        $("rd-input-enabled").checked = false;
+      }
       sendControl({ type: "desktop_list_monitors", session_id: state.desktopSessionId });
+      if (autoStartDesktop && !state.desktopRunning) {
+        startDesktop();
+      }
       if (state.activeMode === "files" && !state.fmDrivesLoaded) {
         state.fmDrivesLoaded = true;
         sendControl({ type: "fs_list_drives", req_id: nextReqId() });
@@ -570,7 +611,7 @@
   }
 
   function sendInput(event) {
-    if (!state.desktopRunning || !$("rd-input-enabled").checked) return;
+    if (viewOnlyMode || !state.desktopRunning || !$("rd-input-enabled").checked) return;
     sendControl({ type: "input_event", session_id: state.desktopSessionId, event });
   }
 
